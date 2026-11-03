@@ -26,6 +26,7 @@ services:
       TZ: Europe/Paris
     networks:
       - traefik-network
+      - postgres-network
 
 
 # -------------------------------------------------------------
@@ -35,4 +36,7 @@ networks:
   # External network
   traefik-network:
     name: traefik-network
+    external: true
+  postgres-network:
+    name: postgres-network
     external: true
