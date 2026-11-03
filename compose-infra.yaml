@@ -14,7 +14,7 @@ services:
       - "traefik.http.services.leaderboule-app.loadbalancer.server.port=8080"
     environment:
       # Database connection
-      DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@leaderboule-db:5432/${POSTGRES_DB}
+      DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@{POSTGRES_HOST}:5432/${POSTGRES_DB}
       # Helloasso API Interaction
       HELLOASSO_CLIENT_ID: ${HELLOASSO_CLIENT_ID}
       HELLOASSO_CLIENT_SECRET: ${HELLOASSO_CLIENT_SECRET}
