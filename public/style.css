@@ -21,12 +21,12 @@
   --landing-primary: #a22f10;
   --landing-primary-hover: light-dark(#8a250c, #b83b1b);
   --landing-secondary: #ffe7c1;
-  --landing-bg: light-dark(#fff6e7, #19110d);
-  --landing-glow: light-dark(#ffe7c1, #361b10);
-  --landing-title: light-dark(#a22f10, #f27956);
-  --landing-text: light-dark(#2e150c, #ffe7c1);
-  --landing-text-muted: light-dark(#5d3825, #d5bfa3);
-  --landing-focus: light-dark(#a22f10, #f27956);
+  --landing-bg: light-dark(#fff6e7, #1a1a1c);
+  --landing-glow: light-dark(#ffe7c1, #2b2b30);
+  --landing-title: light-dark(#a22f10, #f2f2f4);
+  --landing-text: light-dark(#2e150c, #f2f2f4);
+  --landing-text-muted: light-dark(#5d3825, #c2c2c9);
+  --landing-focus: light-dark(#a22f10, #f78b6e);
   --landing-on-primary: #ffffff;
   --landing-shadow: light-dark(rgb(80 32 10 / 14%), rgb(0 0 0 / 45%));
   --landing-shadow-hover: light-dark(rgb(80 32 10 / 22%), rgb(0 0 0 / 55%));

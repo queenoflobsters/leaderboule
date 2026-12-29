@@ -43,31 +43,32 @@
   --color-primary-hover: light-dark(#8a250c, #b83b1b);
   --color-on-primary: #ffffff;
   --color-secondary: #ffe7c1;
-  --color-secondary-surface: light-dark(#ffe7c1, #2a1b13);
+  --color-secondary-surface: light-dark(#ffe7c1, #26262a);
   --color-on-secondary: #2e150c;
 
   /* Palette dérivée des deux couleurs de marque :
      - en clair, fonds et surfaces sont des mélanges de `#ffe7c1` avec du blanc
        (et du sable plus soutenu pour les bordures et survols) ;
-     - en sombre, les fonds sont des mélanges espresso de `#a22f10` assombrie,
-       et les textes reprennent la crème `#ffe7c1`. */
-  --color-bg: light-dark(#fff6e7, #19110d);
-  --color-bg-elevated: light-dark(#fffcf8, #251811);
-  --color-bg-glow: light-dark(#ffe7c1, #361b10);
-  --color-surface: light-dark(#ffedd0, #311f16);
-  --color-surface-hover: light-dark(#ffe7c1, #3e2920);
-  --color-surface-strong: light-dark(#fbe0ba, #4d3427);
-  --color-border: light-dark(#e5be92, #573d2c);
-  --color-border-strong: light-dark(#c98e5a, #805a40);
+     - en sombre, les fonds et surfaces sont des gris foncés neutres pour laisser
+       ressortir la primaire `#a22f10` sur les boutons et accents. */
+  --color-bg: light-dark(#fff6e7, #1a1a1c);
+  --color-bg-elevated: light-dark(#fffcf8, #232326);
+  --color-bg-glow: light-dark(#ffe7c1, #2b2b30);
+  --color-surface: light-dark(#ffedd0, #2c2c30);
+  --color-surface-hover: light-dark(#ffe7c1, #37373c);
+  --color-surface-strong: light-dark(#fbe0ba, #424248);
+  --color-border: light-dark(#e5be92, #3d3d44);
+  --color-border-strong: light-dark(#c98e5a, #5e5e68);
 
   /* Textes */
-  --color-text: light-dark(#2e150c, #ffe7c1);
-  --color-text-muted: light-dark(#5d3825, #d5bfa3);
-  --color-text-soft: light-dark(#7a523b, #b59c83);
+  --color-text: light-dark(#2e150c, #f2f2f4);
+  --color-text-muted: light-dark(#5d3825, #c2c2c9);
+  --color-text-soft: light-dark(#7a523b, #a1a1aa);
 
-  /* Accents et couleurs sémantiques : même teinte dans les deux thèmes, avec
-     une luminosité adaptée pour garder un contraste WCAG AA sur chaque fond. */
-  --color-accent: light-dark(#a22f10, #f27956);
+  /* Accents et couleurs sémantiques : la primaire `#a22f10` reste utilisée pour
+     les boutons ; en sombre l'accent texte est éclairci (`#f78b6e`, même teinte)
+     pour garder un contraste WCAG AA sur les fonds gris foncés. */
+  --color-accent: light-dark(#a22f10, #f78b6e);
   --color-blue: light-dark(#2b648f, #83bce3);
   --color-gold: light-dark(#8a5a00, #eec45d);
   --color-silver: light-dark(#8d867b, #cfc6ba);
@@ -75,8 +76,8 @@
   --color-green: light-dark(#23722b, #7ccf7a);
   --color-green-hover: light-dark(#1c5f23, #90d98d);
   --color-on-green: light-dark(#ffffff, #112611);
-  --color-red: light-dark(#b42318, #ff826e);
-  --color-focus: light-dark(#a22f10, #f27956);
+  --color-red: light-dark(#b42318, #fb857d);
+  --color-focus: light-dark(#a22f10, #f78b6e);
   --color-danger-bg: light-dark(#b42318, #c43d2b);
   --color-danger-bg-hover: light-dark(#941b12, #c94230);
   --color-on-danger: #ffffff;

@@ -71,9 +71,9 @@ mod browser {
     use wasm_bindgen::{prelude::Closure, JsCast};
     use web_sys::{Document, Element, MediaQueryList, Window};
 
-    /// Doivent correspondre à `--color-bg` en clair (`#fff6e7`) et en sombre (`#19110d`).
+    /// Doivent correspondre à `--color-bg` en clair (`#fff6e7`) et en sombre (`#1a1a1c`).
     const LIGHT_BG_HEX: &str = "#fff6e7";
-    const DARK_BG_HEX: &str = "#19110d";
+    const DARK_BG_HEX: &str = "#1a1a1c";
 
     pub fn init(mut theme: Signal<ThemeMode>) {
         let mode = read_stored();
