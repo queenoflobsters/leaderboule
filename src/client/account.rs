@@ -6,15 +6,15 @@ use crate::{
         db::current_user::{self, UserProfile},
         utils,
     },
-    client::route::Route,
+    client::{
+        components::icons::{
+            IconAccount, IconBrokenHeart, IconHash, IconMonitor, IconMoon, IconPercent, IconSun,
+            IconTotal, IconTrophy,
+        },
+        route::Route,
+        theme::{self, ThemeMode},
+    },
 };
-
-const ACCOUNT_SVG: Asset = asset!("/assets/icons/account.svg");
-const TROPHY_SVG: Asset = asset!("assets/icons/trophy.svg");
-const BROKEN_HEART_SVG: Asset = asset!("assets/icons/broken-heart.svg");
-const TOTAL_SVG: Asset = asset!("assets/icons/total.svg");
-const PERCENT_SVG: Asset = asset!("assets/icons/percent.svg");
-const HASH_SVG: Asset = asset!("assets/icons/hash.svg");
 
 fn hard_reload() {
     #[cfg(target_arch = "wasm32")] // make rust-analyzer ignore the block
@@ -47,6 +47,7 @@ pub fn Account() -> Element {
             div { class: "account-container route-container",
                 AccountTitle { username: &profile.username, member_since: profile.member_since }
                 ProfileStats { profile: profile.clone() }
+                ThemeSwitcher {}
 
                 { if !error_msg.is_empty() { rsx! {
                     p { class: "error-message", {error_msg()}}
@@ -63,7 +64,7 @@ fn AccountTitle(username: String, member_since: u64) -> Element {
     let date = utils::format_date(member_since);
     rsx! {
         header { class: "account-header",
-            img { class: "account-icon", src: ACCOUNT_SVG, alt: "" }
+            IconAccount { class: "account-icon".to_string() }
             h1 { class: "username-title",
                 {username}
             }
@@ -88,30 +89,64 @@ fn ProfileStats(profile: UserProfile) -> Element {
             }
             span { class: "secondary-stat",
                 span { class: "stat-title", "Classement"}
-                img { class: "stat-rank cool-glow icon", src: HASH_SVG }
+                IconHash { class: "stat-rank cool-glow icon".to_string() }
                 span { class: "stat-rank cool-glow", "{profile.rank.unwrap_or(0)}" }
             }
         }
         div { class: "profile-container stats-container",
             span { class: "primary-stat",
                 span { class: "stat-title", "Parties jouées" }
-                img { class: "icon stat-games-played cool-glow", src: TOTAL_SVG }
+                IconTotal { class: "icon stat-games-played cool-glow".to_string() }
                 span { class : "stat-games-played cool-glow", "{profile.games_played}" }
             }
             span { class: "secondary-stat",
                 span { class: "stat-title", "Gagnées"}
-                img { class: "icon stat-games-won cool-glow", src: TROPHY_SVG }
+                IconTrophy { class: "icon stat-games-won cool-glow".to_string() }
                 span { class: "stat-games-won cool-glow", "{profile.games_won}" }
             }
             span { class: "secondary-stat",
                 span { class: "stat-title", "Perdues"}
-                img { class: "icon stat-games-lost cool-glow", src: BROKEN_HEART_SVG }
+                IconBrokenHeart { class: "icon stat-games-lost cool-glow".to_string() }
                 span { class: "stat-games-lost cool-glow", "{profile.games_lost}" }
             }
             span { class: "secondary-stat",
                 span { class: "stat-title", "Ratio"}
-                img { class: "icon stat-win-ratio cool-glow", src: PERCENT_SVG }
+                IconPercent { class: "icon stat-win-ratio cool-glow".to_string() }
                 span { class: "stat-win-ratio cool-glow", "{profile.win_ratio:.1}" }
+            }
+        }
+    }
+}
+
+#[component]
+fn ThemeSwitcher() -> Element {
+    let theme = use_context::<Signal<ThemeMode>>();
+    let current = theme();
+
+    rsx! {
+        section { class: "profile-container theme-settings-container", aria_labelledby: "theme-settings-title",
+            div { class: "theme-settings-header",
+                h2 { class: "theme-settings-title", id: "theme-settings-title", "Apparence" }
+                p { class: "theme-settings-description",
+                    "Clair, sombre, ou automatique selon les réglages de ton appareil."
+                }
+            }
+            div { class: "theme-switch", role: "group", aria_label: "Thème de l'interface",
+                for mode in ThemeMode::ALL {
+                    button {
+                        key: "{mode.as_str()}",
+                        r#type: "button",
+                        class: if current == mode { "theme-switch-option active" } else { "theme-switch-option" },
+                        aria_pressed: current == mode,
+                        onclick: move |_| theme::set_theme(theme, mode),
+                        {match mode {
+                            ThemeMode::Light => rsx! { IconSun { class: "theme-switch-icon".to_string() } },
+                            ThemeMode::Dark => rsx! { IconMoon { class: "theme-switch-icon".to_string() } },
+                            ThemeMode::System => rsx! { IconMonitor { class: "theme-switch-icon".to_string() } },
+                        }}
+                        span { "{mode.label()}" }
+                    }
+                }
             }
         }
     }

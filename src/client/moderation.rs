@@ -16,12 +16,15 @@ use crate::{
         types::{SanctionKind, UserRole, UserStatus},
         utils,
     },
-    client::{components::page_switcher::PageSwitcher, page_not_found::PageNotFound, route::Route},
+    client::{
+        components::{
+            icons::{IconClose, IconReload, IconShield},
+            page_switcher::PageSwitcher,
+        },
+        page_not_found::PageNotFound,
+        route::Route,
+    },
 };
-
-const SHIELD_SVG: Asset = asset!("assets/icons/shield.svg");
-const CLOSE_SVG: Asset = asset!("assets/icons/close.svg");
-const RELOAD_SVG: Asset = asset!("assets/icons/reload.svg");
 
 /// Garde de route côté client : un non-admin voit la 404.
 #[component]
@@ -94,7 +97,7 @@ fn ModerationDashboard() -> Element {
             header { class: "moderation-header",
                 div {
                     h1 { class: "moderation-title",
-                        img { class: "icon moderation-title-icon", src: SHIELD_SVG, alt: "" }
+                        IconShield { class: "icon moderation-title-icon".to_string() }
                         "Modération"
                     }
                     p { class: "moderation-subtitle",
@@ -108,7 +111,7 @@ fn ModerationDashboard() -> Element {
                         r#type: "button",
                         aria_label: "Rafraîchir",
                         onclick: move |_| refresh += 1,
-                        img { class: "icon", src: RELOAD_SVG, alt: "" }
+                        IconReload {}
                     }
                 }
             }
@@ -1091,7 +1094,7 @@ fn GamesDashboard() -> Element {
                     r#type: "button",
                     aria_label: "Rafraîchir",
                     onclick: move |_| refresh += 1,
-                    img { class: "icon", src: RELOAD_SVG, alt: "" }
+                    IconReload {}
                 }
             }
 
@@ -1443,7 +1446,7 @@ fn TeamEditor(
                             r#type: "button",
                             aria_label: "Retirer {username}",
                             onclick: move |_| { _ = own.write().remove(index); },
-                            img { class: "icon", src: CLOSE_SVG, alt: "" }
+                            IconClose {}
                         }
                     }
                 }

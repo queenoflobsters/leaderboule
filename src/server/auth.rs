@@ -7,10 +7,7 @@ use crate::{
         helloasso, utils,
     },
 };
-use argon2::{
-    password_hash::{rand_core::OsRng, SaltString},
-    Argon2, PasswordHash, PasswordHasher, PasswordVerifier,
-};
+use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use dioxus::{
     fullstack::{response::IntoResponse, FullstackContext, Redirect},
     prelude::*,
@@ -532,9 +529,10 @@ pub mod credentials {
         let password = password.to_owned();
 
         tokio::task::spawn_blocking(move || {
-            let salt = SaltString::generate(&mut OsRng);
+            // Depuis argon2 0.6 (password-hash 0.6), le sel aléatoire de 16 octets
+            // est généré automatiquement via `getrandom` par `hash_password`.
             Argon2::default()
-                .hash_password(password.as_bytes(), &salt)
+                .hash_password(password.as_bytes())
                 .map(|hash| hash.to_string())
                 .map_err(|e| e.to_string())
         })
@@ -648,5 +646,42 @@ pub mod credentials {
         .await;
 
         Ok(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{credentials, Argon2, PasswordHash, PasswordVerifier};
+
+    #[tokio::test]
+    async fn argon2_hash_roundtrip() {
+        let password = "Mot de passe très sûr !";
+        let hash = credentials::create_hash(password)
+            .await
+            .expect("le hash doit réussir");
+        assert!(hash.starts_with("$argon2id$v=19$"));
+
+        let parsed = PasswordHash::new(&hash).expect("le hash doit être au format PHC");
+        assert!(Argon2::default()
+            .verify_password(password.as_bytes(), &parsed)
+            .is_ok());
+        assert!(Argon2::default()
+            .verify_password(b"mauvais mot de passe", &parsed)
+            .is_err());
+    }
+
+    #[test]
+    fn argon2_verify_legacy_hash_format() {
+        // Hash au format produit par argon2 0.5 (sel `0123456789abcdef`, m=19456, t=2, p=1) :
+        // garantit que les mots de passe déjà enregistrés en base restent valides après la 0.6.
+        let legacy_hash =
+            "$argon2id$v=19$m=19456,t=2,p=1$MDEyMzQ1Njc4OWFiY2RlZg$zVNMeK+3T/Gwgg5l5a5+f++3YOORUqAxBHjP12z6mx0";
+        let parsed = PasswordHash::new(legacy_hash).expect("hash PHC valide");
+        assert!(Argon2::default()
+            .verify_password(b"MotDePasseClub2026!", &parsed)
+            .is_ok());
+        assert!(Argon2::default()
+            .verify_password(b"MotDePasseClub2025!", &parsed)
+            .is_err());
     }
 }

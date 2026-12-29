@@ -1,9 +1,9 @@
 use dioxus::{core::Task, prelude::*};
 
-use crate::api::db::global::LeaderboardSortMethod;
-
-const RELOAD_SVG: Asset = asset!("assets/icons/reload.svg");
-const SORT_SVG: Asset = asset!("assets/icons/sort.svg");
+use crate::{
+    api::db::global::LeaderboardSortMethod,
+    client::components::icons::{IconReload, IconSort},
+};
 
 #[component]
 pub fn SearchBanner(
@@ -43,14 +43,14 @@ pub fn SearchBanner(
                     r#type: "button",
                     aria_label: "Trier le classement",
                     onclick: move |_| show_sort_menu.toggle(),
-                    img { class: "banner-icon", src: SORT_SVG, alt: "" }
+                    IconSort { class: "banner-icon".to_string() }
                 }
                 button {
                     class: "reload-button",
                     r#type: "button",
                     aria_label: "Recharger le classement",
                     onclick: move |_| on_refresh(()),
-                    img { class: "banner-icon", src: RELOAD_SVG, alt: "" }
+                    IconReload { class: "banner-icon".to_string() }
                 }
             }
 

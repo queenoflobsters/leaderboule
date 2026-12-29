@@ -6,10 +6,25 @@
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <meta name="apple-mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-  <meta name="theme-color" content="#111111">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="theme-color" content="#fff6e7">
 
   <link rel="manifest" href="/assets/manifest.json">
+  <script>
+    // Applique le thème avant le chargement de la feuille de style (pas de flash).
+    // Même clé `localStorage` que `src/client/theme.rs`.
+    (function () {
+      var mode = "system";
+      try {
+        var saved = localStorage.getItem("leaderboule-theme");
+        if (saved === "light" || saved === "dark" || saved === "system") mode = saved;
+      } catch (_) {}
+      document.documentElement.setAttribute("data-theme", mode);
+      var dark = mode === "dark" || (mode === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
+      document.querySelector('meta[name="theme-color"]').setAttribute("content", dark ? "#19110d" : "#fff6e7");
+      document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]').setAttribute("content", dark ? "black-translucent" : "default");
+    })();
+  </script>
   <link rel="stylesheet" href="style.css">
 
   <title>Petanqu'INSA</title>

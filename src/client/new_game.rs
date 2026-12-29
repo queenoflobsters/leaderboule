@@ -3,13 +3,12 @@ use crate::{
         self,
         global::{self, GameSendItem, UserSearchItem},
     },
-    client::route::Route,
+    client::{
+        components::icons::{IconClose, IconMinus, IconPlus},
+        route::Route,
+    },
 };
 use dioxus::{core::Task, prelude::*};
-
-const MINUS_SVG: Asset = asset!("assets/icons/minus.svg");
-const PLUS_SVG: Asset = asset!("assets/icons/plus.svg");
-const CLOSE_SVG: Asset = asset!("assets/icons/close.svg");
 
 #[derive(Clone, Default)]
 struct ErrorMsg(String);
@@ -111,7 +110,7 @@ fn ScoreInput() -> Element {
                 r#type: "button",
                 aria_label: "Diminuer le score",
                 onclick: move |_| if score().0 > 0 { score.set(TeamScore(score().0 - 1)) },
-                img { class: "icon", src: MINUS_SVG, alt: "" }
+                IconMinus {}
             }
             input { class: "score-input-field",
                 r#type: "text",
@@ -135,7 +134,7 @@ fn ScoreInput() -> Element {
                 r#type: "button",
                 aria_label: "Augmenter le score",
                 onclick: move |_| if score().0 < 13 { score.set(TeamScore(score().0 + 1)) },
-                img { class: "icon", src: PLUS_SVG, alt: "" }
+                IconPlus {}
             }
 
         }
@@ -172,7 +171,7 @@ fn PlayerSelector() -> Element {
                     r#type: "button",
                     aria_label: "Effacer la recherche",
                     onclick: move |_| search_query.set(String::new()),
-                    img { class: "icon", src: CLOSE_SVG, alt: "" }
+                    IconClose {}
                 }
 
             }
@@ -274,7 +273,7 @@ fn SelectedPlayersBox() -> Element {
                         r#type: "button",
                         aria_label: "Retirer ce joueur",
                         onclick: move |_| _ = team_members.write().0.remove(i),
-                        img { class: "icon", src: CLOSE_SVG, alt: "" }
+                        IconClose {}
                     }
                 }
             }}}

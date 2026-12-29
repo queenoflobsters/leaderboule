@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="fr">
 
 <head>
   <meta charset="UTF-8">
@@ -7,12 +7,27 @@
   <meta name="viewport"
     content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
   <meta name="apple-mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-  <meta name="theme-color" content="#18181b">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="theme-color" content="#fff6e7">
 
   <link rel="manifest" href="/assets/manifest.json">
 
   <title>Petanqu'INSA</title>
+  <script>
+    // Applique `data-theme` avant le premier rendu pour éviter tout flash de
+    // mauvais thème pendant le chargement du WASM. Même clé que `src/client/theme.rs`.
+    (function () {
+      var mode = "system";
+      try {
+        var saved = localStorage.getItem("leaderboule-theme");
+        if (saved === "light" || saved === "dark" || saved === "system") mode = saved;
+      } catch (_) {}
+      document.documentElement.setAttribute("data-theme", mode);
+      var dark = mode === "dark" || (mode === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
+      document.querySelector('meta[name="theme-color"]').setAttribute("content", dark ? "#19110d" : "#fff6e7");
+      document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]').setAttribute("content", dark ? "black-translucent" : "default");
+    })();
+  </script>
 </head>
 
 <body>

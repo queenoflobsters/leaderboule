@@ -1,12 +1,15 @@
 use dioxus::prelude::*;
 
-use crate::{api::{
-    db::current_user::{self, GameSearchItem},
-    utils,
-}, client::components::page_switcher::PageSwitcher};
-
-const ARROW_UP_SVG: Asset = asset!("assets/icons/arrow-up.svg");
-const ARROW_DOWN_SVG: Asset = asset!("assets/icons/arrow-down.svg");
+use crate::{
+    api::{
+        db::current_user::{self, GameSearchItem},
+        utils,
+    },
+    client::components::{
+        icons::{IconArrowDown, IconArrowUp},
+        page_switcher::PageSwitcher,
+    },
+};
 
 #[component]
 pub fn History() -> Element {
@@ -61,17 +64,15 @@ fn GameCard(game: GameSearchItem) -> Element {
     } else {
         "elo loss cool-glow"
     };
-    let self_elo_change_icon = if game.elo_change > 0 {
-        &ARROW_UP_SVG
-    } else {
-        &ARROW_DOWN_SVG
-    };
-
     rsx! {
         div { class: "game-card",
             div { class: "game-card-banner",
                 div { class: "game-card-elo-change {self_elo_change_class}",
-                    img { class: "icon", src: *self_elo_change_icon}
+                    if game.elo_change > 0 {
+                        IconArrowUp {}
+                    } else {
+                        IconArrowDown {}
+                    }
                     "{game.elo_change}"
                 }
                 div { class: "game-card-score",
@@ -88,7 +89,7 @@ fn GameCard(game: GameSearchItem) -> Element {
                         div { class: "players-entry",
                             div { "{p.username}" }
                             div { class: "players-elo-change elo gain cool-glow",
-                                img { class: "icon", src: ARROW_UP_SVG}
+                                IconArrowUp {}
                                 "{p.elo_change}"
                             }
                         }
@@ -101,7 +102,7 @@ fn GameCard(game: GameSearchItem) -> Element {
                         div { class: "players-entry",
                             div {  "{p.username}" }
                             div { class: "players-elo-change elo loss cool-glow",
-                                img { class: "icon", src: ARROW_DOWN_SVG}
+                                IconArrowDown {}
                                 "{p.elo_change}"
                             }
                         }

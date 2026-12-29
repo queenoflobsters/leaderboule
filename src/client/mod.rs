@@ -9,6 +9,9 @@ pub mod components;
 /// Gêrant le routing
 pub mod route;
 
+/// Thème clair / sombre / système
+pub mod theme;
+
 /// Composant de la page du compte
 pub mod account;
 
