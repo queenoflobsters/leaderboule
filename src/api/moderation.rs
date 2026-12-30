@@ -55,6 +55,7 @@ pub struct AuditEntry {
 pub struct ModerationGamePlayer {
     pub user_id: String,
     pub username: String,
+    pub elo: i64,
     pub elo_change: i64,
     pub won: bool,
 }

@@ -16,12 +16,16 @@ use crate::{
         types::{SanctionKind, UserRole, UserStatus},
         utils,
     },
-    client::{components::page_switcher::PageSwitcher, page_not_found::PageNotFound, route::Route},
+    client::{
+        components::{
+            icons::{IconReload, IconShield},
+            page_switcher::PageSwitcher,
+            team_entry::TeamEntry,
+        },
+        page_not_found::PageNotFound,
+        route::Route,
+    },
 };
-
-const SHIELD_SVG: Asset = asset!("assets/icons/shield.svg");
-const CLOSE_SVG: Asset = asset!("assets/icons/close.svg");
-const RELOAD_SVG: Asset = asset!("assets/icons/reload.svg");
 
 /// Garde de route côté client : un non-admin voit la 404.
 #[component]
@@ -94,7 +98,7 @@ fn ModerationDashboard() -> Element {
             header { class: "moderation-header",
                 div {
                     h1 { class: "moderation-title",
-                        img { class: "icon moderation-title-icon", src: SHIELD_SVG, alt: "" }
+                        IconShield { class: "icon moderation-title-icon".to_string() }
                         "Modération"
                     }
                     p { class: "moderation-subtitle",
@@ -108,7 +112,7 @@ fn ModerationDashboard() -> Element {
                         r#type: "button",
                         aria_label: "Rafraîchir",
                         onclick: move |_| refresh += 1,
-                        img { class: "icon", src: RELOAD_SVG, alt: "" }
+                        IconReload {}
                     }
                 }
             }
@@ -1091,7 +1095,7 @@ fn GamesDashboard() -> Element {
                     r#type: "button",
                     aria_label: "Rafraîchir",
                     onclick: move |_| refresh += 1,
-                    img { class: "icon", src: RELOAD_SVG, alt: "" }
+                    IconReload {}
                 }
             }
 
@@ -1191,21 +1195,25 @@ fn GameEditor(game_id: String) -> Element {
 #[component]
 fn GameEditorForm(game: ModerationGameSummary) -> Element {
     let nav = use_navigator();
-    let winning_initial: Vec<String> = game
+    let to_team_member = |player: &ModerationGamePlayer| global::UserSearchItem {
+        username: player.username.clone(),
+        elo: player.elo.max(0) as u64,
+    };
+    let winning_initial: Vec<global::UserSearchItem> = game
         .players
         .iter()
         .filter(|player| player.won)
-        .map(|player| player.username.clone())
+        .map(to_team_member)
         .collect();
-    let losing_initial: Vec<String> = game
+    let losing_initial: Vec<global::UserSearchItem> = game
         .players
         .iter()
         .filter(|player| !player.won)
-        .map(|player| player.username.clone())
+        .map(to_team_member)
         .collect();
 
-    let mut won_score = use_signal(|| game.won_score.max(0) as u64);
-    let mut lost_score = use_signal(|| game.lost_score.max(0) as u64);
+    let won_score = use_signal(|| game.won_score.max(0) as u64);
+    let lost_score = use_signal(|| game.lost_score.max(0) as u64);
     let winning_team = use_signal(move || winning_initial.clone());
     let losing_team = use_signal(move || losing_initial.clone());
     let mut loading = use_signal(|| false);
@@ -1216,11 +1224,13 @@ fn GameEditorForm(game: ModerationGameSummary) -> Element {
     let save = {
         let game_id = game_id.clone();
         move |_| {
-            if won_score() > 13 || lost_score() > 13 {
+            let won = won_score();
+            let lost = lost_score();
+            if won > 13 || lost > 13 {
                 feedback.set(Some((false, "Le score maximum est de 13.".to_string())));
                 return;
             }
-            if won_score() <= lost_score() {
+            if won <= lost {
                 feedback.set(Some((
                     false,
                     "Le score gagnant doit être strictement supérieur au score perdant."
@@ -1228,14 +1238,16 @@ fn GameEditorForm(game: ModerationGameSummary) -> Element {
                 )));
                 return;
             }
-            if won_score() < 3 {
+            if won < 3 {
                 feedback.set(Some((
                     false,
                     "Le score gagnant doit être au moins 3.".to_string(),
                 )));
                 return;
             }
-            if winning_team().is_empty() || losing_team().is_empty() {
+            let winning = winning_team();
+            let losing = losing_team();
+            if winning.is_empty() || losing.is_empty() {
                 feedback.set(Some((
                     false,
                     "Les deux équipes doivent contenir au moins un joueur.".to_string(),
@@ -1245,10 +1257,10 @@ fn GameEditorForm(game: ModerationGameSummary) -> Element {
 
             let input = GameEditInput {
                 game_id: game_id.clone(),
-                won_score: won_score(),
-                lost_score: lost_score(),
-                winning_team: winning_team(),
-                losing_team: losing_team(),
+                won_score: won,
+                lost_score: lost,
+                winning_team: winning.into_iter().map(|member| member.username).collect(),
+                losing_team: losing.into_iter().map(|member| member.username).collect(),
             };
             loading.set(true);
             feedback.set(None);
@@ -1304,71 +1316,18 @@ fn GameEditorForm(game: ModerationGameSummary) -> Element {
                 "Modifier cette partie annule d'abord son ancien Elo pour tous les joueurs, puis applique le nouveau calcul. Les stats gagnées/perdues sont recalculées."
             }
 
-            div { class: "moderation-game-editor",
-                div { class: "moderation-score-row",
-                    div { class: "moderation-score-block",
-                        label { class: "moderation-label", "Score gagnant" }
-                        div { class: "moderation-score-controls",
-                            button {
-                                class: "score-input-button",
-                                r#type: "button",
-                                onclick: move |_| won_score.set(won_score().saturating_sub(1)),
-                                "−"
-                            }
-                            input {
-                                class: "score-input-field",
-                                r#type: "number",
-                                min: "3",
-                                max: "13",
-                                value: "{won_score}",
-                                oninput: move |evt| won_score.set(evt.value().parse::<u64>().unwrap_or(0).min(13)),
-                            }
-                            button {
-                                class: "score-input-button",
-                                r#type: "button",
-                                onclick: move |_| won_score.set((won_score() + 1).min(13)),
-                                "+"
-                            }
-                        }
-                    }
-                    div { class: "moderation-score-block",
-                        label { class: "moderation-label", "Score perdant" }
-                        div { class: "moderation-score-controls",
-                            button {
-                                class: "score-input-button",
-                                r#type: "button",
-                                onclick: move |_| lost_score.set(lost_score().saturating_sub(1)),
-                                "−"
-                            }
-                            input {
-                                class: "score-input-field",
-                                r#type: "number",
-                                min: "0",
-                                max: "12",
-                                value: "{lost_score}",
-                                oninput: move |evt| lost_score.set(evt.value().parse::<u64>().unwrap_or(0).min(13)),
-                            }
-                            button {
-                                class: "score-input-button",
-                                r#type: "button",
-                                onclick: move |_| lost_score.set((lost_score() + 1).min(13)),
-                                "+"
-                            }
-                        }
-                    }
+            div { class: "team-entry-container",
+                TeamEntry {
+                    title: "Équipe Gagnante".to_string(),
+                    score: won_score,
+                    members: winning_team,
+                    other_members: Some(losing_team),
                 }
-
-                TeamEditor {
-                    title: "Équipe gagnante".to_string(),
-                    own: winning_team,
-                    other: losing_team,
-                    accent: "won",
-                }
-                TeamEditor {
-                    title: "Équipe perdante".to_string(),
-                    own: losing_team,
-                    other: winning_team,
-                    accent: "lost",
+                TeamEntry {
+                    title: "Équipe Perdante".to_string(),
+                    score: lost_score,
+                    members: losing_team,
+                    other_members: Some(winning_team),
                 }
             }
 
@@ -1391,121 +1350,5 @@ fn GameEditorForm(game: ModerationGameSummary) -> Element {
                 }
             }
         }
-    }
-}
-
-#[component]
-fn TeamEditor(
-    title: String,
-    own: Signal<Vec<String>>,
-    other: Signal<Vec<String>>,
-    accent: String,
-) -> Element {
-    let mut search_input = use_signal(String::new);
-    let mut search_query = use_signal(String::new);
-    let mut debounce_task = use_signal(|| None::<Task>);
-
-    let on_input = move |evt: Event<FormData>| {
-        let value = evt.value();
-        search_input.set(value.clone());
-        if let Some(task) = debounce_task.take() {
-            task.cancel();
-        }
-        let task = spawn(async move {
-            #[cfg(target_arch = "wasm32")]
-            gloo_timers::future::TimeoutFuture::new(300).await;
-            search_query.set(value);
-        });
-        debounce_task.set(Some(task));
-    };
-
-    let on_add = move |username: String| {
-        if own().contains(&username) || other().contains(&username) {
-            return;
-        }
-        own.write().push(username);
-        search_input.set(String::new());
-        search_query.set(String::new());
-    };
-
-    rsx! {
-        section { class: "moderation-panel moderation-team-editor {accent}",
-            h2 { "{title}" }
-            div { class: "moderation-chips",
-                if own().is_empty() {
-                    span { class: "moderation-meta", "Équipe vide" }
-                }
-                for (index, username) in own().iter().cloned().enumerate() {
-                    span { class: "moderation-chip {accent}", key: "{username}",
-                        "{username}"
-                        button {
-                            class: "chip-remove",
-                            r#type: "button",
-                            aria_label: "Retirer {username}",
-                            onclick: move |_| { _ = own.write().remove(index); },
-                            img { class: "icon", src: CLOSE_SVG, alt: "" }
-                        }
-                    }
-                }
-            }
-
-            input {
-                class: "search-input",
-                r#type: "search",
-                placeholder: "Ajouter un joueur...",
-                value: "{search_input}",
-                oninput: on_input,
-            }
-
-            if !search_input().trim().is_empty() {
-                div { class: "moderation-search-results",
-                    SuspenseBoundary {
-                        fallback: |_| rsx! { p { class: "moderation-meta", "Recherche..." } },
-                        PlayerSearchResults { search_query, on_add }
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[component]
-fn PlayerSearchResults(search_query: ReadSignal<String>, on_add: EventHandler<String>) -> Element {
-    let results = use_server_future(move || {
-        let query = search_query();
-        async move {
-            if query.trim().is_empty() {
-                Ok(Vec::<global::UserSearchItem>::new())
-            } else {
-                global::search_user(query).await
-            }
-        }
-    })?;
-
-    if search_query().trim().is_empty() {
-        return rsx! { p { class: "moderation-meta", "Recherche..." } };
-    }
-
-    match results() {
-        Some(Ok(items)) => rsx! {
-            if items.is_empty() {
-                p { class: "moderation-meta", "Aucun joueur trouvé" }
-            }
-            for item in items.iter() {
-                button {
-                    class: "moderation-search-item",
-                    key: "{item.username}",
-                    r#type: "button",
-                    onclick: {
-                        let username = item.username.clone();
-                        move |_| on_add.call(username.clone())
-                    },
-                    span { "{item.username}" }
-                    span { class: "chip-elo", "{item.elo}" }
-                }
-            }
-        },
-        Some(Err(error)) => rsx! { p { class: "form-error", "{error}" } },
-        None => rsx! { p { class: "moderation-meta", "Recherche..." } },
     }
 }

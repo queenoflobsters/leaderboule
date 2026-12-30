@@ -1,15 +1,13 @@
 use crate::{
     api::db::current_user::{self, AccessInfo},
-    client::route::Route,
+    client::{
+        components::icons::{
+            IconAccount, IconBook, IconHamburger, IconLeaderboard, IconPen, IconShield,
+        },
+        route::Route,
+    },
 };
 use dioxus::prelude::*;
-
-const HAMBURGER_SVG: Asset = asset!("assets/icons/hamburger.svg");
-const LEADERBOARD_SVG: Asset = asset!("assets/icons/leaderboard.svg");
-const ACCOUNT_SVG: Asset = asset!("assets/icons/account.svg");
-const PEN_SVG: Asset = asset!("assets/icons/pen.svg");
-const BOOK_SVG: Asset = asset!("assets/icons/book.svg");
-const SHIELD_SVG: Asset = asset!("assets/icons/shield.svg");
 
 #[component]
 pub fn Navbar() -> Element {
@@ -49,10 +47,7 @@ pub fn Navbar() -> Element {
                 r#type: "button",
                 aria_label: "Ouvrir le menu",
                 onclick: move |_| is_open.toggle(),
-                img {
-                    src: HAMBURGER_SVG,
-                    alt: "",
-                }
+                IconHamburger {}
             }
             div { {current_route.title()} }
         }
@@ -67,7 +62,7 @@ pub fn Navbar() -> Element {
                         to: Route::Leaderboard {},
                         active_class: "active-route",
                         onclick: on_link_click,
-                        img { class: "icon", src: LEADERBOARD_SVG, }
+                        IconLeaderboard {}
                         {Route::Leaderboard.title()}
                     }
                     Link {
@@ -75,7 +70,7 @@ pub fn Navbar() -> Element {
                         to: Route::NewGame {},
                         active_class: "active-route",
                         onclick: on_link_click,
-                        img { class: "icon", src: PEN_SVG, }
+                        IconPen {}
                         {Route::NewGame.title()}
                     }
                     Link {
@@ -83,7 +78,7 @@ pub fn Navbar() -> Element {
                         to: Route::History {},
                         active_class: "active-route",
                         onclick: on_link_click,
-                        img { class: "icon", src: BOOK_SVG, }
+                        IconBook {}
                         {Route::History.title()}
                     }
                     { if is_admin { rsx! {
@@ -92,7 +87,7 @@ pub fn Navbar() -> Element {
                             to: Route::Moderation {},
                             active_class: "active-route",
                             onclick: on_link_click,
-                            img { class: "icon", src: SHIELD_SVG, }
+                            IconShield {}
                             {Route::Moderation.title()}
                         }
                     }} else { rsx! {} } }
@@ -103,7 +98,7 @@ pub fn Navbar() -> Element {
                         to: Route::Account {},
                         active_class: "active-route",
                         onclick: on_link_click,
-                        img { class: "icon", src: ACCOUNT_SVG, }
+                        IconAccount {}
                         {username}
                     }
                 }

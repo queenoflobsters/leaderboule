@@ -1166,6 +1166,7 @@ async fn assemble_game_summaries(
             .push(ModerationGamePlayer {
                 user_id: user.id.to_string(),
                 username: user.username,
+                elo: user.elo,
                 elo_change: participation.elo_change,
                 won: participation.won,
             });

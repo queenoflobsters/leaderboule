@@ -1,11 +1,12 @@
-use crate::{api::db::global::{self, LeaderboardSortMethod, LeaderboardUserCard}, client::components::{page_switcher::PageSwitcher, search_banner::SearchBanner}};
-use dioxus::{prelude::*};
-
-const TROPHY_SVG: Asset = asset!("assets/icons/trophy.svg");
-const BROKEN_HEART_SVG: Asset = asset!("assets/icons/broken-heart.svg");
-const TOTAL_SVG: Asset = asset!("assets/icons/total.svg");
-const PERCENT_SVG: Asset = asset!("assets/icons/percent.svg");
-const HASH_SVG: Asset = asset!("assets/icons/hash.svg");
+use crate::{
+    api::db::global::{self, LeaderboardSortMethod, LeaderboardUserCard},
+    client::components::{
+        icons::{IconBrokenHeart, IconHash, IconPercent, IconTotal, IconTrophy},
+        page_switcher::PageSwitcher,
+        search_banner::SearchBanner,
+    },
+};
+use dioxus::prelude::*;
 
 #[component]
 pub fn Leaderboard() -> Element {
@@ -97,24 +98,24 @@ fn UserCard(use_index: Option<usize>, user: LeaderboardUserCard) -> Element {
             div { class: "player-elo", "{user.elo}" }
             div { class: "player-stats",
                 span { class: "stat-container games-won",
-                    img { class: "icon", src: TROPHY_SVG}
+                    IconTrophy {}
                     "{user.games_won}"
                 }
                 span { class: "stat-container games-lost",
-                    img { class: "icon", src: BROKEN_HEART_SVG}
+                    IconBrokenHeart {}
                     "{user.games_lost}"
                 }
                 span { class: "stat-container games-played",
-                    img { class: "icon", src: TOTAL_SVG}
+                    IconTotal {}
                     "{user.games_played}"
                 }
                 span { class: "stat-container ratio",
-                    img { class: "icon", src: PERCENT_SVG}
+                    IconPercent {}
                     "{user.win_ratio:.1}"
                 }
             }
             div { class : "player-rank",
-                img { class: "icon", src: HASH_SVG}
+                IconHash {}
                 "{user.rank.unwrap_or(0)}"
             }
         }

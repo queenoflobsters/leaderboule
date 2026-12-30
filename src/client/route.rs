@@ -10,6 +10,7 @@ use crate::client::{
     navbar::Navbar,
     new_game::NewGame,
     page_not_found::PageNotFound,
+    theme::{self, ThemeMode},
 };
 use dioxus::prelude::*;
 
@@ -85,6 +86,15 @@ impl Route {
 }
 
 pub fn app() -> Element {
+    // Démarre toujours sur `System` pendant le SSR et le premier rendu client
+    // (pour éviter tout mismatch d'hydratation), puis recharge `localStorage`
+    // côté navigateur dans `use_effect`.
+    let theme = use_context_provider(|| Signal::new(ThemeMode::default()));
+
+    use_effect(move || {
+        theme::init_theme(theme);
+    });
+
     rsx! {
         document::Stylesheet { href : MAIN_CSS }
         Router::<Route> { }

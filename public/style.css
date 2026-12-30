@@ -1,15 +1,35 @@
-/* Page d'accueil statique : styles autonomes, sans framework CSS. */
+/* Page d'accueil statique : styles autonomes, sans framework CSS.
+   Utilise la même palette et le même mécanisme de thème que l'application
+   (`color-scheme` + `light-dark()` + attribut `data-theme` sur `<html>`). */
 
 @import url("https://fonts.googleapis.com/css2?family=Ubuntu:wght@400;500;700&display=swap");
 
-:root {
+:root,
+:root[data-theme="system"] {
+  color-scheme: light dark;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
   color-scheme: dark;
-  --landing-bg: #111111;
-  --landing-text: #f4f4f4;
-  --landing-text-muted: #b4b4b4;
-  --landing-accent: #840000;
-  --landing-accent-bright: #fc5356;
-  --landing-focus: #8ab4ff;
+}
+
+:root {
+  --landing-primary: #a22f10;
+  --landing-primary-hover: light-dark(#8a250c, #b83b1b);
+  --landing-secondary: #ffe7c1;
+  --landing-bg: light-dark(#fff6e7, #1a1a1c);
+  --landing-glow: light-dark(#ffe7c1, #2b2b30);
+  --landing-title: light-dark(#a22f10, #f2f2f4);
+  --landing-text: light-dark(#2e150c, #f2f2f4);
+  --landing-text-muted: light-dark(#5d3825, #c2c2c9);
+  --landing-focus: light-dark(#a22f10, #f78b6e);
+  --landing-on-primary: #ffffff;
+  --landing-shadow: light-dark(rgb(80 32 10 / 14%), rgb(0 0 0 / 45%));
+  --landing-shadow-hover: light-dark(rgb(80 32 10 / 22%), rgb(0 0 0 / 55%));
   --landing-radius: 0.9rem;
 }
 
@@ -23,12 +43,13 @@ body {
   min-height: 100dvh;
   margin: 0;
   background:
-    radial-gradient(circle at 50% 20%, #1d1d1d 0, transparent 34rem),
+    radial-gradient(circle at 50% 20%, var(--landing-glow) 0, transparent 34rem),
     var(--landing-bg);
   color: var(--landing-text);
   font-family: Ubuntu, "Segoe UI", Tahoma, Geneva, Verdana, sans-serif;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
+  transition: background-color 220ms ease, color 220ms ease;
 }
 
 .landing {
@@ -44,6 +65,7 @@ body {
 
 .landing h1 {
   margin: 0;
+  color: var(--landing-title);
   font-size: clamp(2.2rem, 8vw, 3.8rem);
   letter-spacing: -0.02em;
 }
@@ -61,24 +83,26 @@ body {
   justify-content: center;
   margin-top: 0.5rem;
   padding: 1rem 2.5rem;
-  border: 1px solid color-mix(in srgb, var(--landing-accent-bright) 35%, transparent);
+  border: 1px solid var(--landing-primary);
   border-radius: var(--landing-radius);
-  background-color: var(--landing-accent);
-  box-shadow: 0 12px 32px rgb(0 0 0 / 35%);
-  color: #ffffff;
+  background-color: var(--landing-primary);
+  box-shadow: 0 12px 32px var(--landing-shadow);
+  color: var(--landing-on-primary);
   font-size: 1.2rem;
   font-weight: 700;
   letter-spacing: 0.04em;
   text-decoration: none;
   transition:
     background-color 160ms ease,
+    border-color 160ms ease,
     box-shadow 160ms ease,
     transform 160ms ease;
 }
 
 .access-button:hover {
-  background-color: color-mix(in srgb, var(--landing-accent) 82%, white 18%);
-  box-shadow: 0 16px 38px rgb(0 0 0 / 45%);
+  border-color: var(--landing-primary-hover);
+  background-color: var(--landing-primary-hover);
+  box-shadow: 0 16px 38px var(--landing-shadow-hover);
   transform: translateY(-2px);
 }
 

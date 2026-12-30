@@ -18,30 +18,76 @@
 
 /* 1. Design tokens ------------------------------------------------------- */
 
-:root {
-  color-scheme: dark;
+/* Le thème est piloté par `color-scheme` + la fonction CSS `light-dark()` :
+   - `:root` (ou `data-theme="system"`) -> suit `prefers-color-scheme` (défaut) ;
+   - `data-theme="light"` -> force le thème clair ;
+   - `data-theme="dark"` -> force le thème sombre.
+   Aucun doublon de variables entre les thèmes, et le navigateur applique aussi
+   `color-scheme` à ses contrôles natifs (listes déroulantes, scrollbars...). */
+:root,
+:root[data-theme="system"] {
+  color-scheme: light dark;
+}
 
-  /* Palette : on conserve l'ambiance sombre, le rouge du club et les
-     couleurs sémantiques (victoire, défaite, elo, podium). */
-  --color-bg: #111111;
-  --color-bg-elevated: #171717;
-  --color-surface: #222222;
-  --color-surface-hover: #2c2c2c;
-  --color-surface-strong: #333333;
-  --color-border: #3f3f3f;
-  --color-border-strong: #5a5a5a;
-  --color-text: #f4f4f4;
-  --color-text-muted: #b4b4b4;
-  --color-text-soft: #8a8a8a;
-  --color-accent: #fc5356;
-  --color-accent-strong: #840000;
-  --color-blue: #3a76f5;
-  --color-gold: goldenrod;
-  --color-silver: #c9c9c9;
-  --color-bronze: #cd7f32;
-  --color-green: #0ecc08;
-  --color-red: #fc2a2e;
-  --color-focus: #8ab4ff;
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+:root {
+  /* Couleurs de marque : primaire terracotta et secondaire crème. */
+  --color-primary: #a22f10;
+  --color-primary-hover: light-dark(#8a250c, #b83b1b);
+  --color-on-primary: #ffffff;
+  --color-secondary: #ffe7c1;
+  --color-secondary-surface: light-dark(#ffe7c1, #26262a);
+  --color-on-secondary: #2e150c;
+
+  /* Palette dérivée des deux couleurs de marque :
+     - en clair, fonds et surfaces sont des mélanges de `#ffe7c1` avec du blanc
+       (et du sable plus soutenu pour les bordures et survols) ;
+     - en sombre, les fonds et surfaces sont des gris foncés neutres pour laisser
+       ressortir la primaire `#a22f10` sur les boutons et accents. */
+  --color-bg: light-dark(#fff6e7, #1a1a1c);
+  --color-bg-elevated: light-dark(#fffcf8, #232326);
+  --color-bg-glow: light-dark(#ffe7c1, #2b2b30);
+  --color-surface: light-dark(#ffedd0, #2c2c30);
+  --color-surface-hover: light-dark(#ffe7c1, #37373c);
+  --color-surface-strong: light-dark(#fbe0ba, #424248);
+  --color-border: light-dark(#e5be92, #3d3d44);
+  --color-border-strong: light-dark(#c98e5a, #5e5e68);
+
+  /* Textes */
+  --color-text: light-dark(#2e150c, #f2f2f4);
+  --color-text-muted: light-dark(#5d3825, #c2c2c9);
+  --color-text-soft: light-dark(#7a523b, #a1a1aa);
+
+  /* Accents et couleurs sémantiques : la primaire `#a22f10` reste utilisée pour
+     les boutons ; en sombre l'accent texte est éclairci (`#f78b6e`, même teinte)
+     pour garder un contraste WCAG AA sur les fonds gris foncés. */
+  --color-accent: light-dark(#a22f10, #f78b6e);
+  --color-blue: light-dark(#2b648f, #83bce3);
+  --color-gold: light-dark(#8a5a00, #eec45d);
+  --color-silver: light-dark(#8d867b, #cfc6ba);
+  --color-bronze: light-dark(#b26a35, #dc975e);
+  --color-green: light-dark(#23722b, #7ccf7a);
+  --color-green-hover: light-dark(#1c5f23, #90d98d);
+  --color-on-green: light-dark(#ffffff, #112611);
+  --color-red: light-dark(#b42318, #fb857d);
+  --color-focus: light-dark(#a22f10, #f78b6e);
+  --color-danger-bg: light-dark(#b42318, #c43d2b);
+  --color-danger-bg-hover: light-dark(#941b12, #c94230);
+  --color-on-danger: #ffffff;
+  --color-warning-bg: light-dark(#8a5800, #e5a93b);
+  --color-warning-bg-hover: light-dark(#724900, #f0ba52);
+  --color-on-warning: light-dark(#ffffff, #241505);
+  --color-glow: light-dark(
+    color-mix(in srgb, currentColor 12%, transparent),
+    color-mix(in srgb, currentColor 55%, transparent)
+  );
 
   /* Typographie */
   --font-sans: Ubuntu, "Segoe UI", Tahoma, Geneva, Verdana, sans-serif;
@@ -69,11 +115,12 @@
   --radius-md: 0.65rem;
   --radius-lg: 0.9rem;
   --radius-full: 100rem;
-  --shadow-sm: 0 1px 2px rgb(0 0 0 / 35%);
-  --shadow-md: 0 10px 28px rgb(0 0 0 / 28%);
-  --shadow-lg: 0 20px 60px rgb(0 0 0 / 42%);
+  --shadow-sm: 0 1px 2px light-dark(rgb(80 32 10 / 10%), rgb(0 0 0 / 40%));
+  --shadow-md: 0 10px 28px light-dark(rgb(80 32 10 / 12%), rgb(0 0 0 / 45%));
+  --shadow-lg: 0 20px 60px light-dark(rgb(80 32 10 / 18%), rgb(0 0 0 / 60%));
 
   /* Mise en page */
+  --score-input-height: 2.75rem;
   --header-height: 4rem;
   --sidebar-width: 18rem;
   --content-width: 30rem;
@@ -101,13 +148,14 @@ body {
   min-height: 100dvh;
   margin: 0;
   background:
-    radial-gradient(circle at 50% -10rem, #1d1d1d 0, transparent 42rem),
+    radial-gradient(circle at 50% -10rem, var(--color-bg-glow) 0, transparent 42rem),
     var(--color-bg);
   color: var(--color-text);
   font-family: var(--font-sans);
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
+  transition: background-color var(--transition-base), color var(--transition-base);
 }
 
 h1,
@@ -142,7 +190,9 @@ img {
 }
 
 button,
-input {
+input,
+select,
+textarea {
   font: inherit;
 }
 
@@ -274,10 +324,16 @@ input:focus {
 }
 
 .hamburger.open {
-  background-color: var(--color-accent-strong);
+  background-color: var(--color-primary);
+  color: var(--color-on-primary);
 }
 
-.hamburger img {
+.hamburger.open:hover:not(:disabled) {
+  background-color: var(--color-primary-hover);
+  color: var(--color-on-primary);
+}
+
+.hamburger .icon {
   width: 1.6rem;
   height: 1.6rem;
 }
@@ -350,8 +406,8 @@ input:focus {
 }
 
 .link-entry.active-route {
-  background-color: var(--color-accent-strong);
-  color: #ffffff;
+  background-color: var(--color-primary);
+  color: var(--color-on-primary);
 }
 
 .link-entry .icon {
@@ -387,7 +443,7 @@ input:focus {
     var(--space-4)
     calc(var(--space-4) + var(--space-1));
   overflow: hidden;
-  border: 1px solid transparent;
+  border: 1px solid var(--color-border);
   border-radius: var(--radius-md);
   background: linear-gradient(135deg, var(--color-surface), var(--color-bg-elevated));
   box-shadow: var(--shadow-sm);
@@ -419,7 +475,7 @@ input:focus {
   font-size: var(--text-lg);
   font-weight: 700;
   text-align: right;
-  text-shadow: 0 0 0.5em color-mix(in srgb, currentColor 70%, transparent);
+  text-shadow: 0 0 0.5em var(--color-glow);
 }
 
 .player-stats {
@@ -542,16 +598,20 @@ input:focus {
 }
 
 .sort-button.active {
-  border-color: color-mix(in srgb, var(--color-blue) 70%, white 10%);
-  background-color: var(--color-blue);
+  border-color: var(--color-primary);
+  background-color: var(--color-primary);
+  color: var(--color-on-primary);
 }
 
 .reload-button {
-  background-color: var(--color-accent-strong);
+  border-color: var(--color-primary);
+  background-color: var(--color-primary);
+  color: var(--color-on-primary);
 }
 
 .reload-button:hover:not(:disabled) {
-  background-color: color-mix(in srgb, var(--color-accent-strong) 78%, white 22%);
+  border-color: var(--color-primary-hover);
+  background-color: var(--color-primary-hover);
 }
 
 .sort-menu {
@@ -698,8 +758,14 @@ input:focus {
 }
 
 .account-icon {
-  width: clamp(5rem, 22vw, 8rem);
-  height: auto;
+  width: clamp(5.5rem, 24vw, 8rem);
+  height: clamp(5.5rem, 24vw, 8rem);
+  padding: var(--space-4);
+  border: 1px solid color-mix(in srgb, var(--color-primary) 25%, var(--color-border));
+  border-radius: var(--radius-full);
+  background-color: var(--color-secondary);
+  color: var(--color-primary);
+  box-shadow: var(--shadow-sm);
 }
 
 .username-title {
@@ -790,6 +856,72 @@ input:focus {
   color: var(--color-accent);
 }
 
+/* --- Sélecteur de thème (compte) ---------------------------------------- */
+
+.theme-settings-container {
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.theme-settings-header {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.theme-settings-title {
+  font-size: var(--text-md);
+  font-weight: 700;
+}
+
+.theme-settings-description {
+  color: var(--color-text-soft);
+  font-size: var(--text-sm);
+}
+
+.theme-switch {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-1);
+  padding: var(--space-1);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background-color: var(--color-secondary-surface);
+}
+
+.theme-switch-option {
+  min-width: 0;
+  padding: var(--space-2) var(--space-2);
+  border-color: transparent;
+  background-color: transparent;
+  color: var(--color-text-muted);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.theme-switch-option:hover:not(:disabled):not(.active) {
+  background-color: color-mix(in srgb, var(--color-bg-elevated) 65%, transparent);
+  color: var(--color-text);
+}
+
+.theme-switch-option.active {
+  border-color: var(--color-primary);
+  background-color: var(--color-primary);
+  color: var(--color-on-primary);
+}
+
+.theme-switch-option.active:hover:not(:disabled) {
+  border-color: var(--color-primary-hover);
+  background-color: var(--color-primary-hover);
+  color: var(--color-on-primary);
+}
+
+.theme-switch-icon {
+  width: 1.15em;
+  height: 1.15em;
+}
+
 .management-container {
   flex-direction: column;
   gap: var(--space-3);
@@ -844,13 +976,14 @@ input:focus {
 .important-button {
   width: 100%;
   margin-top: var(--space-1);
-  border-color: color-mix(in srgb, var(--color-accent-strong) 65%, var(--color-border));
-  background-color: var(--color-accent-strong);
-  color: #ffffff;
+  border-color: var(--color-primary);
+  background-color: var(--color-primary);
+  color: var(--color-on-primary);
 }
 
 .important-button:hover:not(:disabled) {
-  background-color: color-mix(in srgb, var(--color-accent-strong) 80%, white 20%);
+  border-color: var(--color-primary-hover);
+  background-color: var(--color-primary-hover);
 }
 
 /* Les liens stylés comme des boutons n'héritent pas des styles de `button`. */
@@ -860,7 +993,7 @@ a.important-button {
   justify-content: center;
   gap: var(--space-2);
   padding: 0.65rem 1rem;
-  border: 1px solid color-mix(in srgb, var(--color-accent-strong) 65%, var(--color-border));
+  border: 1px solid var(--color-primary);
   border-radius: var(--radius-sm);
   font-weight: 700;
   text-decoration: none;
@@ -941,8 +1074,8 @@ a.important-button:active {
   width: 1.7rem;
   height: 1.7rem;
   border-radius: var(--radius-full);
-  background-color: var(--color-surface);
-  color: var(--color-text);
+  background-color: var(--color-secondary);
+  color: var(--color-on-secondary);
   font-size: var(--text-sm);
   font-weight: 700;
 }
@@ -956,13 +1089,14 @@ a.important-button:active {
 .login-button {
   align-self: flex-end;
   min-width: 10rem;
-  border-color: color-mix(in srgb, var(--color-accent) 40%, transparent);
-  color: var(--color-accent);
-  text-shadow: 0 0 0.5em color-mix(in srgb, currentColor 70%, transparent);
+  border-color: var(--color-primary);
+  background-color: var(--color-primary);
+  color: var(--color-on-primary);
 }
 
 .login-button:hover:not(:disabled) {
-  background-color: color-mix(in srgb, var(--color-accent) 12%, var(--color-surface));
+  border-color: var(--color-primary-hover);
+  background-color: var(--color-primary-hover);
 }
 
 .forgot-password-button {
@@ -1029,24 +1163,26 @@ a.important-button:active {
 
 .score-input {
   display: flex;
-  align-items: center;
   justify-content: center;
   gap: var(--space-3);
+  height: var(--score-input-height);
 }
 
 .score-input-button {
   flex: none;
-  width: 2.75rem;
-  height: 2.75rem;
+  aspect-ratio: 1;
+  height: 100%;
   padding: 0;
 }
 
 .score-input-field {
   width: 4.5rem;
-  padding: var(--space-2);
+  height: 100%;
+  padding: 0 var(--space-2);
   font-size: var(--text-xl);
   font-weight: 700;
   font-variant-numeric: tabular-nums;
+  line-height: 1;
   text-align: center;
 }
 
@@ -1165,13 +1301,13 @@ a.important-button:active {
   min-width: 14rem;
   border-color: transparent;
   background-color: var(--color-green);
-  color: #081008;
+  color: var(--color-on-green);
   font-size: var(--text-lg);
   box-shadow: 0 0 1.5rem color-mix(in srgb, var(--color-green) 20%, transparent);
 }
 
 .validate-button:hover:not(:disabled) {
-  background-color: color-mix(in srgb, var(--color-green) 84%, white 16%);
+  background-color: var(--color-green-hover);
 }
 
 /* --- Pagination --------------------------------------------------------- */
@@ -1220,7 +1356,7 @@ a.important-button:active {
   font-weight: 700;
   letter-spacing: 0.08em;
   line-height: 1;
-  text-shadow: 0 0 1rem color-mix(in srgb, currentColor 35%, transparent);
+  text-shadow: 0 0 1rem var(--color-glow);
 }
 
 .not-found-message {
@@ -1530,7 +1666,7 @@ a.important-button:active {
   padding: 0.7rem 0.85rem;
   border: 1px solid var(--color-border);
   border-radius: var(--radius-sm);
-  background-color: var(--color-surface-strong);
+  background-color: var(--color-surface);
   color: var(--color-text);
   font: inherit;
 }
@@ -1567,23 +1703,25 @@ a.important-button:active {
 }
 
 .warning-button {
-  border-color: color-mix(in srgb, var(--color-gold) 65%, var(--color-border));
-  background-color: color-mix(in srgb, var(--color-gold) 72%, black 28%);
-  color: #ffffff;
+  border-color: var(--color-warning-bg);
+  background-color: var(--color-warning-bg);
+  color: var(--color-on-warning);
 }
 
 .warning-button:hover:not(:disabled) {
-  background-color: color-mix(in srgb, var(--color-gold) 82%, black 18%);
+  border-color: var(--color-warning-bg-hover);
+  background-color: var(--color-warning-bg-hover);
 }
 
 .danger-button {
-  border-color: color-mix(in srgb, var(--color-red) 65%, var(--color-border));
-  background-color: color-mix(in srgb, var(--color-red) 62%, black 38%);
-  color: #ffffff;
+  border-color: var(--color-danger-bg);
+  background-color: var(--color-danger-bg);
+  color: var(--color-on-danger);
 }
 
 .danger-button:hover:not(:disabled) {
-  background-color: color-mix(in srgb, var(--color-red) 75%, black 25%);
+  border-color: var(--color-danger-bg-hover);
+  background-color: var(--color-danger-bg-hover);
 }
 
 .moderation-timeline {
@@ -1749,24 +1887,6 @@ a.important-button:active {
   font-variant-numeric: tabular-nums;
 }
 
-.chip-remove {
-  width: 1.3rem;
-  height: 1.3rem;
-  padding: 0;
-  border: 0;
-  border-radius: 50%;
-  background-color: transparent;
-}
-
-.chip-remove:hover:not(:disabled) {
-  background-color: color-mix(in srgb, var(--color-accent) 20%, transparent);
-}
-
-.chip-remove .icon {
-  width: 0.9em;
-  height: 0.9em;
-}
-
 .moderation-warning {
   padding: var(--space-3) var(--space-4);
   border: 1px solid color-mix(in srgb, var(--color-gold) 35%, transparent);
@@ -1774,74 +1894,6 @@ a.important-button:active {
   background-color: color-mix(in srgb, var(--color-gold) 9%, transparent);
   color: var(--color-gold);
   font-size: var(--text-sm);
-}
-
-.moderation-game-editor {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-4);
-}
-
-.moderation-score-row {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--space-4);
-}
-
-.moderation-score-block {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-}
-
-.moderation-score-controls {
-  display: flex;
-  gap: var(--space-2);
-}
-
-.moderation-score-controls .score-input-field {
-  flex: 1;
-  min-width: 0;
-}
-
-.moderation-score-controls .score-input-button {
-  flex: none;
-}
-
-.moderation-team-editor.won h2 {
-  color: var(--color-green);
-}
-
-.moderation-team-editor.lost h2 {
-  color: var(--color-accent);
-}
-
-.moderation-search-results {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-1);
-  max-height: 14rem;
-  overflow-y: auto;
-  padding: var(--space-1);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-sm);
-  background-color: var(--color-bg-elevated);
-}
-
-.moderation-search-item {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-3);
-  padding: 0.45rem 0.6rem;
-  border: 1px solid transparent;
-  background-color: transparent;
-  text-align: left;
-}
-
-.moderation-search-item:hover:not(:disabled) {
-  border-color: var(--color-border);
-  background-color: var(--color-surface-hover);
 }
 
 .link-entry.admin-link {
@@ -1860,7 +1912,6 @@ a.important-button:active {
 
 @media (max-width: 30rem) {
   .moderation-user-row,
-  .moderation-score-row,
   .moderation-form-grid {
     grid-template-columns: 1fr;
   }
@@ -1888,7 +1939,7 @@ a.important-button:active {
 }
 
 .cool-glow {
-  filter: drop-shadow(0 0 0.35rem color-mix(in srgb, currentColor 75%, transparent));
+  filter: drop-shadow(0 0 0.35rem var(--color-glow));
 }
 
 .abnormal-state-message {
@@ -1965,6 +2016,12 @@ a.important-button:active {
   .validate-button {
     width: 100%;
     min-width: 0;
+  }
+
+  .theme-switch-option {
+    gap: var(--space-1);
+    padding: var(--space-2) var(--space-1);
+    font-size: var(--text-xs);
   }
 }
 
