@@ -36,17 +36,69 @@
 ### D1. Schema lifecycle: versioned migrations for existing production data (LOCKED)
 
 - **Current:** `init.sql` runs only when `users` is absent; there is no version table or checksum (`src/server/db.rs:76-115`, `AGENTS.md:42-45`).
-- **Decision (LOCKED) single-crate versioned SQL migrations, with production data preserved.** Move the current schema from `src/init.sql` into `migrations/0001_baseline.sql` as the baseline and add a server-only `src/server/migrations.rs` that embeds ordered `migrations/*.sql` files (`include_str!`) and is invoked during eager fail-fast startup before the server serves requests (D2); no separate migration crate/workspace, and `db.rs` no longer executes `init.sql` directly. Track applied migrations in `schema_migrations (version PRIMARY KEY, name, checksum, applied_at)`, wrap the migration run in a PostgreSQL session advisory lock so concurrent instances cannot migrate twice, apply each pending migration in its own transaction, validate checksums of already-applied files, and abort on drift. Existing production DB: on first D1 run, when `schema_migrations` is absent/empty and `users` exists, verify the expected baseline schema (core tables/columns, generated columns and `users_sync_best_elo` trigger per `src/init.sql`), then mark `0001_baseline` as applied **without replaying its DDL**; abort with a clear operator message if verification fails, and never reset/wipe/recreate the database. Fresh DB: apply `0001_baseline` transactionally, record it, then apply pending migrations (`0002+`). Every later schema change is a new additive forward migration; never edit an applied migration file, and take and verify a production backup before the first migration deployment. Migration failures (baseline verification, checksum mismatch, duplicate-email preflight for D6, SQL error) fail the migration/DB initialization with a clear error and log the failing version/cause; eager startup then exits non-zero before serving (D2).
+- **Decision (LOCKED) single-crate versioned SQL migrations, with production data preserved.**
+  - Move the current schema from `src/init.sql` into `migrations/0001_baseline.sql` as the baseline and add a server-only `src/server/migrations.rs` that embeds ordered `migrations/*.sql` files (`include_str!`) and is invoked during eager fail-fast startup before the server serves requests (D2).
+  - No separate migration crate/workspace, and `db.rs` no longer executes `init.sql` directly.
+  - Track applied migrations in `schema_migrations (version PRIMARY KEY, name, checksum, applied_at)`.
+  - Wrap the migration run in a PostgreSQL session advisory lock so concurrent instances cannot migrate twice.
+  - Apply each pending migration in its own transaction.
+  - Validate checksums of already-applied files, and abort on drift.
+  - Existing production DB: on first D1 run, when `schema_migrations` is absent/empty and `users` exists, verify the expected baseline schema (core tables/columns, generated columns and `users_sync_best_elo` trigger per `src/init.sql`), then mark `0001_baseline` as applied **without replaying its DDL**.
+  - Abort with a clear operator message if verification fails, and never reset/wipe/recreate the database.
+  - Fresh DB: apply `0001_baseline` transactionally, record it, then apply pending migrations (`0002+`).
+  - Every later schema change is a new additive forward migration.
+  - Never edit an applied migration file.
+  - Take and verify a production backup before the first migration deployment.
+  - Migration failures (baseline verification, checksum mismatch, duplicate-email preflight for D6, SQL error) fail the migration/DB initialization with a clear error and log the failing version/cause.
+  - Eager startup then exits non-zero before serving (D2).
 
 ### D2. Database initialization: eager fail-fast startup (LOCKED)
 
 - **Current:** lazy `OnceCell`; first DB access connects and bootstraps with `expect()` (`src/server/db.rs:30,46-74`).
-- **Decision (LOCKED) — eager fail-fast startup.** In the server startup path (`src/main.rs`), before the server serves any request, validate required configuration (`DATABASE_URL`, etc.), initialize the connection pool, run the D1 migration module, and perform any remaining bootstrap currently hidden in `db::get()` (env-admin sync semantics are governed by D5). Any failure—missing/invalid config, connection or checkout timeout, migration/baseline/checksum error, or bootstrap error—logs a clear operator message without secrets/PII and exits the process with a non-zero status immediately before the router serves traffic; there is no lazy first-request initialization and no in-process retry loop, relying instead on the container restart policy and Compose DB healthcheck (`docker-compose.yml:38-40`). `db::get()` returns `Result` and never panics (`expect`/`unwrap` removed from initialization and request paths); calling it before successful startup or after failed initialization returns a clear internal error rather than triggering lazy bootstrap. Startup is idempotent because D1 migrations are versioned/checksummed; later restarts verify the schema and skip already-applied migrations. Tests must cover startup success and non-zero exit paths; readiness/health endpoints (Phase 6) report ready only after initialization completed.
+- **Decision (LOCKED) — eager fail-fast startup.**
+  - In the server startup path (`src/main.rs`), before the server serves any request, validate required configuration (`DATABASE_URL`, etc.), initialize the connection pool, run the D1 migration module, and perform any remaining bootstrap currently hidden in `db::get()` (env-admin sync semantics are governed by D5).
+  - Any failure—missing/invalid config, connection or checkout timeout, migration/baseline/checksum error, or bootstrap error—logs a clear operator message without secrets/PII and exits the process with a non-zero status immediately before the router serves traffic.
+  - There is no lazy first-request initialization and no in-process retry loop, relying instead on the container restart policy and Compose DB healthcheck (`docker-compose.yml:38-40`).
+  - `db::get()` returns `Result` and never panics (`expect`/`unwrap` removed from initialization and request paths).
+  - Calling it before successful startup or after failed initialization returns a clear internal error rather than triggering lazy bootstrap.
+  - Startup is idempotent because D1 migrations are versioned/checksummed.
+  - Later restarts verify the schema and skip already-applied migrations.
+  - Tests must cover startup success and non-zero exit paths.
+  - Readiness/health endpoints (Phase 6) report ready only after initialization completed.
 
 ### D3. Error handling: shared typed `AppError` across server and client (LOCKED)
 
 - **Current:** outer `ServerFnError` plus inner `Result<_, String>`; raw `DbErr`/Argon2/reqwest strings reach clients (`src/server/db.rs:118-120`, `src/server/auth.rs:568-569`, `src/server/helloasso.rs:85-88`); server-function HTTP endpoints are internal-only (this UI is the sole consumer), so the wire contract can change without compatibility shims.
-- **Decision (LOCKED) — one shared typed `AppError` for the entire client/server boundary, implemented on both server and client.** Define `AppError` once in shared `src/api/error.rs` (no SeaORM/tokio/reqwest/server-only imports; `Debug + Clone + PartialEq + Eq + Serialize + Deserialize`, `Display`, `From<ServerFnError>`, status-code mapping) with a small closed set of variants: `Validation { field: Option<String>, message: String }` (400), `InvalidCredentials { message: String }` (401), `Unauthenticated` (401), `Forbidden { message: String }` (403), `NotFound { message: String }` (404), `Conflict { message: String }` (409), `RateLimited { retry_after_secs: Option<u64> }` (429), `ServiceUnavailable { message: String }` (503 for upstream failures such as Helloasso), `Network` (client-only transport/stream failure), and `Internal` (500, generic message with no source details). Every `#[server]` function returns `Result<T, AppError>` directly—no nested `Result<Result<T, String>, ServerFnError>` and no `ServerFnError` in API signatures; Dioxus 0.7 typed server-function errors serialize `AppError` in `ServerFnError::details` and reconstruct it on the client, while framework/transport failures convert through `From<ServerFnError>` (401/403/404/429 mapped by status, connectivity failures to `Network`, remaining framework/deserialization errors to `Internal`). Expected domain failures return the matching variant directly. Infrastructure failures are logged server-side with structured operation context and source details (no secrets/PII) and converted in server-only `src/server/error.rs` (`From<DbErr>`, `From<reqwest::Error>`, Argon2/serialization/configuration conversions) to `Internal` or `ServiceUnavailable`; raw `DbErr`/reqwest/Argon2/SQLSTATE/schema/path text must never enter `AppError` or an HTTP response. Client code consumes `Result<T, AppError>` everywhere, uses `AppError::Display`/shared helpers for canonical French copy through the shared `Feedback`/`StatusMessage` component (Phase 5), and maps variants to UI behavior: `Validation` inline/field errors, `InvalidCredentials` login message, `Unauthenticated` redirect/login flow, `Forbidden` access-denied/404 for moderation, `RateLimited` wait/retry hint, `Network`/`ServiceUnavailable` retry-friendly banner, `Internal` generic apology without internals; remove raw `SERVER ERROR >` / `Oulah... Erreur` displays. Client-side validation may stay for UX but server-side `AppError` remains authoritative. Because no external consumers exist, server and wasm contract switches land atomically; tests must cover `AppError` serde round-trip, status/`From<ServerFnError>` mapping, server conversion logging/redaction, and client rendering, with `src/api/error.rs` staying server-dependency-free.
+- **Decision (LOCKED) — one shared typed `AppError` for the entire client/server boundary, implemented on both server and client.**
+  - Define `AppError` once in shared `src/api/error.rs` (no SeaORM/tokio/reqwest/server-only imports; `Debug + Clone + PartialEq + Eq + Serialize + Deserialize`, `Display`, `From<ServerFnError>`, status-code mapping) with a small closed set of variants:
+    - `Validation { field: Option<String>, message: String }` (400)
+    - `InvalidCredentials { message: String }` (401)
+    - `Unauthenticated` (401)
+    - `Forbidden { message: String }` (403)
+    - `NotFound { message: String }` (404)
+    - `Conflict { message: String }` (409)
+    - `RateLimited { retry_after_secs: Option<u64> }` (429)
+    - `ServiceUnavailable { message: String }` (503 for upstream failures such as Helloasso)
+    - `Network` (client-only transport/stream failure)
+    - `Internal` (500, generic message with no source details)
+  - Every `#[server]` function returns `Result<T, AppError>` directly—no nested `Result<Result<T, String>, ServerFnError>` and no `ServerFnError` in API signatures.
+  - Dioxus 0.7 typed server-function errors serialize `AppError` in `ServerFnError::details` and reconstruct it on the client.
+  - Framework/transport failures convert through `From<ServerFnError>` (401/403/404/429 mapped by status, connectivity failures to `Network`, remaining framework/deserialization errors to `Internal`).
+  - Expected domain failures return the matching variant directly.
+  - Infrastructure failures are logged server-side with structured operation context and source details (no secrets/PII) and converted in server-only `src/server/error.rs` (`From<DbErr>`, `From<reqwest::Error>`, Argon2/serialization/configuration conversions) to `Internal` or `ServiceUnavailable`.
+  - Raw `DbErr`/reqwest/Argon2/SQLSTATE/schema/path text must never enter `AppError` or an HTTP response.
+  - Client code consumes `Result<T, AppError>` everywhere, uses `AppError::Display`/shared helpers for canonical French copy through the shared `Feedback`/`StatusMessage` component (Phase 5), and maps variants to UI behavior:
+    - `Validation` inline/field errors
+    - `InvalidCredentials` login message
+    - `Unauthenticated` redirect/login flow
+    - `Forbidden` access-denied/404 for moderation
+    - `RateLimited` wait/retry hint
+    - `Network`/`ServiceUnavailable` retry-friendly banner
+    - `Internal` generic apology without internals
+  - Remove raw `SERVER ERROR >` / `Oulah... Erreur` displays.
+  - Client-side validation may stay for UX but server-side `AppError` remains authoritative.
+  - Because no external consumers exist, server and wasm contract switches land atomically.
+  - Tests must cover `AppError` serde round-trip, status/`From<ServerFnError>` mapping, server conversion logging/redaction, and client rendering, with `src/api/error.rs` staying server-dependency-free.
 
 ### D4. Password reset and first-login identity proof
 
