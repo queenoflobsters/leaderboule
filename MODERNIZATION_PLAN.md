@@ -1,0 +1,400 @@
+# Leaderboule Modernization Roadmap
+
+*Read-only analysis complete. Plan mode is active, so no `MODERNIZATION_PLAN.md` file was created; the complete roadmap is below.*
+
+**Priority legend:** P0 = prevents outage/data/security incident; P1 = high-leverage security/reliability fix; P2 = important maintainability/performance/UX; P3 = polish.
+
+---
+
+## 1. Executive Summary
+
+**Verdict: do not rewrite and do not split the crate.** At ~8k LOC, the single-crate Dioxus fullstack architecture is appropriate and already has good boundaries. The real leverage is not structural; it is in request-reachable panic paths, auth/session edge cases, concurrency correctness, database lifecycle, and missing pre-merge guardrails.
+
+### Where the codebase is strong
+
+- **Clean server/wasm separation:** `src/api/` is shared, `src/server/` is server-only, and server-only dependencies are target-gated (`src/main.rs:14-21`, `Cargo.toml:14-36`).
+- **Elo engine is isolated and documented:** pure math with 13 deterministic tests (`src/server/elo.rs:328-486`); no reason to touch the algorithm.
+- **Schema has strong invariants:** CHECK constraints, generated `games_lost`/`win_ratio`, and `best_elo` trigger (`src/init.sql:16-45`, `src/init.sql:55-66`).
+- **Good data-access fundamentals:** parameterized SQL, batch participant loading to avoid N+1 (`src/server/db.rs:481-487`, `src/server/moderation.rs:1150-1156`), moderation actions and audit entries share transactions (`src/server/audit.rs:13-41`).
+- **Auth basics are sound:** `HttpOnly; Secure; SameSite=Lax` cookie (`src/server/auth.rs:176`), Argon2 in `spawn_blocking` (`src/server/auth.rs:528-575`), session revalidation against DB on each request (`src/server/auth.rs:103-138`), and defense-in-depth admin checks (`src/api/moderation.rs:152-278`, `src/server/auth.rs:247-261`).
+- **Build constraints are deliberate and should stay:** pinned Dioxus/CLI, `strip = "debuginfo"`, Docker dummy-build cleanup and grep assertions (`Cargo.toml:10,49-51`, `Dockerfile:13,48-72`).
+
+### Where real leverage exists
+
+1. **Request-reachable panics/abort:** Helloasso env vars use `unwrap()` (`src/server/helloasso.rs:25-32`), reachable from unauthenticated unknown-email login (`src/api/auth.rs:32-34`) while release uses `panic = "abort"` (`Cargo.toml:48`); dev compose omits the two slugs (`docker-compose.yml:32-34`). Lazy DB bootstrap also uses `expect()` (`src/server/db.rs:46-74`, `src/server/db.rs:81-115`).
+2. **Auth/session correctness:** password reset creates a takeover window where any password claims the account (`src/api/auth.rs:55-84`, `src/server/moderation.rs:432-442`); password change does not revoke sessions (`src/server/auth.rs:610-648`); transient DB errors delete sessions (`src/server/auth.rs:103-130`); removing an email from `ADMIN_EMAILS` never revokes DB admin role (`src/server/access.rs:46-48`, `src/server/access.rs:88-118`); session tokens and PII are logged at debug level (`src/server/auth.rs:161,187-190,233-236,345,362,390`; `src/server/helloasso.rs:90-92`).
+3. **Concurrency and lifecycle gaps:** `register_game` checks cooldown/reads Elo outside its transaction (`src/server/db.rs:296-342`); game edit/delete do not lock the game row and lock users nondeterministically (`src/server/moderation.rs:820-852`, `src/server/moderation.rs:977-1007`); `update_stats` can overwrite concurrent increments (`src/server/moderation.rs:293-326`); there is no migration/version table (`src/server/db.rs:76-115`); pool timeouts are minimal (`src/server/db.rs:52-57`).
+4. **No real CI safety net:** CI only builds/pushes on the default branch and runs no checks, clippy, tests, wasm check, or DB tests (`.gitlab-ci.yml:8-29`). Only 15 unit tests exist, and `cargo fmt --all` is not clean (`AGENTS.md:35-36`).
+5. **Concrete frontend bugs:** theme effect re-registers listeners and leaks them (`src/client/route.rs:94-96`, `src/client/theme.rs:78-112`); `Account` writes a signal during render (`src/client/account.rs:29-44`); 404 page runs a 20 Hz unbounded re-render loop (`src/client/page_not_found.rs:5-18`); pinch zoom is disabled (`index.html:8`); player search results are keyboard-inaccessible `div`s (`src/client/components/team_entry.rs:226-235`).
+6. **Deploy drift/hardening:** unpinned `curl | bash` install (`Dockerfile:24`), mutable base images (`Dockerfile:10,79`), production deploys mutable `:latest` (`compose-infra.yaml:6-7`), and no security headers (`src/main.rs:50-53`).
+
+---
+
+## 2. Architectural Decisions Requiring Your Input
+
+These should be settled before Build starts.
+
+### D1. Schema lifecycle: keep `init.sql` or add migrations?
+
+- **Current:** `init.sql` runs only when `users` is absent; there is no version table or checksum (`src/server/db.rs:76-115`, `AGENTS.md:42-45`).
+- **Options:** (A) keep `init.sql` plus ad-hoc DDL; (B) add lightweight versioned SQL migrations embedded in the same crate.
+- **Recommendation: B.** Use `migrations/` SQL files + `schema_migrations` table + PostgreSQL advisory lock; baseline the current schema, then add additive migrations for indexes, email normalization, and any reset-token column. No separate migration crate or workspace.
+- **Need from you:** confirm production has live data that must be migrated, not reset.
+
+### D2. Database initialization: lazy or eager?
+
+- **Current:** lazy `OnceCell`; first DB access connects and bootstraps with `expect()` (`src/server/db.rs:30,46-74`).
+- **Options:** lazy fallible init vs eager startup validation.
+- **Recommendation: eager fail-fast startup** for `DATABASE_URL`/connectivity/migrations (optionally bounded retry), with `db::get()` returning `Result` instead of panicking. A misconfigured DB should prevent the container from reporting healthy, not abort on the first request.
+- **Need from you:** whether startup should retry N times before exiting, or exit immediately and rely on container restart policy.
+
+### D3. Error-handling and API contract convention
+
+- **Current:** outer `ServerFnError` plus inner `Result<_, String>`; raw `DbErr` strings reach clients (`src/server/db.rs:118-120`, `src/server/auth.rs:568-569`, `src/server/helloasso.rs:85-88`).
+- **Options:** (A) minimal: internal `AppError` that logs the source and returns a user-safe message, while preserving existing wire signatures; (B) full typed wire errors.
+- **Recommendation: A first.** Add server-only `AppError` and sanitize responses; keep the existing outer `ServerFnError` shape to avoid a broad contract break. If you want typed validation errors or `Page<T>` metadata, treat that as an explicit API contract change in Phase 4.
+- **Need from you:** are server-function HTTP endpoints consumed only by this UI, or by any external client? If external, contract compatibility matters.
+
+### D4. Password reset and first-login identity proof
+
+- **Current:** reset deletes credentials; the next login with that email accepts any supplied password and makes it the new one (`src/api/auth.rs:55-84`, `src/server/moderation.rs:432-442`). First login also trusts Helloasso email matching without mailbox proof (`src/api/auth.rs:32-53`, `src/server/auth.rs:358-385`).
+- **Options:** (A) admin-issued temporary password/one-time code; (B) email verification infrastructure.
+- **Recommendation:** stop the reset takeover immediately by having reset generate a random temporary password returned once to the admin, then add forced rotation/one-time token with the migration work. Treat full email verification as a separate product project unless you want to fund email delivery now.
+- **Need from you:** is an admin-mediated temporary password acceptable, or do you require self-service email verification?
+
+### D5. `ADMIN_EMAILS` removal semantics
+
+- **Current:** env admins are synced into `role = 'admin'`, but sync only promotes/reactivates; removing an email from the env leaves the persisted admin role (`src/server/access.rs:46-48,88-118`, `src/server/db.rs:65-69`).
+- **Options:** (A) env list is an override only; removal revokes the env-granted admin; (B) keep sticky behavior and document that manual demotion is required.
+- **Recommendation: A**, but it needs an explicit source model (e.g. track env-granted admin, or stop persisting env admins into `role`). Existing rows promoted by the old sync cannot be distinguished from manually promoted admins, so a migration/reconciliation rule is required.
+- **Need from you:** should removing an email automatically demote it, and how should already-synced rows be handled?
+
+### D6. Email case normalization
+
+- **Current:** DB lookup/uniqueness and Helloasso matching are case-sensitive, while `ADMIN_EMAILS` is case-insensitive (`src/server/db.rs:131-137`, `src/init.sql:30`, `src/server/helloasso.rs:225-227`, `src/server/access.rs:40-43`).
+- **Recommendation:** trim/lowercase at boundaries and add a unique index on `lower(email)`; preflight existing duplicates and abort migration with a clear report if found. Do not silently merge accounts.
+- **Need from you:** whether legacy data may contain case-variant duplicates.
+
+### D7. Rate limiting, CSRF/Origin checks, and proxy topology
+
+- **Current:** no rate limiting on login/password operations; no Origin/Host validation beyond `SameSite=Lax` (`src/server/auth.rs:176,221-284`); Argon2 and Helloasso calls are reachable unauthenticated (`src/server/auth.rs:545-576`, `src/server/helloasso.rs:104`).
+- **Options:** app-level limiter vs Traefik/edge limiter; single replica vs multiple replicas.
+- **Recommendation:** app-level per-IP + per-account limiter for login/change-password/change-username, plus Origin/Host validation on state-changing `/api/*` requests, with explicit trusted-proxy handling. Add edge rate limiting in Traefik too if ops owns it.
+- **Need from you:** single instance or multiple replicas, and whether Traefik configuration is in this repo’s scope.
+
+### D8. Test strategy and formatting baseline
+
+- **Options:** pure unit tests only vs CI Postgres service; touched-files formatting vs one isolated `cargo fmt --all` commit.
+- **Recommendation:** pure tests always + ephemeral `postgres:17-alpine` service in CI for migration/concurrency/constraint tests (gated by `TEST_DATABASE_URL`); approve one mechanical formatting-only commit first, record it in `.git-blame-ignore-revs`, then enable `cargo fmt --all -- --check`.
+- **Need from you:** can the GitLab runner run service containers? Do you approve the isolated formatting commit?
+
+### D9. Production image pinning
+
+- **Current:** CI pushes `:$CI_COMMIT_SHORT_SHA` and `:latest` (`.gitlab-ci.yml:25-26`), but production pulls `:latest` with `pull_policy: always` (`compose-infra.yaml:6-7`).
+- **Recommendation:** deploy an immutable SHA tag via a required env variable; keep `latest` as an alias only. This makes rollback deterministic.
+- **Need from you:** whether the deployment workflow can update an image-tag variable, or must remain `latest`.
+
+### Recommended defaults if you approve everything
+
+D1 = migrations · D2 = eager startup + fail-fast · D3 = internal `AppError` + safe messages, preserve wire shape initially · D4 = admin-issued temporary password now, email verification separately · D5 = env removal revokes env grant · D6 = lowercase + unique lower(email) · D7 = app-level limiter + Origin check, single-instance assumption · D8 = Postgres CI service + isolated fmt commit · D9 = immutable SHA deploy tag.
+
+---
+
+## 3. Explicit Non-Goals
+
+- **No multi-crate workspace, no framework swap.** Stay on single-crate Dioxus 0.7.10, Axum, SeaORM 2, PostgreSQL 17.
+- **No Elo math changes.** Constants, formulas, and documented behavior in `ELO_SYSTEM.md` stay; only move types and add characterization tests.
+- **No frontend redesign or framework change.** Keep the single global stylesheet, CSS custom properties/`light-dark()`, inline SVG icons, and French UI copy. No Tailwind or per-component stylesheets.
+- **No generic repository/DI abstraction.** Split by domain with plain functions and `&impl ConnectionTrait` where useful; do not add trait-per-table repositories.
+- **No destructive schema rewrite.** Migrations are additive; no data loss; no dropping audit/history data.
+- **No new auth provider or SSO migration** unless you explicitly choose email verification or Helloasso OAuth.
+- **No i18n framework.** Fix French copy inconsistencies directly.
+- **No K8s/platform migration, multi-region scaling, or multi-arch builds** unless a concrete requirement appears.
+- **No weakening of build safety:** keep Docker steps 9–12, final grep assertions, `strip = "debuginfo"`, and the Dioxus/CLI pin.
+- **Do not edit `src_txt/`** (generated/gitignored, `AGENTS.md:58`).
+
+---
+
+## 4. Phased Execution Roadmap
+
+**Sequencing rule:** each phase lands as small commits with all checks green; do not mix mechanical formatting with logic. Each phase should be independently revertible.
+
+| Phase | Focus | Risk | Rollback |
+|---|---|---|---|
+| 0 | Safety net, CI checks, characterization tests, fmt decision | Low | Trivial |
+| 1 | Reliability P0s: config, panic removal, Helloasso hardening, compose gaps | Medium | Per-commit |
+| 2 | Auth/session/admin/moderation/privacy hardening | Medium–High | Per-commit |
+| 3 | DB lifecycle, migrations, concurrency, query performance, backend modularity | High | Additive migrations + backup |
+| 4 | Shared API boundary, validation, error/pagination contracts | Medium | Per-endpoint |
+| 5 | Dioxus 0.7 frontend bugs, accessibility, modularity, assets | Medium | Per-component |
+| 6 | Build/deploy/CI hardening, security headers, docs/AGENTS update | Low–Medium | Config/docs revert |
+
+---
+
+### Phase 0 — Baseline safety net
+
+**Goal:** make every later change verifiable before changing behavior.
+
+**Files touched:**
+- `.gitlab-ci.yml`
+- `src/server/elo.rs`, `src/server/auth.rs`, `src/server/db.rs`, `src/api/moderation.rs`
+- `.git-blame-ignore-revs` (new, if fmt baseline approved)
+- all tracked `*.rs` files only in the isolated mechanical formatting commit, if approved
+
+**Checklist:**
+- [P0] Add an MR + default-branch `test` stage before `build-and-push` running `cargo check --all-targets`, wasm check, `cargo clippy --all-targets`, server tests, and `dx check --web`. Current CI only builds/pushes on the default branch (`.gitlab-ci.yml:8-29`). Install the pinned Dioxus CLI `0.7.10` matching `Dockerfile:13`.
+- [P0] Decide D8: if approved, land one isolated `cargo fmt --all` commit first, enable `cargo fmt --all -- --check`, and add its hash to `.git-blame-ignore-revs`; otherwise document touched-files-only formatting (`AGENTS.md:35`).
+- [P0] Characterization tests: `verify_game` all branches (`src/server/elo.rs:62-94`), `escape_like` (`src/server/db.rs:538-543`), cookie parsing (`src/server/auth.rs:78-87`), `sanitize_username` (`src/api/moderation.rs:119-149`), and edge cases for rounding/placement/MoV without changing math (`src/server/elo.rs:97-326`). Preserve the existing 13 Elo + 2 Argon2 tests (`src/server/elo.rs:328-486`, `src/server/auth.rs:652-686`).
+- [P1] If D8 approves Postgres CI, add a service-container job skeleton gated by `TEST_DATABASE_URL`; actual DB integration tests start in Phase 3.
+- [P1] Ensure CI job caching is sensible and checks run on merge requests, not only after merge.
+
+**Risk / rollback:** Low. Revert CI/test commits; formatting commit is isolated and mechanical.
+
+**Verification:**
+```bash
+cargo check --all-targets
+cargo check --target wasm32-unknown-unknown --no-default-features --features web
+cargo clippy --all-targets
+cargo test --no-default-features --features server
+dx check --web
+cargo fmt --all -- --check   # only if D8 approved
+```
+
+**Done when:** MR pipeline blocks on checks; baseline is green; test count increases beyond 15; formatting gate is green if adopted; no runtime behavior changed.
+
+---
+
+### Phase 1 — Reliability P0s: no request-path panics, bounded Helloasso, config gaps
+
+**Goal:** missing config, DB outage, or Helloasso failure cannot abort the whole server; containerized dev login works.
+
+**Files touched:**
+- `src/server/config.rs` (new), `src/server/mod.rs`
+- `src/server/helloasso.rs`, `src/server/db.rs`, `src/server/auth.rs`, `src/server/access.rs`, `src/server/audit.rs`, `src/server/moderation.rs`, `src/server/utils.rs`
+- `src/api/auth.rs`, `src/main.rs`
+- `docker-compose.yml`, `compose-infra.yaml`, `.env.example` (new)
+
+**Checklist:**
+- [P0] Replace Helloasso env `unwrap()` with fallible config (`src/server/helloasso.rs:25-32`); validate `DATABASE_URL` is required and remove the hardcoded local fallback (`src/server/db.rs:48-50`). Decide whether missing Helloasso config blocks startup or degrades login; in either case it must never panic.
+- [P0] Replace `expect()` in DB connection/schema bootstrap with `Result` and startup initialization (`src/server/db.rs:46-115`); update all `db::get().await` callers (`access.rs`, `audit.rs`, `auth.rs`, `moderation.rs`) to propagate errors. Release `panic = "abort"` (`Cargo.toml:48`) must not be reachable from a first request.
+- [P0] Helloasso HTTP hardening: build one client with connect/request timeouts (`src/server/helloasso.rs:104`), check `error_for_status()`, avoid unbounded JSON/retries, and add single-flight token refresh so concurrent expired requests cannot race the rotating refresh token (`src/server/helloasso.rs:121-195`). Do not log payer responses/PII (`src/server/helloasso.rs:90-92`).
+- [P0] Compose: add missing `HELLOASSO_SLUG`/`HELLOASSO_FORM_SLUG` to dev compose (`docker-compose.yml:32-34`); use required-variable syntax and avoid unvalidated raw DB URL interpolation or document URL-encoding constraints (`docker-compose.yml:31`, `compose-infra.yaml:17-24`). Add `.env.example` with all required dev/prod variables.
+- [P1] Move `dotenvy::dotenv()` before logger initialization so `.env` can configure logging (`src/main.rs:31-37`); remove `SystemTime` unwrap in `src/server/utils.rs:5-9`.
+- [P1] Add pure config-parsing tests (no env-var race conditions) and a startup error-path check.
+
+**Risk / rollback:** Medium because making `db::get()` fallible touches callers mechanically. Revert per commit.
+
+**Verification:**
+```bash
+cargo check --all-targets
+cargo check --target wasm32-unknown-unknown --no-default-features --features web
+cargo clippy --all-targets
+cargo test --no-default-features --features server
+docker compose config
+```
+Plus manual smoke: start with missing `DATABASE_URL`, missing Helloasso vars, and DB down; confirm clean error/non-zero exit, not a panic; start dev compose and confirm first unknown-email login no longer panics on missing slugs.
+
+**Done when:** no `unwrap`/`expect` on config or request paths in touched modules; missing config yields a clear safe failure; dev compose forwards all four Helloasso variables; Helloasso calls are timeout-bounded; PayerInfo is not logged; checks green.
+
+---
+
+### Phase 2 — Auth, session, moderation and privacy hardening
+
+**Goal:** close session/account/admin security gaps, remove sensitive logging, add abuse controls, and stop raw internal errors leaking to clients.
+
+**Files touched:**
+- `src/server/error.rs` (new), `src/server/rate_limit.rs` (new if app-level), `src/server/mod.rs`
+- `src/server/auth.rs`, `src/server/access.rs`, `src/server/moderation.rs`, `src/server/audit.rs`
+- `src/api/auth.rs`, `src/api/moderation.rs`, `src/api/db.rs`
+- `src/main.rs`
+- `src/client/moderation.rs` only if the chosen reset flow changes the admin response/UI
+
+**Checklist:**
+- [P1] Remove session-token and PII logging (`src/server/auth.rs:161,187-190,233-236,345,362,373,390`, `src/api/auth.rs:13`). Log opaque IDs/outcomes only.
+- [P1] Session robustness: distinguish DB failure from missing/expired session; never delete a session on transient DB error (`src/server/auth.rs:103-130`). Revoke existing sessions on password change (`src/server/auth.rs:610-648`; reset already revokes at `src/server/moderation.rs:438-442`). Make logout clear the cookie even if session deletion fails or session is absent (`src/api/auth.rs:90-97`).
+- [P1] Fix password-reset takeover per D4: replace the “next login with any password claims account” path (`src/api/auth.rs:55-84`, `src/server/moderation.rs:432-442`) with an admin-issued temporary password/one-time code; update the moderation UI copy/response if needed (`src/client/moderation.rs:872-906`). For first-login Helloasso email trust (`src/api/auth.rs:32-53`, `src/server/auth.rs:358-385`), implement email verification only if D4 opts in; otherwise document the residual risk.
+- [P1] Implement D5 `ADMIN_EMAILS` semantics: env grant and persisted DB role must be distinguishable so removal revokes env-granted admin (`src/server/access.rs:46-48,88-118`, `src/server/db.rs:65-69`). Preserve protection against demoting/sanctioning env admins; add tests for parsing and effective role.
+- [P1] Implement D7 abuse controls: rate limit login/password-change/username-change by IP + account; add password maximum length before Argon2 (`src/server/auth.rs:579-584`); validate Origin/Host on state-changing `/api/*` requests (`src/server/auth.rs:221-284`, cookie `src/server/auth.rs:176`). Handle trusted proxy headers explicitly.
+- [P1] Enforce username validation server-side on both self-service and moderation paths (`src/api/moderation.rs:119-149`, `src/server/auth.rs:443-518`, `src/server/moderation.rs:343-363`); enforce generated username length against `src/init.sql:35` (`src/server/auth.rs:395-405`).
+- [P1] Bound pagination and search inputs (`src/server/db.rs:211,455`, `src/server/moderation.rs:136,688,1043`) to prevent negative-offset cast errors and oversized queries.
+- [P2] Add server-only `src/server/error.rs` with an internal error type that logs source details and returns safe messages; replace raw `DbErr`/Argon2/reqwest error strings (`src/server/db.rs:118-120`, `src/server/auth.rs:568-569,635-638`, `src/server/helloasso.rs:85-88`).
+- [P2] Prepare reset-token/forced-rotation schema in Phase 3 if D4 requires it.
+
+**Risk / rollback:** Medium–High because session/reset behavior is user-visible. Roll back per commit; keep the temporary-password flow migration-free in this phase.
+
+**Verification:**
+```bash
+cargo check --all-targets
+cargo check --target wasm32-unknown-unknown --no-default-features --features web
+cargo clippy --all-targets
+cargo test --no-default-features --features server
+```
+Plus tests/manual checks: token/PII absent from logs; password change invalidates old sessions; reset cannot be claimed by an arbitrary email; `ADMIN_EMAILS` removal behavior matches D5; rate limit triggers; bad Origin rejected; oversized page/search rejected; username sanitizer enforced server-side.
+
+**Done when:** all listed P1 findings are fixed or explicitly documented per D4/D5/D7; no sensitive logs; no raw internal errors; tests cover session revocation, reset flow, env-admin semantics, and validation bounds; checks green.
+
+---
+
+### Phase 3 — Database lifecycle, integrity, concurrency and backend modularity
+
+**Goal:** versioned schema, correct concurrent game/stat mutations, efficient queries/indexes, configurable pool/timeouts, and a pragmatic module split.
+
+**Files touched:**
+- `migrations/0001_baseline.sql`, `migrations/0002_integrity_and_indexes.sql` (new), `src/server/migrations.rs` (new)
+- `src/server/db.rs` (connection/init/error/helpers), `src/server/games.rs` (new), `src/server/leaderboard.rs` (new)
+- `src/server/moderation/` (new directory replacing `src/server/moderation.rs`: `mod.rs`, `users.rs`, `games.rs`, `sanctions.rs`, `queries.rs` or similar)
+- `src/server/elo.rs`, `src/server/auth.rs`, `src/server/access.rs`, `src/server/mod.rs`
+- `src/init.sql` (baseline reference; keep in sync or mark superseded by migrations)
+- `src/server/test_support.rs` (new, `cfg(test)`)
+- `src/server/entities/*` only if D4 adds columns
+
+**Checklist:**
+- [P1] Implement D1 embedded migrations: `schema_migrations` table, checksum, advisory lock, transaction per migration. Fresh DB runs baseline; existing DB with `users` is baseline-marked after verification. Keep single crate.
+- [P1] Additive migration for missing indexes: `users(member_since, username)` for moderation ordering (`src/server/moderation.rs:133-140`), `games(played_at DESC, id DESC)` matching query order (`src/init.sql:81`, `src/server/moderation.rs:713`), and unique `lower(email)` if D6 is approved (`src/init.sql:30`). Preflight duplicate emails before creating the unique index.
+- [P1] Pool configuration: env-driven max/min connections plus `acquire_timeout`, `idle_timeout`, `max_lifetime`, and statement timeout (`src/server/db.rs:52-57`). Add config tests.
+- [P1] Concurrency fixes:
+  - `register_game`: start transaction before cooldown check/participant read; lock participant user rows in deterministic order; re-check cooldown inside the transaction; compute Elo from locked state (`src/server/db.rs:296-342,359-380`).
+  - `update_game`/`delete_game`: lock the game row `FOR UPDATE` before reading; lock affected users in deterministic ID order (`src/server/moderation.rs:820-852,977-1007`).
+  - `update_stats`: lock the target user row before read/write (`src/server/moderation.rs:293-326`).
+  - Reuse `elo::verify_game` in `update_game`; remove duplicated validation (`src/server/moderation.rs:776-809` vs `src/server/elo.rs:62-94`).
+  - Fix `list_games` total for empty/out-of-range pages (`src/server/moderation.rs:690-727`); add `id` tiebreaker to game history ordering (`src/server/db.rs:460-465`).
+- [P1] Transactional account creation: insert user + credentials in one transaction (`src/server/auth.rs:378-381,389-440`). Replace constraint-name string matching with typed DB error inspection (`src/server/auth.rs:465-470`, `src/server/moderation.rs:385-389`).
+- [P1] Implement D6 email normalization: trim/lowercase at boundaries, case-insensitive lookup, normalized Helloasso comparison (`src/server/db.rs:131-137`, `src/server/helloasso.rs:225-227`, `src/server/access.rs:40-43`); migration handles legacy data.
+- [P2] Pragmatic modularity: split `src/server/db.rs` into connection/init/error + domain query modules; split `src/server/moderation.rs` into domain submodules; move `UserWithElo` out of `db.rs:36-43` so `elo.rs:6` no longer depends on the DB module. Keep plain functions and `&impl ConnectionTrait` for transaction/testability; no generic repository traits.
+- [P2] Query performance: remove/isolate `g.id::text ILIKE` from broad game search (`src/server/moderation.rs:702-712`); consider `pg_trgm` GIN indexes for username/email `ILIKE` only if `EXPLAIN` on realistic data proves need (`src/server/db.rs:204,210,256-266`, `src/server/moderation.rs:115-121`). Keep global rank semantics in the leaderboard CTE (`src/server/db.rs:189-208`) unless benchmarked otherwise.
+- [P2] Add periodic/opportunistic expired-session cleanup (`src/init.sql:101`, `src/server/auth.rs:131-137`).
+- [P2] Add structured error/query observability without PII; revisit `sqlx_logging(false)` (`src/server/db.rs:57`).
+
+**Risk / rollback:** High because migrations and locking touch core data paths. Migrations are additive and forward-only; take a backup before applying. Code changes revert per commit as long as schema stays additive-compatible.
+
+**Verification:**
+```bash
+cargo check --all-targets
+cargo check --target wasm32-unknown-unknown --no-default-features --features web
+cargo clippy --all-targets
+cargo test --no-default-features --features server
+# once TEST_DATABASE_URL harness exists:
+TEST_DATABASE_URL=postgres://leaderboule:leaderboule@127.0.0.1:5432/leaderboule_test \
+  cargo test --no-default-features --features server
+```
+Add DB tests for: fresh migration, baseline-marking existing schema, duplicate-email preflight, concurrent `register_game` cooldown/Elo, concurrent update/delete of same game, `update_stats` vs `register_game`, and `list_games` out-of-range total. Use `EXPLAIN` on hot queries.
+
+**Done when:** fresh and existing databases migrate cleanly; concurrency tests show no lost updates/double reversal/cooldown bypass; pool timeouts configurable; modules split and compile; no raw SQL/PII in logs; all checks green.
+
+---
+
+### Phase 4 — Shared API boundary and contracts
+
+**Goal:** consistent auth/validation/error semantics at every `#[server]` endpoint, with no server-only leakage into shared/client code.
+
+**Files touched:**
+- `src/api/auth.rs`, `src/api/db.rs`, `src/api/moderation.rs`, `src/api/types.rs`, `src/api/utils.rs`
+- `src/api/validation.rs` (new), `src/api/pagination.rs` (new if `Page<T>` adopted), `src/api/error.rs` (new if typed wire errors are chosen)
+- `src/server/auth.rs`, `src/server/access.rs`, `src/server/db.rs`, `src/server/moderation/` (helpers/caching)
+- client call sites only: `src/client/leaderboard.rs`, `src/client/history.rs`, `src/client/moderation.rs` (mechanical signature/field updates)
+
+**Checklist:**
+- [P1] Centralize shared pure validation in `src/api/validation.rs`: username sanitize/validate, email format, password min/max, search length, page bounds, game validation reuse. Server remains authoritative; never rely on `src/client/moderation.rs:779` calling the sanitizer (`src/api/moderation.rs:119-149`).
+- [P1] Standardize session/auth helpers in server functions while preserving defense-in-depth middleware and `require_admin` (`src/api/moderation.rs:152-278`, `src/server/auth.rs:247-261`, `src/server/access.rs:201-236`). Reduce redundant per-request user fetches where practical (e.g., request-extension caching of authenticated user/access info); keep the explicit `require_admin` check.
+- [P1] Apply D3 error convention consistently: user-safe messages, distinct validation/auth/forbidden/not-found/internal failures, structured server logging with correlation ID; no raw `SERVER ERROR` internals reaching UI.
+- [P2] If D3 approves pagination contract changes, introduce `Page<T> { items, page, total }` (or `has_more`) for leaderboard/history/moderation lists, fix `list_games` total, and update client call sites. Current `PageSwitcher` has no total and enables Next unconditionally (`src/client/components/page_switcher.rs:4-31`).
+- [P2] Audit feature separation: no SeaORM/tokio/argon2/reqwest imports in `src/api/` or client-reachable shared code (`Cargo.toml:14-36`); keep server-only logic behind `#[server]` bodies or server modules.
+- [P3] Clean up stale comments/duplicate DTO helpers where they obscure contracts; avoid churning ID types unless required.
+
+**Risk / rollback:** Medium because it touches every endpoint; roll back per endpoint/commit. Server and wasm deploy together, so internal contract changes are atomic unless external clients exist.
+
+**Verification:**
+```bash
+cargo check --all-targets
+cargo check --target wasm32-unknown-unknown --no-default-features --features web
+cargo clippy --all-targets
+cargo test --no-default-features --features server
+dx check --web
+```
+Add unit tests for all shared validators and DB-backed tests for auth/error boundaries; verify every moderation endpoint still rejects non-admin and unauthenticated callers.
+
+**Done when:** every server function uses shared auth/validation/error helpers; invalid inputs return bounded user-safe errors; pagination metadata is consistent if adopted; no raw internals leak; shared/client feature separation remains clean; checks green.
+
+---
+
+### Phase 5 — Dioxus 0.7 frontend idioms, accessibility, modularity and assets
+
+**Goal:** fix real frontend bugs, make UI keyboard/screen-reader usable, reduce needless work, and split the largest UI files without redesigning.
+
+**Files touched:**
+- `src/client/route.rs`, `theme.rs`, `account.rs`, `page_not_found.rs`, `navbar.rs`, `login.rs`, `logout.rs`, `leaderboard.rs`, `history.rs`, `new_game.rs`
+- `src/client/moderation.rs` → `src/client/moderation/` submodules (new)
+- `src/client/components/team_entry.rs`, `page_switcher.rs`, `search_banner.rs`
+- `src/client/hooks/` (new shared debounce/form hooks) or equivalent
+- `index.html`, `public/landing.html`, `public/style.css`, `assets/style/main.css`
+- `public/manifest.json` (new) or remove manifest links; `assets/icons/` cleanup if unused
+
+**Checklist:**
+- [P1] Fix theme lifecycle: `use_effect` currently calls `init_theme` which reads `theme()`, so every theme change reruns init and registers another `change` listener (`src/client/route.rs:94-96`, `src/client/theme.rs:78-83,105-110`); storage failure resets selection to `System` (`src/client/theme.rs:132-138`). Separate one-time listener setup from reactive application, store/clean up the listener, and keep `leaderboule-theme`, `data-theme`, and `theme-color` in sync across `theme.rs:6,75-76`, `index.html:22-28`, `landing.html:19-25`, `main.css:54`, `public/style.css:24`. Add OS-theme listener to the landing page (`public/landing.html:16-26`).
+- [P1] Fix `Account`: remove signal write during render (`src/client/account.rs:29-44`), render a dedicated error state instead of `Management` with empty email (`src/client/account.rs:52-56`), and replace full-page reloads after username/password changes (`src/client/account.rs:19-25,216,297`) with state/router refresh.
+- [P1] Accessibility: remove `maximum-scale=1.0, user-scalable=no` (`index.html:8`); make player search results keyboard-operable (`src/client/components/team_entry.rs:226-235`); associate labels with login/account/sanction inputs (`src/client/login.rs:56-71`, `src/client/account.rs:234-254,315-335`, `src/client/moderation.rs:519-538`); add `aria-expanded`/`aria-controls`, Escape/focus/backdrop handling to navbar (`src/client/navbar.rs:45-56`); add proper headings on list pages (`src/client/leaderboard.rs:36-41`, `src/client/history.rs:45-48`).
+- [P1] Remove the 20 Hz unbounded 404 animation (`src/client/page_not_found.rs:5-18`); replace with CSS animation or bounded state honoring `prefers-reduced-motion`, and avoid showing it as a side effect of non-admin moderation guard (`src/client/moderation.rs:37`).
+- [P2] Async UX: avoid full-list Suspense flicker on search/sort/page/refresh (`src/client/leaderboard.rs:37-40,58-64`, `src/client/history.rs:21-25,37-40`, `src/client/moderation.rs:157-166`); make route-param futures reactive (`src/client/moderation.rs:291-297,1173-1177`); share `get_access` result between Navbar and `AdminOnly` (`src/client/navbar.rs:14`, `src/client/moderation.rs:33`); add `role="alert"`/`status` and French error copy (`src/client/navbar.rs:18`, `leaderboard.rs:77`, `history.rs:51`, `login.rs:31`, `new_game.rs:68-70`, `logout.rs:12-18`, `moderation.rs:254-279`).
+- [P2] Modularity/deduplication: split 1354-line `src/client/moderation.rs` into users/games/sanctions/editor modules; extract shared 300 ms debounce hook (`src/client/components/search_banner.rs:18-29`, `src/client/components/team_entry.rs:94-107`, `src/client/moderation.rs:81-94,1068-1081`); share username/password form patterns (`src/client/account.rs:199-278,280-359`); extract a destructive-action confirmation component with cancel/timeout and add Ban confirmation/hide irrelevant duration (`src/client/moderation.rs:550-556,580-606,862-890,971-994,1280-1301`, duration/kind `src/client/moderation.rs:408-412,527-538`).
+- [P2] Pagination/validation UX: use Phase 4 page metadata to disable Next/out-of-range pages (`src/client/components/page_switcher.rs:4-31`, `src/client/leaderboard.rs:43-46`, `src/client/history.rs:27-30`, `src/client/moderation.rs:203,1149`); add ARIA selected/expanded state to sort/filter controls (`src/client/components/search_banner.rs:41-92`, `src/client/moderation.rs:130-153`); make NewGame validation match server/editor rules (`src/client/new_game.rs:13-17`, `src/client/components/team_entry.rs:43,70`, `src/client/moderation.rs:1229-1255`, `src/server/elo.rs:62-94`).
+- [P2] Assets/performance: replace external Google Fonts `@import` (`assets/style/main.css:17`, `public/style.css:5`) with self-hosted/subset/preloaded used weights; fix or remove missing `/assets/manifest.json` links (`index.html:13`, `public/landing.html:12`); remove unused `assets/icons/*.svg` if not referenced (19 files; `AGENTS.md:57`); reduce avoidable full-struct clones (`src/client/leaderboard.rs:73`, `src/client/moderation.rs:333-350`, `src/client/components/team_entry.rs:212,253`); simplify duplicate `new_game` loading state (`src/client/new_game.rs:21-27`) and login loading race (`src/client/login.rs:20`).
+- [P3] CSS maintainability: clean unused tokens (`assets/style/main.css:59,96,110`), magic values/duplicate media blocks, safe-area top padding (`assets/style/main.css:280-304,354`); fix French copy/branding inconsistencies (e.g. `src/client/login.rs:40,45,47,52`, `src/client/logout.rs:18`, `src/client/account.rs:87,160`, `src/client/moderation.rs:124,522`, `src/client/route.rs:53`). Do not rewrite the stylesheet wholesale.
+
+**Risk / rollback:** Medium; split into component-sized commits. Revert per component.
+
+**Verification:**
+```bash
+cargo check --all-targets
+cargo check --target wasm32-unknown-unknown --no-default-features --features web
+cargo clippy --all-targets
+cargo test --no-default-features --features server
+dx check --web
+dx build --web --release
+```
+Manual browser checks: keyboard-only player selection and forms, pinch zoom, theme switch + OS theme change + reload persistence, no duplicate listener effects, slow-network loading states, mobile sidebar, no 404 manifest request, 404 page idle CPU, moderation flows.
+
+**Done when:** P1 bugs fixed; theme listener no longer leaks/resets; Account has no render-time write; 404 loop gone; zoom enabled; keyboard can operate player picker; labels/nav semantics improved; moderation split compiles; manifest 404 resolved; all checks/bundle green.
+
+---
+
+### Phase 6 — Build, deploy, CI and documentation hardening
+
+**Goal:** reproducible/safe image and deployment, complete CI gates, security headers/healthchecks, and accurate docs.
+
+**Files touched:**
+- `.gitlab-ci.yml`, `Dockerfile`, `.dockerignore`
+- `docker-compose.yml`, `compose-infra.yaml`
+- `Cargo.toml`, `Cargo.lock` (if dependencies change)
+- `README.md`, `AGENTS.md`, `.env.example` (if not added in Phase 1)
+- `rust-toolchain.toml` (new, if pinning toolchain)
+- `src/main.rs` (security headers, health route), `src/server/mod.rs` (health helper if needed)
+
+**Checklist:**
+- [P1] CI finalization: MR + default checks from Phase 0 plus dependency/image security audit (`cargo audit` or `cargo deny`, Trivy/Grype/SBOM); build Docker on MR without pushing if runner permits; push only default branch with SHA + latest; keep registry cache (`.gitlab-ci.yml:1-29`).
+- [P1] Docker safety: preserve steps 9–12 and final grep assertions (`Dockerfile:48-72`); add runtime assertions for `public/landing.html` and `public/style.css` because missing landing silently returns 200 fallback (`src/main.rs:40-46`); pin base images by digest and pin/verify the `cargo-binstall` installer instead of `curl | bash` from `main` (`Dockerfile:10,24,79`); correct misleading “Debian 13.6” comments; verify whether `libssl-dev`/`libssl3` are still needed (`Dockerfile:18,84`) given `runtime-tokio-rustls` (`Cargo.toml:29`); expand `.dockerignore` to exclude compose/CI/docs copied by `COPY . .` (`Dockerfile:61`, `.dockerignore:1-8`); add `HEALTHCHECK`/compose healthcheck.
+- [P1] Production compose: implement D9 immutable SHA image tag with required env (`compose-infra.yaml:6-7`, `.gitlab-ci.yml:25-26`); use required-variable syntax for secrets/DB vars (`compose-infra.yaml:17-24`, `docker-compose.yml:9-12,31-34`); add healthchecks and container hardening (`read_only`, `cap_drop`, `no-new-privileges`, resource limits) where compatible (`compose-infra.yaml:5-31`); consider binding dev Postgres to `127.0.0.1` or documenting exposure (`docker-compose.yml:12`).
+- [P2] Security headers middleware in `src/main.rs:50-53`: CSP, `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`, frame-ancestors; handle inline theme scripts via hashes or external files (`index.html:16-30`, `public/landing.html:13-27`); HSTS at Traefik if TLS terminates there.
+- [P2] Dependency hygiene: move `reqwest` to non-wasm target dependencies (`Cargo.toml:11`; used only in `src/server/helloasso.rs:55`, `src/server/auth.rs:25`); narrow `tokio` from `features = ["full"]` (`Cargo.toml:34`) after checking usage; align duplicate `reqwest`/`gloo-timers`/`tower-http` versions where feasible (`Cargo.lock:1756,1768,3083,3127,4261,4288`). Keep Dioxus pin (`Cargo.toml:10`), Docker CLI pin (`Dockerfile:13`), and `strip = "debuginfo"` (`Cargo.toml:51`).
+- [P2] Add `/healthz`/readiness route checking DB connectivity (or a minimal liveness/readiness split); ensure it does not leak internals.
+- [P2] Documentation: update `AGENTS.md:49` (only dev compose omitted slugs; fixed), `AGENTS.md:12,36` (tests include auth and new DB tests), document migrations (`AGENTS.md:42-45`), CI stages (`AGENTS.md:66`), production env (`README.md:12-25` omits `HOST`, `POSTGRES_HOST`, `TZ` required by `compose-infra.yaml:12,17,28`), image-tag workflow, and `.env.example`; optionally correct `ELO_SYSTEM.md:387` complexity note.
+- [P3] Add Docker cache mounts if desired; keep comments accurate (`Dockerfile:3`).
+
+**Risk / rollback:** Low–Medium. Config/docs revert easily; immutable tags give instant deployment rollback.
+
+**Verification:**
+```bash
+cargo check --all-targets
+cargo check --target wasm32-unknown-unknown --no-default-features --features web
+cargo clippy --all-targets
+cargo test --no-default-features --features server
+dx build --web --release
+docker compose config
+# CI / local image build:
+docker buildx build --platform linux/amd64 .
+# if adopted:
+cargo audit
+cargo deny check
+```
+Staging smoke: pull pinned SHA image, verify healthcheck, security headers, landing asset present, login/moderation flows, rollback to previous SHA.
+
+**Done when:** MR and default pipelines run all checks and security audits; image build is reproducible with pinned bases/installer and preserved dummy-cleanup/grep safety; production deploy uses immutable tag; healthchecks and headers present; docs match actual commands/env; `AGENTS.md` updated; all checks green.
