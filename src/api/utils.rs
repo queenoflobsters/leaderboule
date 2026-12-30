@@ -43,4 +43,3 @@ pub fn format_date_and_hour(secs: u64) -> String {
 
     format!("{day:02}/{month:02}/{year} à {hours:02}:{minutes:02}")
 }
-

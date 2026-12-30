@@ -24,8 +24,8 @@ mod client;
 #[cfg(feature = "server")]
 fn main() {
     use crate::server::auth;
-    use dioxus::{logger::tracing};
-    use dioxus::server::axum::{response::Html, routing::get, middleware};
+    use dioxus::logger::tracing;
+    use dioxus::server::axum::{middleware, response::Html, routing::get};
 
     // Initialise le logger
     dioxus::logger::initialize_default();
@@ -33,7 +33,7 @@ fn main() {
     // Lis les variables d'environnement du .env
     match dotenvy::dotenv() {
         Ok(_) => (),
-        Err(e) => tracing::error!("Failed to read the .env : {}", e)
+        Err(e) => tracing::error!("Failed to read the .env : {}", e),
     }
 
     // Route servant un page HTML static pour l'accueil
@@ -47,7 +47,7 @@ fn main() {
     }
 
     // Création et lancement du runtime du serveur
-    dioxus::serve(|| async move {        
+    dioxus::serve(|| async move {
         let router = dioxus::server::router(client::route::app)
             .layer(middleware::from_fn(auth::middleware::server_auth_guard))
             .route("/", get(serve_landing));

@@ -48,7 +48,6 @@ pub fn Leaderboard() -> Element {
     }
 }
 
-
 #[component]
 fn UserCardsList(
     search_query: ReadSignal<String>,
@@ -121,5 +120,3 @@ fn UserCard(use_index: Option<usize>, user: LeaderboardUserCard) -> Element {
         }
     }
 }
-
-
