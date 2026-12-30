@@ -1,6 +1,5 @@
 # Leaderboule Modernization Roadmap
 
-*Read-only analysis complete. Plan mode is active, so no `MODERNIZATION_PLAN.md` file was created; the complete roadmap is below.*
 
 **Priority legend:** P0 = prevents outage/data/security incident; P1 = high-leverage security/reliability fix; P2 = important maintainability/performance/UX; P3 = polish.
 
@@ -27,6 +26,7 @@
 4. **No real CI safety net:** CI only builds/pushes on the default branch and runs no checks, clippy, tests, wasm check, or DB tests (`.gitlab-ci.yml:8-29`). Only 15 unit tests exist, and `cargo fmt --all` is not clean (`AGENTS.md:35-36`).
 5. **Concrete frontend bugs:** theme effect re-registers listeners and leaks them (`src/client/route.rs:94-96`, `src/client/theme.rs:78-112`); `Account` writes a signal during render (`src/client/account.rs:29-44`); 404 page runs a 20 Hz unbounded re-render loop (`src/client/page_not_found.rs:5-18`); pinch zoom is disabled (`index.html:8`); player search results are keyboard-inaccessible `div`s (`src/client/components/team_entry.rs:226-235`).
 6. **Deploy drift/hardening:** unpinned `curl | bash` install (`Dockerfile:24`), mutable base images (`Dockerfile:10,79`), production deploys mutable `:latest` (`compose-infra.yaml:6-7`), and no security headers (`src/main.rs:50-53`).
+7. **UI Duplication**  some UI elements are duplicated instead of being reused for instance : GameCard (src/client/history.rs:60) and GameAdminCard (src/client/moderation.rs:961) with proper isolation in their own modules, rewrite for modularity, and moving specific logic out of the elements, some elements could be reused. It could also improve visual coherence amongst the app.
 
 ---
 
@@ -249,6 +249,8 @@ Plus tests/manual checks: token/PII absent from logs; password change invalidate
 - `src/server/entities/*` only if D4 adds columns
 
 **Checklist:**
+
+#### 3a — Migrations, indexes, email normalization & pool
 - [P1] Implement D1 embedded migrations: `schema_migrations` table, checksum, advisory lock, transaction per migration. Fresh DB runs baseline; existing DB with `users` is baseline-marked after verification. Keep single crate.
 - [P1] Additive migration for missing indexes: `users(member_since, username)` for moderation ordering (`src/server/moderation.rs:133-140`), `games(played_at DESC, id DESC)` matching query order (`src/init.sql:81`, `src/server/moderation.rs:713`), and unique `lower(email)` if D6 is approved (`src/init.sql:30`). Preflight duplicate emails before creating the unique index.
 - [P1] Pool configuration: env-driven max/min connections plus `acquire_timeout`, `idle_timeout`, `max_lifetime`, and statement timeout (`src/server/db.rs:52-57`). Add config tests.
@@ -258,10 +260,12 @@ Plus tests/manual checks: token/PII absent from logs; password change invalidate
   - `update_stats`: lock the target user row before read/write (`src/server/moderation.rs:293-326`).
   - Reuse `elo::verify_game` in `update_game`; remove duplicated validation (`src/server/moderation.rs:776-809` vs `src/server/elo.rs:62-94`).
   - Fix `list_games` total for empty/out-of-range pages (`src/server/moderation.rs:690-727`); add `id` tiebreaker to game history ordering (`src/server/db.rs:460-465`).
+  #### 3b — Concurrency, transactions, query fixes & cleanup
 - [P1] Transactional account creation: insert user + credentials in one transaction (`src/server/auth.rs:378-381,389-440`). Replace constraint-name string matching with typed DB error inspection (`src/server/auth.rs:465-470`, `src/server/moderation.rs:385-389`).
 - [P1] Implement D6 email normalization: trim/lowercase at boundaries, case-insensitive lookup, normalized Helloasso comparison (`src/server/db.rs:131-137`, `src/server/helloasso.rs:225-227`, `src/server/access.rs:40-43`); migration handles legacy data.
 - [P2] Pragmatic modularity: split `src/server/db.rs` into connection/init/error + domain query modules; split `src/server/moderation.rs` into domain submodules; move `UserWithElo` out of `db.rs:36-43` so `elo.rs:6` no longer depends on the DB module. Keep plain functions and `&impl ConnectionTrait` for transaction/testability; no generic repository traits.
 - [P2] Query performance: remove/isolate `g.id::text ILIKE` from broad game search (`src/server/moderation.rs:702-712`); consider `pg_trgm` GIN indexes for username/email `ILIKE` only if `EXPLAIN` on realistic data proves need (`src/server/db.rs:204,210,256-266`, `src/server/moderation.rs:115-121`). Keep global rank semantics in the leaderboard CTE (`src/server/db.rs:189-208`) unless benchmarked otherwise.
+#### 3c — Structural split & observability
 - [P2] Add periodic/opportunistic expired-session cleanup (`src/init.sql:101`, `src/server/auth.rs:131-137`).
 - [P2] Add structured error/query observability without PII; revisit `sqlx_logging(false)` (`src/server/db.rs:57`).
 
@@ -328,15 +332,21 @@ Add unit tests for all shared validators and DB-backed tests for auth/error boun
 - `src/client/hooks/` (new shared debounce/form hooks) or equivalent
 - `index.html`, `public/landing.html`, `public/style.css`, `assets/style/main.css`
 - `public/manifest.json` (new) or remove manifest links; `assets/icons/` cleanup if unused
+- `game_card.rs` (new)
 
 **Checklist:**
+
+### 5a - P1 bug fixed & accessibility
 - [P1] Fix theme lifecycle: `use_effect` currently calls `init_theme` which reads `theme()`, so every theme change reruns init and registers another `change` listener (`src/client/route.rs:94-96`, `src/client/theme.rs:78-83,105-110`); storage failure resets selection to `System` (`src/client/theme.rs:132-138`). Separate one-time listener setup from reactive application, store/clean up the listener, and keep `leaderboule-theme`, `data-theme`, and `theme-color` in sync across `theme.rs:6,75-76`, `index.html:22-28`, `landing.html:19-25`, `main.css:54`, `public/style.css:24`. Add OS-theme listener to the landing page (`public/landing.html:16-26`).
 - [P1] Fix `Account`: remove signal write during render (`src/client/account.rs:29-44`), render a dedicated error state instead of `Management` with empty email (`src/client/account.rs:52-56`), and replace full-page reloads after username/password changes (`src/client/account.rs:19-25,216,297`) with state/router refresh.
 - [P1] Accessibility: remove `maximum-scale=1.0, user-scalable=no` (`index.html:8`); make player search results keyboard-operable (`src/client/components/team_entry.rs:226-235`); associate labels with login/account/sanction inputs (`src/client/login.rs:56-71`, `src/client/account.rs:234-254,315-335`, `src/client/moderation.rs:519-538`); add `aria-expanded`/`aria-controls`, Escape/focus/backdrop handling to navbar (`src/client/navbar.rs:45-56`); add proper headings on list pages (`src/client/leaderboard.rs:36-41`, `src/client/history.rs:45-48`).
 - [P1] Remove the 20 Hz unbounded 404 animation (`src/client/page_not_found.rs:5-18`); replace with CSS animation or bounded state honoring `prefers-reduced-motion`, and avoid showing it as a side effect of non-admin moderation guard (`src/client/moderation.rs:37`).
+### 5b - Modularity, card deduplication & async/form UX
 - [P2] Async UX: avoid full-list Suspense flicker on search/sort/page/refresh (`src/client/leaderboard.rs:37-40,58-64`, `src/client/history.rs:21-25,37-40`, `src/client/moderation.rs:157-166`); make route-param futures reactive (`src/client/moderation.rs:291-297,1173-1177`); share `get_access` result between Navbar and `AdminOnly` (`src/client/navbar.rs:14`, `src/client/moderation.rs:33`); add `role="alert"`/`status` and French error copy (`src/client/navbar.rs:18`, `leaderboard.rs:77`, `history.rs:51`, `login.rs:31`, `new_game.rs:68-70`, `logout.rs:12-18`, `moderation.rs:254-279`).
 - [P2] Modularity/deduplication: split 1354-line `src/client/moderation.rs` into users/games/sanctions/editor modules; extract shared 300 ms debounce hook (`src/client/components/search_banner.rs:18-29`, `src/client/components/team_entry.rs:94-107`, `src/client/moderation.rs:81-94,1068-1081`); share username/password form patterns (`src/client/account.rs:199-278,280-359`); extract a destructive-action confirmation component with cancel/timeout and add Ban confirmation/hide irrelevant duration (`src/client/moderation.rs:550-556,580-606,862-890,971-994,1280-1301`, duration/kind `src/client/moderation.rs:408-412,527-538`).
+- [P2] Game card & UI element deduplication: extract a shared, domain-neutral `GameCard` component into its own module (e.g., `src/client/components/game_card.rs`) unifying `GameCard` (`src/client/history.rs:60`) and `GameAdminCard` (`src/client/moderation.rs:961`). Move page-specific/business logic and admin mutations out of the presentational card (pass structured display props and optional action/footer slots rather than leaking moderation/history logic into the component). While splitting `src/client/moderation.rs`, reuse the same pattern for any clearly duplicated player/row/badge/stat markup across history, leaderboard, and moderation views to improve visual coherence—without speculative generic frameworks or visual redesign. Keep shared styles consolidated in `assets/style/main.css` (no per-component stylesheets).
 - [P2] Pagination/validation UX: use Phase 4 page metadata to disable Next/out-of-range pages (`src/client/components/page_switcher.rs:4-31`, `src/client/leaderboard.rs:43-46`, `src/client/history.rs:27-30`, `src/client/moderation.rs:203,1149`); add ARIA selected/expanded state to sort/filter controls (`src/client/components/search_banner.rs:41-92`, `src/client/moderation.rs:130-153`); make NewGame validation match server/editor rules (`src/client/new_game.rs:13-17`, `src/client/components/team_entry.rs:43,70`, `src/client/moderation.rs:1229-1255`, `src/server/elo.rs:62-94`).
+### 5c - Assets, performance, CSS & French copy
 - [P2] Assets/performance: replace external Google Fonts `@import` (`assets/style/main.css:17`, `public/style.css:5`) with self-hosted/subset/preloaded used weights; fix or remove missing `/assets/manifest.json` links (`index.html:13`, `public/landing.html:12`); remove unused `assets/icons/*.svg` if not referenced (19 files; `AGENTS.md:57`); reduce avoidable full-struct clones (`src/client/leaderboard.rs:73`, `src/client/moderation.rs:333-350`, `src/client/components/team_entry.rs:212,253`); simplify duplicate `new_game` loading state (`src/client/new_game.rs:21-27`) and login loading race (`src/client/login.rs:20`).
 - [P3] CSS maintainability: clean unused tokens (`assets/style/main.css:59,96,110`), magic values/duplicate media blocks, safe-area top padding (`assets/style/main.css:280-304,354`); fix French copy/branding inconsistencies (e.g. `src/client/login.rs:40,45,47,52`, `src/client/logout.rs:18`, `src/client/account.rs:87,160`, `src/client/moderation.rs:124,522`, `src/client/route.rs:53`). Do not rewrite the stylesheet wholesale.
 
@@ -353,7 +363,7 @@ dx build --web --release
 ```
 Manual browser checks: keyboard-only player selection and forms, pinch zoom, theme switch + OS theme change + reload persistence, no duplicate listener effects, slow-network loading states, mobile sidebar, no 404 manifest request, 404 page idle CPU, moderation flows.
 
-**Done when:** P1 bugs fixed; theme listener no longer leaks/resets; Account has no render-time write; 404 loop gone; zoom enabled; keyboard can operate player picker; labels/nav semantics improved; moderation split compiles; manifest 404 resolved; all checks/bundle green.
+**Done when:** P1 bugs fixed; theme listener no longer leaks/resets; Account has no render-time write; 404 loop gone; zoom enabled; keyboard can operate player picker; labels/nav semantics improved; moderation split compiles; manifest 404 resolved; all checks/bundle green. `GameCard` and `GameAdminCard` share a single isolated component with page-specific logic kept outside;
 
 ---
 
