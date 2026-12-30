@@ -33,18 +33,16 @@
 ## 2. Architectural Decisions
 ## Locked Positions
 
-### D1. Schema lifecycle: keep `init.sql` or add migrations?
+### D1. Schema lifecycle: versioned migrations for existing production data (LOCKED)
 
 - **Current:** `init.sql` runs only when `users` is absent; there is no version table or checksum (`src/server/db.rs:76-115`, `AGENTS.md:42-45`).
-- **Options:** (A) keep `init.sql` plus ad-hoc DDL; (B) add lightweight versioned SQL migrations embedded in the same crate.
-- **Recommendation: B.** Use `migrations/` SQL files + `schema_migrations` table + PostgreSQL advisory lock; baseline the current schema, then add additive migrations for indexes, email normalization, and any reset-token column. No separate migration crate or workspace.
-- **Need from you:** confirm production has live data that must be migrated, not reset.
+- **Decision (LOCKED) single-crate versioned SQL migrations, with production data preserved.** Move the current schema from `src/init.sql` into `migrations/0001_baseline.sql` as the baseline and add a server-only `src/server/migrations.rs` that embeds ordered `migrations/*.sql` files (`include_str!`) and is invoked by the DB initialization path (startup timing/retry policy is D2); no separate migration crate/workspace, and `db.rs` no longer executes `init.sql` directly. Track applied migrations in `schema_migrations (version PRIMARY KEY, name, checksum, applied_at)`, wrap the migration run in a PostgreSQL session advisory lock so concurrent instances cannot migrate twice, apply each pending migration in its own transaction, validate checksums of already-applied files, and abort on drift. Existing production DB: on first D1 run, when `schema_migrations` is absent/empty and `users` exists, verify the expected baseline schema (core tables/columns, generated columns and `users_sync_best_elo` trigger per `src/init.sql`), then mark `0001_baseline` as applied **without replaying its DDL**; abort with a clear operator message if verification fails, and never reset/wipe/recreate the database. Fresh DB: apply `0001_baseline` transactionally, record it, then apply pending migrations (`0002+`). Every later schema change is a new additive forward migration; never edit an applied migration file, and take and verify a production backup before the first migration deployment. Migration failures (baseline verification, checksum mismatch, duplicate-email preflight for D6, SQL error) fail the migration/DB initialization with a clear error and log the failing version/cause; whether the process retries or exits follows D2.
 
 ### D2. Database initialization: lazy or eager?
 
 - **Current:** lazy `OnceCell`; first DB access connects and bootstraps with `expect()` (`src/server/db.rs:30,46-74`).
 - **Options:** lazy fallible init vs eager startup validation.
-- **Recommendation: eager fail-fast startup** for `DATABASE_URL`/connectivity/migrations (optionally bounded retry), with `db::get()` returning `Result` instead of panicking. A misconfigured DB should prevent the container from reporting healthy, not abort on the first request.
+- **Recommendation: eager fail-fast startup** for `DATABASE_URL`/connectivity and the D1 migration run (optionally bounded retry), with `db::get()` returning `Result` instead of panicking. A misconfigured DB should prevent the container from reporting healthy, not abort on the first request.
 - **Need from you:** whether startup should retry N times before exiting, or exit immediately and rely on container restart policy.
 
 ### D3. Error-handling and API contract convention
@@ -93,9 +91,6 @@
 - **Recommendation:** deploy an immutable SHA tag via a required env variable; keep `latest` as an alias only. This makes rollback deterministic.
 - **Need from you:** whether the deployment workflow can update an image-tag variable, or must remain `latest`.
 
-### Recommended defaults if you approve everything
-
-D1 = migrations · D2 = eager startup + fail-fast · D3 = internal `AppError` + safe messages, preserve wire shape initially · D4 = admin-issued temporary password now, email verification separately · D5 = env removal revokes env grant · D6 = lowercase + unique lower(email) · D7 = app-level limiter + Origin check, single-instance assumption · D8 = Postgres CI service + isolated fmt commit · D9 = immutable SHA deploy tag.
 
 ---
 
@@ -173,7 +168,7 @@ cargo fmt --all -- --check   # only if D8 approved
 
 **Checklist:**
 - [P0] Replace Helloasso env `unwrap()` with fallible config (`src/server/helloasso.rs:25-32`); validate `DATABASE_URL` is required and remove the hardcoded local fallback (`src/server/db.rs:48-50`). Decide whether missing Helloasso config blocks startup or degrades login; in either case it must never panic.
-- [P0] Replace `expect()` in DB connection/schema bootstrap with `Result` and startup initialization (`src/server/db.rs:46-115`); update all `db::get().await` callers (`access.rs`, `audit.rs`, `auth.rs`, `moderation.rs`) to propagate errors. Release `panic = "abort"` (`Cargo.toml:48`) must not be reachable from a first request.
+- [P0] Replace `expect()` in DB connection/schema bootstrap with `Result` and startup initialization (`src/server/db.rs:46-115`); the legacy `init.sql`/`ensure_schema` path remains only until Phase 3 replaces it with the D1 migration module. Update all `db::get().await` callers (`access.rs`, `audit.rs`, `auth.rs`, `moderation.rs`) to propagate errors. Release `panic = "abort"` (`Cargo.toml:48`) must not be reachable from a first request.
 - [P0] Helloasso HTTP hardening: build one client with connect/request timeouts (`src/server/helloasso.rs:104`), check `error_for_status()`, avoid unbounded JSON/retries, and add single-flight token refresh so concurrent expired requests cannot race the rotating refresh token (`src/server/helloasso.rs:121-195`). Do not log payer responses/PII (`src/server/helloasso.rs:90-92`).
 - [P0] Compose: add missing `HELLOASSO_SLUG`/`HELLOASSO_FORM_SLUG` to dev compose (`docker-compose.yml:32-34`); use required-variable syntax and avoid unvalidated raw DB URL interpolation or document URL-encoding constraints (`docker-compose.yml:31`, `compose-infra.yaml:17-24`). Add `.env.example` with all required dev/prod variables.
 - [P1] Move `dotenvy::dotenv()` before logger initialization so `.env` can configure logging (`src/main.rs:31-37`); remove `SystemTime` unwrap in `src/server/utils.rs:5-9`.
@@ -241,14 +236,18 @@ Plus tests/manual checks: token/PII absent from logs; password change invalidate
 - `src/server/db.rs` (connection/init/error/helpers), `src/server/games.rs` (new), `src/server/leaderboard.rs` (new)
 - `src/server/moderation/` (new directory replacing `src/server/moderation.rs`: `mod.rs`, `users.rs`, `games.rs`, `sanctions.rs`, `queries.rs` or similar)
 - `src/server/elo.rs`, `src/server/auth.rs`, `src/server/access.rs`, `src/server/mod.rs`
-- `src/init.sql` (baseline reference; keep in sync or mark superseded by migrations)
+- `src/init.sql` (removed; schema content moves to `migrations/0001_baseline.sql`; no direct runtime execution)
 - `src/server/test_support.rs` (new, `cfg(test)`)
 - `src/server/entities/*` only if D4 adds columns
 
 **Checklist:**
 
 #### 3a — Migrations, indexes, email normalization & pool
-- [P1] Implement D1 embedded migrations: `schema_migrations` table, checksum, advisory lock, transaction per migration. Fresh DB runs baseline; existing DB with `users` is baseline-marked after verification. Keep single crate.
+- [P1] Implement the locked D1 migration module (`src/server/migrations.rs` + embedded `migrations/*.sql`, single crate; `src/init.sql` is no longer executed at runtime):
+  - **Runner:** create/check `schema_migrations (version PRIMARY KEY, name, checksum, applied_at)`; take a PostgreSQL session advisory lock for the whole run; apply each pending migration in its own transaction and insert its row only after commit; verify checksums of already-applied migrations and abort on drift.
+  - **Existing production DB:** when `schema_migrations` is absent/empty and `users` exists, verify the expected baseline schema (core tables/columns, generated columns and `users_sync_best_elo` trigger per `src/init.sql`), then record `0001_baseline` as applied without replaying its DDL; abort with a clear operator message if verification fails; never reset/wipe/recreate the database.
+  - **Fresh DB:** apply `0001_baseline` transactionally, record it, then apply pending `0002+` migrations.
+  - **Failure behavior:** baseline/checksum failure, duplicate-email preflight failure, or SQL error fails migration/DB initialization with a clear error and logs the failing version/cause; later schema changes are new forward-only additive migrations and applied files are never edited.
 - [P1] Additive migration for missing indexes: `users(member_since, username)` for moderation ordering (`src/server/moderation.rs:133-140`), `games(played_at DESC, id DESC)` matching query order (`src/init.sql:81`, `src/server/moderation.rs:713`), and unique `lower(email)` if D6 is approved (`src/init.sql:30`). Preflight duplicate emails before creating the unique index.
 - [P1] Pool configuration: env-driven max/min connections plus `acquire_timeout`, `idle_timeout`, `max_lifetime`, and statement timeout (`src/server/db.rs:52-57`). Add config tests.
 - [P1] Concurrency fixes:
@@ -259,14 +258,14 @@ Plus tests/manual checks: token/PII absent from logs; password change invalidate
   - Fix `list_games` total for empty/out-of-range pages (`src/server/moderation.rs:690-727`); add `id` tiebreaker to game history ordering (`src/server/db.rs:460-465`).
   #### 3b — Concurrency, transactions, query fixes & cleanup
 - [P1] Transactional account creation: insert user + credentials in one transaction (`src/server/auth.rs:378-381,389-440`). Replace constraint-name string matching with typed DB error inspection (`src/server/auth.rs:465-470`, `src/server/moderation.rs:385-389`).
-- [P1] Implement D6 email normalization: trim/lowercase at boundaries, case-insensitive lookup, normalized Helloasso comparison (`src/server/db.rs:131-137`, `src/server/helloasso.rs:225-227`, `src/server/access.rs:40-43`); migration handles legacy data.
+- [P1] Implement D6 email normalization: trim/lowercase at boundaries, case-insensitive lookup, normalized Helloasso comparison (`src/server/db.rs:131-137`, `src/server/helloasso.rs:225-227`, `src/server/access.rs:40-43`); the D1 migration handles legacy data.
 - [P2] Pragmatic modularity: split `src/server/db.rs` into connection/init/error + domain query modules; split `src/server/moderation.rs` into domain submodules; move `UserWithElo` out of `db.rs:36-43` so `elo.rs:6` no longer depends on the DB module. Keep plain functions and `&impl ConnectionTrait` for transaction/testability; no generic repository traits.
 - [P2] Query performance: remove/isolate `g.id::text ILIKE` from broad game search (`src/server/moderation.rs:702-712`); consider `pg_trgm` GIN indexes for username/email `ILIKE` only if `EXPLAIN` on realistic data proves need (`src/server/db.rs:204,210,256-266`, `src/server/moderation.rs:115-121`). Keep global rank semantics in the leaderboard CTE (`src/server/db.rs:189-208`) unless benchmarked otherwise.
 #### 3c — Structural split & observability
 - [P2] Add periodic/opportunistic expired-session cleanup (`src/init.sql:101`, `src/server/auth.rs:131-137`).
 - [P2] Add structured error/query observability without PII; revisit `sqlx_logging(false)` (`src/server/db.rs:57`).
 
-**Risk / rollback:** High because migrations and locking touch core data paths. Migrations are additive and forward-only; take a backup before applying. Code changes revert per commit as long as schema stays additive-compatible.
+**Risk / rollback:** High because migrations and locking touch core data paths. D1 migrations are versioned, additive and forward-only; verify a production backup before the first migration deployment, baseline-mark the existing DB without replaying DDL, and never edit applied migration files. Code changes revert per commit while the schema stays additive-compatible; schema corrections use a new forward migration, not a data reset.
 
 **Verification:**
 ```bash
@@ -278,9 +277,9 @@ cargo test --no-default-features --features server
 TEST_DATABASE_URL=postgres://leaderboule:leaderboule@127.0.0.1:5432/leaderboule_test \
   cargo test --no-default-features --features server
 ```
-Add DB tests for: fresh migration, baseline-marking existing schema, duplicate-email preflight, concurrent `register_game` cooldown/Elo, concurrent update/delete of same game, `update_stats` vs `register_game`, and `list_games` out-of-range total. Use `EXPLAIN` on hot queries.
+Add DB tests for: fresh DB applying `0001_baseline`; existing production-like schema being verified and baseline-marked without DDL replay; failed baseline verification aborting; checksum drift and concurrent migration attempts; duplicate-email preflight; concurrent `register_game` cooldown/Elo; concurrent update/delete of same game; `update_stats` vs `register_game`; and `list_games` out-of-range total. Use `EXPLAIN` on hot queries.
 
-**Done when:** fresh and existing databases migrate cleanly; concurrency tests show no lost updates/double reversal/cooldown bypass; pool timeouts configurable; modules split and compile; no raw SQL/PII in logs; all checks green.
+**Done when:** fresh DB applies `0001_baseline` and subsequent migrations; existing production DB is verified, baseline-marked without DDL replay, and receives pending migrations with data preserved (no reset); migration tests cover baseline verification, checksum drift, advisory lock and duplicate-email preflight; concurrency tests show no lost updates/double reversal/cooldown bypass; pool timeouts configurable; modules split and compile; no raw SQL/PII in logs; all checks green.
 
 ---
 
@@ -392,7 +391,7 @@ Manual browser checks: keyboard-only player selection and forms, pinch zoom, the
 - [P2] Security headers middleware in `src/main.rs:50-53`: CSP, `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`, frame-ancestors; handle inline theme scripts via hashes or external files (`index.html:16-30`, `public/landing.html:13-27`); HSTS at Traefik if TLS terminates there.
 - [P2] Dependency hygiene: move `reqwest` to non-wasm target dependencies (`Cargo.toml:11`; used only in `src/server/helloasso.rs:55`, `src/server/auth.rs:25`); narrow `tokio` from `features = ["full"]` (`Cargo.toml:34`) after checking usage; align duplicate `reqwest`/`gloo-timers`/`tower-http` versions where feasible (`Cargo.lock:1756,1768,3083,3127,4261,4288`). Keep Dioxus pin (`Cargo.toml:10`), Docker CLI pin (`Dockerfile:13`), and `strip = "debuginfo"` (`Cargo.toml:51`).
 - [P2] Add `/healthz`/readiness route checking DB connectivity (or a minimal liveness/readiness split); ensure it does not leak internals.
-- [P2] Documentation: update `AGENTS.md:49` (only dev compose omitted slugs; fixed), `AGENTS.md:12,36` (tests include auth and new DB tests), document migrations (`AGENTS.md:42-45`), CI stages (`AGENTS.md:66`), production env (`README.md:12-25` omits `HOST`, `POSTGRES_HOST`, `TZ` required by `compose-infra.yaml:12,17,28`), image-tag workflow, and `.env.example`; optionally correct `ELO_SYSTEM.md:387` complexity note.
+- [P2] Documentation: update `AGENTS.md:49` (only dev compose omitted slugs; fixed), `AGENTS.md:12,36` (tests include auth and new DB tests), document the locked D1 migration module (`migrations/*.sql`, production baseline-marking, checksums/advisory lock, forward-only changes, no `init.sql` runtime bootstrap; `AGENTS.md:42-45`), CI stages (`AGENTS.md:66`), production env (`README.md:12-25` omits `HOST`, `POSTGRES_HOST`, `TZ` required by `compose-infra.yaml:12,17,28`), image-tag workflow, and `.env.example`; optionally correct `ELO_SYSTEM.md:387` complexity note.
 - [P3] Add Docker cache mounts if desired; keep comments accurate (`Dockerfile:3`).
 
 **Risk / rollback:** Low–Medium. Config/docs revert easily; immutable tags give instant deployment rollback.
