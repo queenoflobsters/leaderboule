@@ -30,9 +30,8 @@
 
 ---
 
-## 2. Architectural Decisions Requiring Your Input
-
-These should be settled before Build starts.
+## 2. Architectural Decisions
+## Locked Positions
 
 ### D1. Schema lifecycle: keep `init.sql` or add migrations?
 
@@ -104,14 +103,12 @@ D1 = migrations · D2 = eager startup + fail-fast · D3 = internal `AppError` + 
 
 - **No multi-crate workspace, no framework swap.** Stay on single-crate Dioxus 0.7.10, Axum, SeaORM 2, PostgreSQL 17.
 - **No Elo math changes.** Constants, formulas, and documented behavior in `ELO_SYSTEM.md` stay; only move types and add characterization tests.
-- **No broad frontend redesign or framework change.** Keep the single global stylesheet, CSS custom properties/`light-dark()`, inline SVG icons, and French UI copy. No Tailwind or per-component stylesheets. Targeted moderation navigation restructuring and component deduplication are in scope (Phase 5b).
 - **No generic repository/DI abstraction.** Split by domain with plain functions and `&impl ConnectionTrait` where useful; do not add trait-per-table repositories.
 - **No destructive schema rewrite.** Migrations are additive; no data loss; no dropping audit/history data.
 - **No new auth provider or SSO migration** unless you explicitly choose email verification or Helloasso OAuth.
 - **No i18n framework.** Fix French copy inconsistencies directly.
 - **No K8s/platform migration, multi-region scaling, or multi-arch builds** unless a concrete requirement appears.
 - **No weakening of build safety:** keep Docker steps 9–12, final grep assertions, `strip = "debuginfo"`, and the Dioxus/CLI pin.
-- **Do not edit `src_txt/`** (generated/gitignored, `AGENTS.md:58`).
 
 ---
 
