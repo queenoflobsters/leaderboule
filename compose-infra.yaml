@@ -16,6 +16,8 @@ services:
       # Database connection (POSTGRES_PASSWORD est requis ; les identifiants
       # sont interpolés dans l'URL, donc doivent être compatibles URL).
       DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD est requis}@${POSTGRES_HOST}:5432/${POSTGRES_DB}
+      # Origine publique vérifiée sur les requêtes mutantes /api/* (D7)
+      PUBLIC_ORIGIN: https://${HOST}
       # Helloasso API Interaction (optionnel au démarrage : avertissement + 503)
       HELLOASSO_CLIENT_ID: ${HELLOASSO_CLIENT_ID:-}
       HELLOASSO_CLIENT_SECRET: ${HELLOASSO_CLIENT_SECRET:-}

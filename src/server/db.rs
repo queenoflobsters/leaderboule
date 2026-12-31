@@ -50,6 +50,34 @@ pub static DB: OnceCell<DatabaseConnection> = OnceCell::const_new();
 const USER_PAGE_SIZE: u64 = 8;
 const GAME_PAGE_SIZE: u64 = 5;
 const GAME_REGISTRY_COOLDOWN: u64 = 15 * 60;
+const MAX_SEARCH_QUERY_CHARS: usize = 100;
+const MAX_PAGE: u64 = 10_000;
+
+fn invalid_input(message: &str) -> ServerFnError {
+    ServerFnError::ServerError {
+        message: message.to_string(),
+        code: 400,
+        details: None,
+    }
+}
+
+/// Refuse une recherche trop longue pour éviter les requêtes démesurées.
+pub(crate) fn validate_search_query(search_query: &str) -> Result<(), ServerFnError> {
+    if search_query.chars().count() > MAX_SEARCH_QUERY_CHARS {
+        return Err(invalid_input(&format!(
+            "Recherche trop longue ({MAX_SEARCH_QUERY_CHARS} caractères maximum)"
+        )));
+    }
+    Ok(())
+}
+
+/// Borne le numéro de page pour éviter les offsets négatifs ou démesurés.
+pub(crate) fn validate_page(page: u64) -> Result<(), ServerFnError> {
+    if page > MAX_PAGE {
+        return Err(invalid_input("Page invalide"));
+    }
+    Ok(())
+}
 
 /// Petite structure pour le calcul d'elo.
 #[derive(Clone)]
@@ -233,6 +261,9 @@ pub async fn get_leaderboard_cards(
     sort_method: LeaderboardSortMethod,
     current_page: u64,
 ) -> Result<Vec<LeaderboardUserCard>, ServerFnError> {
+    validate_search_query(&search_query)?;
+    validate_page(current_page)?;
+
     // Le rang est calculé sur la totalité des joueurs, puis la recherche et la
     // pagination sont appliquées : le classement affiché reste donc global.
     let sort_clause = match sort_method {
@@ -310,6 +341,7 @@ struct LeaderboardRow {
 /// Recherche un utilisateur dans la base de données.
 /// Retourne une liste de `USER_PAGE_SIZE` utilisateurs qui correspondent à la recherche.
 pub async fn search_user(search_query: &str) -> Result<Vec<UserSearchItem>, ServerFnError> {
+    validate_search_query(search_query)?;
     let pattern = format!("%{}%", escape_like(search_query));
 
     let rows = user::Entity::find()
@@ -508,6 +540,7 @@ pub async fn get_game_history(
     user_id: Uuid,
     current_page: u64,
 ) -> Result<Vec<GameSearchItem>, ServerFnError> {
+    validate_page(current_page)?;
     let offset = current_page.saturating_mul(GAME_PAGE_SIZE) as i64;
 
     let games = GameHistoryRow::find_by_statement(Statement::from_sql_and_values(
@@ -600,7 +633,7 @@ pub(crate) fn escape_like(input: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::escape_like;
+    use super::{escape_like, validate_page, validate_search_query};
 
     #[test]
     fn escape_like_leaves_regular_text_unchanged() {
@@ -614,5 +647,22 @@ mod tests {
         assert_eq!(escape_like("\\"), "\\\\");
         assert_eq!(escape_like("a%b_c\\d"), "a\\%b\\_c\\\\d");
         assert_eq!(escape_like("\\%_"), "\\\\\\%\\_");
+    }
+
+    #[test]
+    fn search_query_length_is_bounded() {
+        assert!(validate_search_query("").is_ok());
+        assert!(validate_search_query(&"a".repeat(100)).is_ok());
+        assert!(validate_search_query(&"é".repeat(100)).is_ok());
+        assert!(validate_search_query(&"a".repeat(101)).is_err());
+        assert!(validate_search_query(&"é".repeat(101)).is_err());
+    }
+
+    #[test]
+    fn page_number_is_bounded() {
+        assert!(validate_page(0).is_ok());
+        assert!(validate_page(10_000).is_ok());
+        assert!(validate_page(10_001).is_err());
+        assert!(validate_page(u64::MAX).is_err());
     }
 }

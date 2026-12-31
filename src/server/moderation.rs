@@ -111,6 +111,8 @@ pub async fn list_users(
 ) -> Result<ModerationUserPage, ServerFnError> {
     let mut query = user::Entity::find();
     let search = search.trim();
+    db::validate_search_query(search)?;
+    db::validate_page(page)?;
 
     if !search.is_empty() {
         let pattern = format!("%{}%", db::escape_like(search));
@@ -349,18 +351,15 @@ pub async fn change_username(
     let Ok(user_id) = Uuid::parse_str(&user_id) else {
         return Ok(Err("Identifiant utilisateur invalide".to_string()));
     };
-    let trimmed = new_username.trim().to_string();
-
-    if let Err(e) = crate::server::auth::account::check_username_validity(&trimmed, user_id).await?
+    let trimmed = match crate::server::auth::account::check_username_validity(
+        &new_username,
+        user_id,
+    )
+    .await?
     {
-        return Ok(Err(e));
-    }
-
-    if !trimmed.chars().all(|c| !c.is_control()) {
-        return Ok(Err(
-            "Le nom d'utilisateur contient des caractères de contrôle".to_string(),
-        ));
-    }
+        Ok(username) => username,
+        Err(error) => return Ok(Err(error)),
+    };
 
     let db = db::get().await?;
     let transaction = db.begin().await.map_err(db::db_err)?;
@@ -684,6 +683,8 @@ pub async fn list_games(
     page: u64,
 ) -> Result<ModerationGamePage, ServerFnError> {
     let search = search.trim();
+    db::validate_search_query(search)?;
+    db::validate_page(page)?;
     let pattern = format!("%{}%", db::escape_like(search));
     let offset = page.saturating_mul(GAME_PAGE_SIZE) as i64;
 
@@ -1038,6 +1039,7 @@ pub async fn recent_audit(
     _actor: &user::Model,
     page: u64,
 ) -> Result<Vec<AuditEntry>, ServerFnError> {
+    db::validate_page(page)?;
     let logs = audit_log::Entity::find()
         .order_by_desc(audit_log::Column::CreatedAt)
         .offset(page.saturating_mul(20))

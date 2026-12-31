@@ -10,6 +10,8 @@ Leaderboule is a single Rust binary crate: Dioxus 0.7.10 fullstack + SeaORM 2 + 
 - SeaORM/tokio/uuid/argon2 are only available for non-wasm targets. Do not import them from shared or client code.
 - Dioxus is pinned to `=0.7.10`; the Dockerfile installs the matching Dioxus CLI.
 - `src/server/elo.rs` implements the custom Pétanque Elo engine documented in `ELO_SYSTEM.md` (team dispersion, margin-of-victory, dynamic placement, individual weighting). Pure unit tests live alongside their modules (including `elo.rs`, `auth.rs`, `db.rs`, and `api/moderation.rs`) and run with `cargo test --no-default-features --features server`.
+- `PUBLIC_ORIGIN` (comma-separated HTTP(S) origins, normalized with default ports) is loaded eagerly in `server/config.rs`: required in release builds, defaulting to `http://localhost:8080` in debug when unset (set `http://localhost:${APP_PORT}` when `APP_PORT != 8080`). `server_auth_guard` checks `Origin`/`Host` on state-changing `/api/*` requests before session/DB work; `X-Forwarded-*` headers are ignored and there is deliberately no app-level rate limiter (D7).
+- Auth/session rules: transient DB errors never delete a session; self-service password changes revoke other sessions while keeping the current one; logout clears the cookie even if session deletion fails; passwords are capped at 128 characters before Argon2.
 - User-facing copy and most comments are French; keep that language unless asked otherwise.
 
 ## Commands

@@ -23,6 +23,9 @@ HELLOASSO_SLUG="petanqu-insa-club"
 HELLOASSO_FORM_SLUG="<slug-du-formulaire-adhesion>"
 # Emails séparés par des virgules, toujours administrateurs
 ADMIN_EMAILS="admin1@example.com,admin2@example.com"
+# Origine publique autorisée sur les requêtes mutantes /api/* (obligatoire en production,
+# en debug : http://localhost:8080 par défaut si absent)
+PUBLIC_ORIGIN="https://leaderboule.example.com"
 ```
 
 Un modèle complet est disponible dans `.env.example`.
@@ -39,6 +42,41 @@ Les emails listés dans `ADMIN_EMAILS` sont forcés au rôle `admin` : ils ne
 peuvent pas être rétrogradés depuis l'interface, même par un autre
 administrateur. En développement, relancez le serveur après modification de
 cette variable.
+
+### Sécurité et exploitation
+
+- **Pas de limitation de débit intégrée (D7) :** l'application n'ajoute ni
+  limiteur par IP/compte, ni verrouillage après échecs, ni limitation Traefik
+  dans ce dépôt. La connexion, le changement de mot de passe et les appels
+  Helloasso pour les emails inconnus restent donc non limités côté
+  application : c'est un risque résiduel accepté pour ce déploiement à instance
+  unique derrière Traefik. En cas d'abus concret, ajoutez une limitation de
+  débit en amont (Traefik/edge) sans modifier le schéma ni le contrat
+  applicatif.
+- **Topologie à instance unique :** un seul conteneur derrière Traefik qui
+  termine TLS ; aucun état partagé (limiteur, sessions collantes, coordination
+  multi-réplicas) n'est requis. Les en-têtes `X-Forwarded-*` ne sont jamais
+  utilisés pour les décisions de sécurité : la validation s'appuie sur les
+  en-têtes publics `Host` et `Origin` conservés par Traefik.
+- **Validation `Origin`/`Host` (D7) :** `PUBLIC_ORIGIN` contient une ou
+  plusieurs origines autorisées séparées par des virgules, normalisées en
+  `(schéma, hôte, port effectif)` avec ports 80/443 par défaut. Toute requête
+  mutante (`POST`/`PUT`/`PATCH`/`DELETE`) vers `/api/*` est refusée en 403
+  avant toute lecture de session ou de base si `Origin` est absent, invalide ou
+  hors liste, ou si `Host` ne correspond pas à la même autorité hôte:port. En
+  production, `PUBLIC_ORIGIN` est requis au démarrage (dans
+  `compose-infra.yaml`, il vaut `https://${HOST}`). En développement (build
+  debug), il vaut `http://localhost:8080` par défaut s'il est absent et
+  `docker-compose.yml` le dérive automatiquement de `APP_PORT` ; si vous
+  lancez l'application hors Compose sur un autre port, définissez par exemple
+  `PUBLIC_ORIGIN=http://localhost:8081`. Les requêtes `GET` et les assets
+  statiques ne sont pas concernés ; aucun en-tête CORS n'est ajouté et le
+  cookie de session reste `SameSite=Lax`.
+- **Mots de passe et sessions :** longueur maximale de 128 caractères validée
+  avant le hachage Argon2 ; le changement de mot de passe révoque les autres
+  sessions de l'utilisateur tout en conservant la session courante ; la
+  déconnexion efface le cookie même si la suppression de la session en base
+  échoue ou si elle est absente.
 
 ### Développement
 

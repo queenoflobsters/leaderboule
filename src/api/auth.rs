@@ -10,7 +10,7 @@ pub async fn login(email: String, password: String) -> Result<Result<(), String>
         return Ok(Err("Email invalide".to_string()));
     }
 
-    debug!("AUTH : user with email `{}` is trying to connect", email);
+    debug!("AUTH : tentative de connexion");
 
     // Search inside the DB for user with this email
     match auth::account::exists(&email, &password).await? {
@@ -89,12 +89,22 @@ pub async fn login(email: String, password: String) -> Result<Result<(), String>
 #[server]
 pub async fn logout() -> Result<(), ServerFnError> {
     use crate::server::{audit, auth};
-    let user_id = auth::session::get_from_extension().map(|session| session.user_id);
-    auth::session::delete().await?;
-    if let Some(user_id) = user_id {
-        audit::log_activity_best_effort(user_id, "logout", "Déconnexion".to_string()).await;
+    let session_record = auth::session::get_from_extension();
+    if auth::session::delete().await.is_err() {
+        dioxus::logger::tracing::warn!(
+            "AUTH : échec de la suppression de la session en base lors de la déconnexion"
+        );
     }
-    auth::cookie::clear_from_response()
+    auth::cookie::clear_from_response()?;
+    if let Some(session_record) = session_record {
+        audit::log_activity_best_effort(
+            session_record.user_id,
+            "logout",
+            "Déconnexion".to_string(),
+        )
+        .await;
+    }
+    Ok(())
 }
 
 /// Demande pour changer le nom d'utilisateur
@@ -124,5 +134,11 @@ pub async fn change_password(
         return Err(ServerFnError::new("User is not authenticated"));
     };
 
-    auth::credentials::change_password(session_record.user_id, &old_password, &new_password).await
+    auth::credentials::change_password(
+        session_record.user_id,
+        session_record.id,
+        &old_password,
+        &new_password,
+    )
+    .await
 }

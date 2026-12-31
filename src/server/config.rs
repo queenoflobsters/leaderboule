@@ -3,6 +3,8 @@
 use std::{fmt, sync::OnceLock};
 
 const DATABASE_URL_ENV: &str = "DATABASE_URL";
+const PUBLIC_ORIGIN_ENV: &str = "PUBLIC_ORIGIN";
+const APP_PORT_ENV: &str = "APP_PORT";
 const HELLOASSO_CLIENT_ID_ENV: &str = "HELLOASSO_CLIENT_ID";
 const HELLOASSO_CLIENT_SECRET_ENV: &str = "HELLOASSO_CLIENT_SECRET";
 const HELLOASSO_SLUG_ENV: &str = "HELLOASSO_SLUG";
@@ -47,11 +49,154 @@ impl fmt::Display for HelloassoConfigError {
 
 impl std::error::Error for HelloassoConfigError {}
 
+/// Schéma d'une origine autorisée.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OriginScheme {
+    Http,
+    Https,
+}
+
+impl OriginScheme {
+    pub(crate) fn default_port(self) -> u16 {
+        match self {
+            OriginScheme::Http => 80,
+            OriginScheme::Https => 443,
+        }
+    }
+}
+
+/// Origine normalisée : schéma, hôte en minuscules et port effectif.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Origin {
+    pub(crate) scheme: OriginScheme,
+    pub(crate) host: String,
+    pub(crate) port: u16,
+}
+
+/// Liste des origines autorisées pour les requêtes mutantes `/api/*`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OriginConfig {
+    origins: Vec<Origin>,
+}
+
+impl OriginConfig {
+    /// Parse une liste d'origines séparées par des virgules.
+    pub fn parse(raw: &str) -> Result<Self, ConfigError> {
+        let mut origins = Vec::new();
+        for entry in raw.split(',') {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                return Err(ConfigError::InvalidPublicOrigin);
+            }
+            let origin = parse_origin(entry)?;
+            if !origins.contains(&origin) {
+                origins.push(origin);
+            }
+        }
+        if origins.is_empty() {
+            return Err(ConfigError::InvalidPublicOrigin);
+        }
+        Ok(Self { origins })
+    }
+
+    pub(crate) fn contains(&self, origin: &Origin) -> bool {
+        self.origins.contains(origin)
+    }
+}
+
+/// Parse une autorité `hôte[:port]` (IPv6 entre crochets acceptée).
+pub(crate) fn parse_authority(raw: &str) -> Option<(String, Option<u16>)> {
+    let authority = raw;
+    if authority.is_empty()
+        || authority
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+        || authority.contains(['/', '?', '#', '@'])
+    {
+        return None;
+    }
+
+    let (host, port_str) = if authority.starts_with('[') {
+        let end = authority.find(']')?;
+        let host = &authority[..=end];
+        let rest = &authority[end + 1..];
+        let port = if rest.is_empty() {
+            None
+        } else {
+            Some(rest.strip_prefix(':')?)
+        };
+        (host, port)
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        if host.contains(':') {
+            return None;
+        }
+        (host, Some(port))
+    } else {
+        (authority, None)
+    };
+
+    if host.is_empty() {
+        return None;
+    }
+    if let Some(inner) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        if inner.is_empty()
+            || !inner
+                .chars()
+                .all(|character| character.is_ascii_hexdigit() || matches!(character, ':' | '.'))
+        {
+            return None;
+        }
+    } else if !host
+        .chars()
+        .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '.' | '_'))
+    {
+        return None;
+    }
+
+    let port = match port_str {
+        Some(port_str) => {
+            if port_str.is_empty() || !port_str.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            let port = port_str.parse::<u16>().ok()?;
+            if port == 0 {
+                return None;
+            }
+            Some(port)
+        }
+        None => None,
+    };
+
+    Some((host.to_ascii_lowercase(), port))
+}
+
+/// Parse une origine `http(s)://hôte[:port]` et normalise son port par défaut.
+pub(crate) fn parse_origin(raw: &str) -> Result<Origin, ConfigError> {
+    let raw = raw.trim();
+    let Some((scheme_raw, authority)) = raw.split_once("://") else {
+        return Err(ConfigError::InvalidPublicOrigin);
+    };
+    let scheme = match scheme_raw.to_ascii_lowercase().as_str() {
+        "http" => OriginScheme::Http,
+        "https" => OriginScheme::Https,
+        _ => return Err(ConfigError::InvalidPublicOrigin),
+    };
+    let (host, port) = parse_authority(authority).ok_or(ConfigError::InvalidPublicOrigin)?;
+    Ok(Origin {
+        scheme,
+        host,
+        port: port.unwrap_or_else(|| scheme.default_port()),
+    })
+}
+
 /// Erreur de configuration bloquante pour le démarrage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigError {
     MissingDatabaseUrl,
     InvalidDatabaseUrl,
+    MissingPublicOrigin,
+    MissingPublicOriginForDevPort,
+    InvalidPublicOrigin,
     NotInitialized,
 }
 
@@ -62,6 +207,18 @@ impl fmt::Display for ConfigError {
             ConfigError::InvalidDatabaseUrl => write!(
                 f,
                 "DATABASE_URL doit être une URL PostgreSQL complète (postgres://utilisateur:motdepasse@hôte:port/base)"
+            ),
+            ConfigError::MissingPublicOrigin => write!(
+                f,
+                "PUBLIC_ORIGIN est requis en production (exemple : https://votre-domaine.fr)"
+            ),
+            ConfigError::MissingPublicOriginForDevPort => write!(
+                f,
+                "PUBLIC_ORIGIN doit être défini lorsque APP_PORT n'est pas 8080 (exemple : http://localhost:<APP_PORT>)"
+            ),
+            ConfigError::InvalidPublicOrigin => write!(
+                f,
+                "PUBLIC_ORIGIN doit contenir une ou plusieurs origines http(s)://hôte[:port] valides séparées par des virgules"
             ),
             ConfigError::NotInitialized => write!(f, "configuration serveur non initialisée"),
         }
@@ -74,6 +231,7 @@ impl std::error::Error for ConfigError {}
 #[derive(Clone, PartialEq, Eq)]
 pub struct Config {
     pub database_url: String,
+    pub public_origins: OriginConfig,
     pub helloasso: Option<HelloassoConfig>,
     /// Avertissement sans secret si la configuration Helloasso est incomplète.
     pub helloasso_warning: Option<String>,
@@ -163,10 +321,40 @@ pub fn parse_helloasso_config(
     }
 }
 
+fn resolve_public_origins(
+    get_env: &impl Fn(&str) -> Option<String>,
+    is_debug_build: bool,
+) -> Result<OriginConfig, ConfigError> {
+    if let Some(raw) = read_env_value(get_env, PUBLIC_ORIGIN_ENV) {
+        return OriginConfig::parse(&raw);
+    }
+
+    if !is_debug_build {
+        return Err(ConfigError::MissingPublicOrigin);
+    }
+
+    if let Some(app_port) = read_env_value(get_env, APP_PORT_ENV) {
+        if app_port != "8080" {
+            return Err(ConfigError::MissingPublicOriginForDevPort);
+        }
+    }
+
+    OriginConfig::parse("http://localhost:8080")
+}
+
 /// Construit la configuration à partir d'un fournisseur de variables
 /// (pur, sans lecture d'environnement globale : pratique pour les tests).
 pub fn load(get_env: impl Fn(&str) -> Option<String>) -> Result<Config, ConfigError> {
+    load_with_debug_flag(get_env, cfg!(debug_assertions))
+}
+
+/// Variante de `load` avec profil explicite (les tests simulent le mode release).
+pub fn load_with_debug_flag(
+    get_env: impl Fn(&str) -> Option<String>,
+    is_debug_build: bool,
+) -> Result<Config, ConfigError> {
     let database_url = parse_database_url(get_env(DATABASE_URL_ENV).as_deref())?;
+    let public_origins = resolve_public_origins(&get_env, is_debug_build)?;
 
     let (helloasso, helloasso_warning) = match parse_helloasso_config(&get_env) {
         Ok(helloasso) => (Some(helloasso), None),
@@ -180,6 +368,7 @@ pub fn load(get_env: impl Fn(&str) -> Option<String>) -> Result<Config, ConfigEr
 
     Ok(Config {
         database_url,
+        public_origins,
         helloasso,
         helloasso_warning,
     })
@@ -205,6 +394,11 @@ pub fn database_url() -> Result<&'static str, ConfigError> {
     get()
         .map(|config| config.database_url.as_str())
         .ok_or(ConfigError::NotInitialized)
+}
+
+/// Origines autorisées pour les requêtes mutantes `/api/*`.
+pub fn public_origins() -> Option<&'static OriginConfig> {
+    get().map(|config| &config.public_origins)
 }
 
 /// Configuration Helloasso, si les quatre variables sont présentes.
@@ -324,6 +518,7 @@ mod tests {
                     DATABASE_URL_ENV,
                     "postgres://leaderboule:leaderboule@127.0.0.1:5432/leaderboule",
                 ),
+                (PUBLIC_ORIGIN_ENV, "http://localhost:8080"),
                 (HELLOASSO_CLIENT_ID_ENV, "identifiant-secret"),
                 (HELLOASSO_CLIENT_SECRET_ENV, "valeur-tres-secrete"),
                 (HELLOASSO_SLUG_ENV, bad_slug),
@@ -343,10 +538,13 @@ mod tests {
 
     #[test]
     fn missing_helloasso_config_does_not_block_startup() {
-        let env = env_of(&[(
-            DATABASE_URL_ENV,
-            "postgres://leaderboule:leaderboule@127.0.0.1:5432/leaderboule",
-        )]);
+        let env = env_of(&[
+            (
+                DATABASE_URL_ENV,
+                "postgres://leaderboule:leaderboule@127.0.0.1:5432/leaderboule",
+            ),
+            (PUBLIC_ORIGIN_ENV, "http://localhost:8080"),
+        ]);
 
         let config = load(env_getter(&env)).expect("DATABASE_URL suffit au démarrage");
         assert_eq!(
@@ -368,6 +566,7 @@ mod tests {
                 DATABASE_URL_ENV,
                 "postgres://leaderboule:leaderboule@127.0.0.1:5432/leaderboule",
             ),
+            (PUBLIC_ORIGIN_ENV, "http://localhost:8080"),
             (HELLOASSO_CLIENT_ID_ENV, "id"),
             (HELLOASSO_CLIENT_SECRET_ENV, "secret"),
             (HELLOASSO_SLUG_ENV, "slug"),
@@ -390,5 +589,102 @@ mod tests {
 
         let debug = format!("{config:?}");
         assert!(!debug.contains("secret-a-ne-pas-journaliser"));
+    }
+
+    fn db_env() -> HashMap<String, String> {
+        env_of(&[(
+            DATABASE_URL_ENV,
+            "postgres://leaderboule:leaderboule@127.0.0.1:5432/leaderboule",
+        )])
+    }
+
+    #[test]
+    fn public_origin_defaults_to_localhost_in_debug_when_unset() {
+        let env = db_env();
+        let config = load_with_debug_flag(env_getter(&env), true).expect("config debug valide");
+        let expected = parse_origin("http://localhost:8080").expect("origine par défaut");
+        assert!(config.public_origins.contains(&expected));
+    }
+
+    #[test]
+    fn public_origin_is_required_in_release_when_unset() {
+        let env = db_env();
+        assert_eq!(
+            load_with_debug_flag(env_getter(&env), false).err(),
+            Some(ConfigError::MissingPublicOrigin)
+        );
+    }
+
+    #[test]
+    fn public_origin_must_be_set_when_debug_app_port_is_custom() {
+        let mut env = db_env();
+        env.insert(APP_PORT_ENV.to_string(), "8081".to_string());
+        assert_eq!(
+            load_with_debug_flag(env_getter(&env), true).err(),
+            Some(ConfigError::MissingPublicOriginForDevPort)
+        );
+
+        env.insert(
+            PUBLIC_ORIGIN_ENV.to_string(),
+            "http://localhost:8081".to_string(),
+        );
+        let config = load_with_debug_flag(env_getter(&env), true).expect("origine explicite");
+        assert!(config
+            .public_origins
+            .contains(&parse_origin("http://localhost:8081").expect("origine valide")));
+    }
+
+    #[test]
+    fn public_origin_explicit_works_in_release() {
+        let mut env = db_env();
+        env.insert(
+            PUBLIC_ORIGIN_ENV.to_string(),
+            "https://leaderboule.example.com".to_string(),
+        );
+        let config = load_with_debug_flag(env_getter(&env), false).expect("config release");
+        assert!(config
+            .public_origins
+            .contains(&parse_origin("https://leaderboule.example.com").expect("origine valide")));
+    }
+
+    #[test]
+    fn public_origin_parses_and_normalizes_allowlist() {
+        let config = OriginConfig::parse(
+            " HTTPS://Leaderboule.Example.com:443 , http://localhost:80 , https://leaderboule.example.com ",
+        )
+        .expect("liste d'origines valide");
+        assert!(config.contains(
+            &parse_origin("https://leaderboule.example.com").expect("origine normalisée")
+        ));
+        assert!(config.contains(
+            &parse_origin("https://leaderboule.example.com:443").expect("port par défaut")
+        ));
+        assert!(config.contains(&parse_origin("http://localhost").expect("port 80 par défaut")));
+        assert_eq!(config.origins.len(), 2);
+    }
+
+    #[test]
+    fn public_origin_rejects_invalid_entries() {
+        for raw in [
+            "",
+            " ",
+            "ftp://example.com",
+            "https://",
+            "https://example.com/path",
+            "https://example.com?query",
+            "https://user@example.com",
+            "https://example.com:0",
+            "https://example.com:99999",
+            "https://example.com:abc",
+            "https://example.com,",
+            "https://exa mple.com",
+            "https:// example.com",
+        ] {
+            assert_eq!(
+                OriginConfig::parse(raw).err(),
+                Some(ConfigError::InvalidPublicOrigin),
+                "origine invalide acceptée : {raw}"
+            );
+        }
     }
 }

@@ -77,7 +77,9 @@ fn server_command(cwd: &Path, port: u16) -> Command {
         .env("IP", "127.0.0.1")
         .env("PORT", port.to_string())
         .env("RUST_LOG", "info")
+        .env("PUBLIC_ORIGIN", format!("http://127.0.0.1:{port}"))
         .env_remove("DATABASE_URL")
+        .env_remove("APP_PORT")
         .env_remove("ADMIN_EMAILS")
         .env_remove("HELLOASSO_CLIENT_ID")
         .env_remove("HELLOASSO_CLIENT_SECRET")
@@ -289,6 +291,28 @@ async fn startup_fails_when_database_is_unreachable() {
     );
 }
 
+#[tokio::test]
+async fn startup_fails_on_invalid_public_origin() {
+    let temp = TempDir::new();
+    let port = free_loopback_port();
+    let mut command = server_command(temp.path(), port);
+    command
+        .env(
+            "DATABASE_URL",
+            "postgres://leaderboule:leaderboule@127.0.0.1:1/leaderboule",
+        )
+        .env("PUBLIC_ORIGIN", "ftp://invalide.example");
+
+    let output = wait_for_output(command, STARTUP_TIMEOUT).await;
+    assert_clean_failure(&output, "PUBLIC_ORIGIN");
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err(),
+        "le serveur ne doit pas rester à l'écoute après un échec de démarrage"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn startup_initializes_database_and_serves() {
     let Some(ephemeral) = EphemeralDatabase::create().await else {
@@ -350,6 +374,20 @@ async fn startup_initializes_database_and_serves() {
     let response = client
         .post(format!("http://127.0.0.1:{port}{}", login_endpoint_path()))
         .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(r#"{"email":"inconnu@example.com","password":"motdepasse-test"}"#)
+        .send()
+        .await
+        .expect("requête HTTP vers le serveur impossible");
+    assert_eq!(
+        response.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "une requête mutante sans Origin doit être refusée avant le handler"
+    );
+
+    let response = client
+        .post(format!("http://127.0.0.1:{port}{}", login_endpoint_path()))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(reqwest::header::ORIGIN, format!("http://127.0.0.1:{port}"))
         .body(r#"{"email":"inconnu@example.com","password":"motdepasse-test"}"#)
         .send()
         .await

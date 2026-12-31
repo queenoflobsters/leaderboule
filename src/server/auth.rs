@@ -1,8 +1,11 @@
 use crate::{
-    api::types::{UserRole, UserStatus},
+    api::{
+        moderation::sanitize_username,
+        types::{UserRole, UserStatus},
+    },
     client::route::Route,
     server::{
-        access, audit, db, elo,
+        access, audit, config, db, elo,
         entities::{session as session_entity, user, user_cred},
         helloasso, utils,
     },
@@ -15,7 +18,10 @@ use dioxus::{
         axum::{
             self,
             extract::Request,
-            http::{header::SET_COOKIE, HeaderValue},
+            http::{
+                header::{HOST, ORIGIN, SET_COOKIE},
+                HeaderValue,
+            },
             middleware::Next,
             response::Response,
         },
@@ -26,7 +32,10 @@ use reqwest::{
     header::{HeaderMap, ACCEPT},
     Method,
 };
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QuerySelect, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
+    QuerySelect, Set, TransactionTrait,
+};
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 use uuid::Uuid;
@@ -86,10 +95,11 @@ pub mod session {
         })
     }
 
-    /// Supprime la session courante de la base de données.
+    /// Supprime la session courante de la base de données, si elle existe.
     pub async fn delete() -> Result<(), ServerFnError> {
-        let session_record = get_from_extension()
-            .ok_or_else(|| ServerFnError::new("Unable to get SessionRecord from FullstackCtx"))?;
+        let Some(session_record) = get_from_extension() else {
+            return Ok(());
+        };
 
         session_entity::Entity::delete_by_id(session_record.id)
             .exec(db::get().await?)
@@ -100,47 +110,92 @@ pub mod session {
     }
 
     /// Récupère la session depuis la base de données.
+    ///
+    /// Une erreur base transitoire est traitée comme une absence de session
+    /// sans supprimer la session : seule une session expirée ou rattachée à un
+    /// compte bloqué/introuvable est retirée.
     pub async fn get_from_db(session_token: &SessionToken) -> Option<session_entity::Model> {
         let db = match db::get().await {
             Ok(db) => db,
-            Err(error) => {
-                warn!("AUTH : base de données indisponible pour vérifier la session : {error}");
+            Err(_) => {
+                warn!("AUTH : base de données indisponible pour vérifier la session");
                 return None;
             }
         };
 
-        let session_match = session_entity::Entity::find_by_id(session_token.0)
+        let session_match = match session_entity::Entity::find_by_id(session_token.0)
             .one(db)
             .await
-            .ok()
-            .flatten()?;
-
-        if session_match.expires_at > utils::current_time_secs() as i64 {
-            // Une session ne doit pas survivre à un bannissement ou à une
-            // suspension. Une suspension expirée est réactivée au passage.
-            let active_user = match db::get_user(session_match.user_id).await {
-                Ok(Some(user)) => match access::ensure_env_admin_role(user).await {
-                    Ok(user) => access::refresh_sanction_state(user).await.ok().flatten(),
-                    Err(_) => None,
-                },
-                _ => None,
-            };
-
-            if active_user.is_some() {
-                debug!("AUTH : found valid session_record");
-                Some(session_match)
-            } else {
-                debug!("AUTH : session belongs to a blocked account, removing it");
-                let _ = session_entity::Entity::delete_by_id(session_match.id)
-                    .exec(db)
-                    .await;
-                None
+        {
+            Ok(Some(session)) => session,
+            Ok(None) => return None,
+            Err(_) => {
+                warn!("AUTH : erreur de lecture de la session en base");
+                return None;
             }
-        } else {
-            debug!("AUTH : session_record is expired");
-            let _ = session_entity::Entity::delete_by_id(session_match.id)
+        };
+
+        if session_match.expires_at <= utils::current_time_secs() as i64 {
+            debug!("AUTH : session expirée");
+            if session_entity::Entity::delete_by_id(session_match.id)
                 .exec(db)
-                .await;
+                .await
+                .is_err()
+            {
+                warn!("AUTH : impossible de supprimer une session expirée");
+            }
+            return None;
+        }
+
+        // Une session ne doit pas survivre à un bannissement ou à une
+        // suspension. Une suspension expirée est réactivée au passage.
+        let user = match db::get_user(session_match.user_id).await {
+            Ok(Some(user)) => user,
+            Ok(None) => {
+                debug!("AUTH : session rattachée à un compte introuvable, suppression");
+                if session_entity::Entity::delete_by_id(session_match.id)
+                    .exec(db)
+                    .await
+                    .is_err()
+                {
+                    warn!("AUTH : impossible de supprimer une session orpheline");
+                }
+                return None;
+            }
+            Err(_) => {
+                warn!("AUTH : erreur de lecture du compte lié à la session");
+                return None;
+            }
+        };
+
+        let user = match access::ensure_env_admin_role(user).await {
+            Ok(user) => user,
+            Err(_) => {
+                warn!("AUTH : erreur lors de la vérification du rôle administrateur");
+                return None;
+            }
+        };
+
+        let active_user = match access::refresh_sanction_state(user).await {
+            Ok(user) => user,
+            Err(_) => {
+                warn!("AUTH : erreur lors de la vérification de l'état du compte");
+                return None;
+            }
+        };
+
+        if active_user.is_some() {
+            debug!("AUTH : session valide");
+            Some(session_match)
+        } else {
+            debug!("AUTH : session rattachée à un compte bloqué, suppression");
+            if session_entity::Entity::delete_by_id(session_match.id)
+                .exec(db)
+                .await
+                .is_err()
+            {
+                warn!("AUTH : impossible de supprimer une session bloquée");
+            }
             None
         }
     }
@@ -166,7 +221,7 @@ pub mod session {
         .await
         .map_err(db::db_err)?;
 
-        debug!("AUTH : created session record : {:?}", session_token);
+        debug!("AUTH : session créée pour l'utilisateur {user_id}");
 
         Ok(session_token)
     }
@@ -192,10 +247,7 @@ pub mod cookie {
             HeaderValue::from_str(&cookie_str).map_err(|e| ServerFnError::new(e.to_string()))?;
         ctx.add_response_header(SET_COOKIE, header_val);
 
-        debug!(
-            "AUTH : put session_token inside cookie : {:?}",
-            session_token
-        );
+        debug!("AUTH : cookie de session ajouté à la réponse");
 
         Ok(())
     }
@@ -219,8 +271,80 @@ pub mod middleware {
 
     use super::*;
 
-    /// Axum Middleware : remplit la session si le cookie est valide.
+    /// Raison d'un refus de validation `Origin`/`Host`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum OriginCheckError {
+        MissingOrigin,
+        InvalidOrigin,
+        OriginNotAllowed,
+        MissingHost,
+        InvalidHost,
+        HostMismatch,
+    }
+
+    /// Vérifie si le chemin appartient aux server functions `/api/*`.
+    pub(crate) fn is_api_path(path: &str) -> bool {
+        path == "/api" || path.starts_with("/api/")
+    }
+
+    /// Vérifie `Origin` et `Host` pour les requêtes mutantes.
     ///
+    /// Fonction pure : les méthodes non mutantes passent toujours, les autres
+    /// exigent un `Origin` dans la liste autorisée et un `Host` qui pointe vers
+    /// la même autorité hôte:port (ports 80/443 normalisés). Les en-têtes
+    /// `X-Forwarded-*` ne sont jamais consultés.
+    pub(crate) fn check_origin_host(
+        method: &Method,
+        headers: &HeaderMap,
+        origin_config: &config::OriginConfig,
+    ) -> Result<(), OriginCheckError> {
+        if !is_state_changing_method(method) {
+            return Ok(());
+        }
+
+        let mut origins = headers.get_all(ORIGIN).iter();
+        let origin_value = origins.next().ok_or(OriginCheckError::MissingOrigin)?;
+        if origins.next().is_some() {
+            return Err(OriginCheckError::InvalidOrigin);
+        }
+        let origin_str = origin_value
+            .to_str()
+            .map_err(|_| OriginCheckError::InvalidOrigin)?;
+        let origin =
+            config::parse_origin(origin_str).map_err(|_| OriginCheckError::InvalidOrigin)?;
+        if !origin_config.contains(&origin) {
+            return Err(OriginCheckError::OriginNotAllowed);
+        }
+
+        let mut hosts = headers.get_all(HOST).iter();
+        let host_value = hosts.next().ok_or(OriginCheckError::MissingHost)?;
+        if hosts.next().is_some() {
+            return Err(OriginCheckError::InvalidHost);
+        }
+        let host_str = host_value
+            .to_str()
+            .map_err(|_| OriginCheckError::InvalidHost)?;
+        let (host, port) =
+            config::parse_authority(host_str).ok_or(OriginCheckError::InvalidHost)?;
+        let effective_port = port.unwrap_or_else(|| origin.scheme.default_port());
+        if host != origin.host || effective_port != origin.port {
+            return Err(OriginCheckError::HostMismatch);
+        }
+
+        Ok(())
+    }
+
+    fn is_state_changing_method(method: &Method) -> bool {
+        matches!(
+            *method,
+            Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+        )
+    }
+
+    /// Axum Middleware : valide l'origine puis remplit la session si le cookie est valide.
+    ///
+    /// - Les requêtes mutantes `/api/*` sont d'abord soumises à la validation
+    ///   `Origin`/`Host` avant toute lecture de session ou de base.
     /// - Les assets statiques sont servis sans vérification.
     /// - Si le cookie correspond à une session valide, la session est ajoutée
     ///   aux extensions de la requête.
@@ -228,7 +352,18 @@ pub mod middleware {
     ///   login. Les appels d'API passent et décideront eux-mêmes quoi faire.
     pub async fn server_auth_guard(mut req: Request, next: Next) -> Response {
         let path = req.uri().path().to_string();
-        debug!("GUARD : request to path : {}", path);
+        debug!("GUARD : requête reçue");
+
+        if is_api_path(&path) {
+            let Some(origin_config) = config::public_origins() else {
+                error!("GUARD : configuration des origines indisponible");
+                return origin_forbidden_response();
+            };
+            if let Err(rejection) = check_origin_host(req.method(), req.headers(), origin_config) {
+                debug!("GUARD : requête API refusée (Origin/Host invalide : {rejection:?})");
+                return origin_forbidden_response();
+            }
+        }
 
         if is_static_asset(&path) {
             debug!("GUARD : static asset, forwarding request");
@@ -238,10 +373,7 @@ pub mod middleware {
         debug!("GUARD : checking for auth");
         let session_record =
             if let Some(session_token) = session::parse_token_from_cookie(req.headers()) {
-                debug!(
-                    "GUARD : session_token found in cookie : {:?}",
-                    &session_token
-                );
+                debug!("GUARD : cookie de session trouvé");
                 session::get_from_db(&session_token).await
             } else {
                 None
@@ -293,12 +425,21 @@ pub mod middleware {
 
     /// Réponse JSON minimale renvoyée aux appels d'API de modération refusés.
     fn forbidden_response() -> Response {
+        forbidden_json("Accès réservé aux administrateurs")
+    }
+
+    /// Réponse JSON minimale renvoyée quand `Origin`/`Host` est refusé.
+    fn origin_forbidden_response() -> Response {
+        forbidden_json("Origine ou hôte de la requête non autorisé")
+    }
+
+    fn forbidden_json(message: &'static str) -> Response {
         Response::builder()
             .status(axum::http::StatusCode::FORBIDDEN)
             .header(axum::http::header::CONTENT_TYPE, "application/json")
-            .body(axum::body::Body::from(
-                r#"{"error":"Accès réservé aux administrateurs"}"#,
-            ))
+            .body(axum::body::Body::from(format!(
+                r#"{{"error":"{message}"}}"#
+            )))
             .unwrap_or_else(|_| Response::new(axum::body::Body::empty()))
     }
 
@@ -348,16 +489,37 @@ pub mod middleware {
 pub mod account {
     use super::*;
 
+    /// Construit un nom d'utilisateur valide (3 à 32 caractères) à partir des
+    /// informations Helloasso.
+    pub(super) fn generate_username(
+        first_name: Option<&str>,
+        last_name: Option<&str>,
+        name_id: &str,
+    ) -> String {
+        let raw = match (first_name, last_name) {
+            (None, None) => format!("Anonyme {name_id}"),
+            (Some(first), None) => first.to_string(),
+            (None, Some(last)) => format!("Humain {last}"),
+            (Some(first), Some(last)) => format!("{first} {last}"),
+        };
+        let sanitized = sanitize_username(&raw);
+        if sanitized.chars().count() < 3 {
+            sanitize_username(&format!("Anonyme {name_id}"))
+        } else {
+            sanitized
+        }
+    }
+
     /// Vérifie si l'utilisateur existe et si le mot de passe est le bon.
     pub async fn exists(email: &str, password: &str) -> Result<UserAuthTry, ServerFnError> {
-        debug!("AUTH : searching inside db for user with email `{}`", email);
+        debug!("AUTH : recherche de l'utilisateur en base");
 
         let Some(user_record) = db::get_user_by_email(email).await? else {
-            debug!("AUTH : user not found in db");
+            debug!("AUTH : utilisateur introuvable en base");
             return Ok(UserAuthTry::NonexistentAccount);
         };
 
-        debug!("AUTH : user found in db");
+        debug!("AUTH : utilisateur trouvé en base");
         credentials::verify(user_record.id, password).await
     }
 
@@ -367,18 +529,18 @@ pub mod account {
         email: &str,
         password: &str,
     ) -> Result<Result<Uuid, String>, ServerFnError> {
-        debug!("AUTH : asking Helloasso if `{}` is an adherent", email);
+        debug!("AUTH : vérification de l'adhésion auprès de Helloasso");
         let helloasso_payer = helloasso::get_adherent(email).await?;
 
         match helloasso_payer {
             None => {
-                debug!("AUTH : Helloasso has no adherent with this email, connexion refused");
+                debug!("AUTH : aucun adhérent Helloasso correspondant, connexion refusée");
                 Ok(Err(
                     "Cet email n'est pas enregistré chez Helloasso".to_string()
                 ))
             }
             Some(payer) => {
-                debug!("AUTH : Helloasso has user with email `{}`", email);
+                debug!("AUTH : adhérent Helloasso trouvé");
                 if let Err(e) = credentials::verify_password_validity(password) {
                     return Ok(Err(e));
                 }
@@ -398,18 +560,17 @@ pub mod account {
         let email = payer
             .email
             .ok_or_else(|| ServerFnError::new("Empty E-Mail field in helloasso answer"))?;
-        let username = {
-            match (payer.first_name, payer.last_name) {
-                (None, None) => {
-                    let mut name_id = Uuid::new_v4().to_string();
-                    name_id.truncate(8);
-                    format!("Anonyme {name_id}")
-                }
-                (Some(first), None) => first,
-                (None, Some(last)) => format!("Humain {last}"),
-                (Some(first), Some(last)) => format!("{first} {last}"),
-            }
-        };
+        let name_id: String = Uuid::new_v4()
+            .simple()
+            .to_string()
+            .chars()
+            .take(8)
+            .collect();
+        let username = generate_username(
+            payer.first_name.as_deref(),
+            payer.last_name.as_deref(),
+            &name_id,
+        );
 
         let user_id = Uuid::now_v7();
         let role = if access::is_env_admin(&email) {
@@ -455,15 +616,14 @@ pub mod account {
             return Ok(Err("Mot de passe incorrect".to_string()));
         };
 
-        let username_trimmed = new_username.trim();
-
-        if let Err(e) = check_username_validity(username_trimmed, user_id).await? {
-            return Ok(Err(e));
-        }
+        let username = match check_username_validity(new_username, user_id).await? {
+            Ok(username) => username,
+            Err(error) => return Ok(Err(error)),
+        };
 
         user::ActiveModel {
             id: Set(user_id),
-            username: Set(username_trimmed.to_owned()),
+            username: Set(username.clone()),
             ..Default::default()
         }
         .update(db::get().await?)
@@ -476,43 +636,44 @@ pub mod account {
             }
         })?;
 
-        debug!(
-            "AUTH : user `{:?}` changed username to `{}`",
-            user_id, username_trimmed
-        );
+        debug!("AUTH : nom d'utilisateur modifié pour l'utilisateur {user_id}");
 
         audit::log_activity_best_effort(
             user_id,
             "username_changed",
-            format!("Nom d'utilisateur changé en « {username_trimmed} »"),
+            format!("Nom d'utilisateur changé en « {username} »"),
         )
         .await;
 
         Ok(Ok(()))
     }
 
-    /// Vérifie si le nom d'utilisateur est conforme.
+    /// Valide la syntaxe, assainit le nom d'utilisateur puis vérifie qu'il est libre.
     pub(crate) async fn check_username_validity(
         username: &str,
         user_id: Uuid,
-    ) -> Result<Result<(), String>, ServerFnError> {
-        let length = username.chars().count();
+    ) -> Result<Result<String, String>, ServerFnError> {
+        let db = db::get().await?;
+        check_username_validity_with_conn(db, username, user_id).await
+    }
 
-        if length < 3 {
-            return Ok(Err("Nom d'utilisateur trop court".to_string()));
-        }
-
-        if length > 32 {
-            return Ok(Err("Nom d'utilisateur trop long".to_string()));
-        }
+    pub(crate) async fn check_username_validity_with_conn(
+        conn: &impl ConnectionTrait,
+        username: &str,
+        user_id: Uuid,
+    ) -> Result<Result<String, String>, ServerFnError> {
+        let sanitized = match validate_and_sanitize_username(username) {
+            Ok(username) => username,
+            Err(error) => return Ok(Err(error)),
+        };
 
         let existing_user = user::Entity::find()
             .select_only()
             .column(user::Column::Id)
-            .filter(user::Column::Username.eq(username))
+            .filter(user::Column::Username.eq(&sanitized))
             .filter(user::Column::Id.ne(user_id))
             .into_tuple::<Uuid>()
-            .one(db::get().await?)
+            .one(conn)
             .await
             .map_err(db::db_err)?;
 
@@ -520,7 +681,33 @@ pub mod account {
             return Ok(Err("Ce nom d'utilisateur est déjà utilisé".to_string()));
         }
 
-        Ok(Ok(()))
+        Ok(Ok(sanitized))
+    }
+
+    /// Valide et assainit un nom d'utilisateur sans accès à la base.
+    pub(super) fn validate_and_sanitize_username(raw: &str) -> Result<String, String> {
+        if raw.chars().any(char::is_control) {
+            return Err("Le nom d'utilisateur contient des caractères de contrôle".to_string());
+        }
+
+        let raw_length = raw.trim().chars().count();
+        if raw_length < 3 {
+            return Err("Nom d'utilisateur trop court".to_string());
+        }
+        if raw_length > 32 {
+            return Err("Nom d'utilisateur trop long".to_string());
+        }
+
+        let sanitized = sanitize_username(raw);
+        let length = sanitized.chars().count();
+        if length < 3 {
+            return Err("Nom d'utilisateur trop court".to_string());
+        }
+        if length > 32 {
+            return Err("Nom d'utilisateur trop long".to_string());
+        }
+
+        Ok(sanitized)
     }
 }
 
@@ -549,9 +736,18 @@ pub mod credentials {
 
     /// Vérifie si le mot de passe est bien celui de l'utilisateur.
     pub async fn verify(user_id: Uuid, password: &str) -> Result<UserAuthTry, ServerFnError> {
+        let db = db::get().await?;
+        verify_with_conn(db, user_id, password).await
+    }
+
+    pub(crate) async fn verify_with_conn(
+        conn: &impl ConnectionTrait,
+        user_id: Uuid,
+        password: &str,
+    ) -> Result<UserAuthTry, ServerFnError> {
         let user_cred_record = user_cred::Entity::find()
             .filter(user_cred::Column::UserId.eq(user_id))
-            .one(db::get().await?)
+            .one(conn)
             .await
             .map_err(db::db_err)?;
 
@@ -583,8 +779,12 @@ pub mod credentials {
 
     /// Vérifie la conformité d'un mot de passe.
     pub fn verify_password_validity(password: &str) -> Result<(), String> {
-        if password.chars().count() < 8 {
+        let length = password.chars().count();
+        if length < 8 {
             return Err("Mot de passe trop court".to_string());
+        }
+        if length > 128 {
+            return Err("Mot de passe trop long".to_string());
         }
         Ok(())
     }
@@ -612,13 +812,25 @@ pub mod credentials {
         Ok(Ok(()))
     }
 
-    /// Change le mot de passe.
+    /// Change le mot de passe et révoque les autres sessions de l'utilisateur.
     pub async fn change_password(
         user_id: Uuid,
+        current_session_id: Uuid,
         old_password: &str,
         new_password: &str,
     ) -> Result<Result<(), String>, ServerFnError> {
-        let UserAuthTry::Success(_) = verify(user_id, old_password).await? else {
+        let db = db::get().await?;
+        change_password_with_db(db, user_id, current_session_id, old_password, new_password).await
+    }
+
+    pub(crate) async fn change_password_with_db(
+        db: &DatabaseConnection,
+        user_id: Uuid,
+        current_session_id: Uuid,
+        old_password: &str,
+        new_password: &str,
+    ) -> Result<Result<(), String>, ServerFnError> {
+        let UserAuthTry::Success(_) = verify_with_conn(db, user_id, old_password).await? else {
             return Ok(Err("Mot de passe incorrect".to_string()));
         };
 
@@ -628,13 +840,15 @@ pub mod credentials {
 
         let new_password_hash = create_hash(new_password).await?;
 
+        let transaction = db.begin().await.map_err(db::db_err)?;
+
         let result = user_cred::Entity::update_many()
             .col_expr(
                 user_cred::Column::PasswordHash,
                 sea_orm::sea_query::Expr::value(new_password_hash),
             )
             .filter(user_cred::Column::UserId.eq(user_id))
-            .exec(db::get().await?)
+            .exec(&transaction)
             .await
             .map_err(db::db_err)?;
 
@@ -643,6 +857,15 @@ pub mod credentials {
                 "Cet utilisateur n'a aucun mot de passe enregistré. Absolument anormal",
             ));
         }
+
+        session_entity::Entity::delete_many()
+            .filter(session_entity::Column::UserId.eq(user_id))
+            .filter(session_entity::Column::Id.ne(current_session_id))
+            .exec(&transaction)
+            .await
+            .map_err(db::db_err)?;
+
+        transaction.commit().await.map_err(db::db_err)?;
 
         audit::log_activity_best_effort(
             user_id,
@@ -657,14 +880,103 @@ pub mod credentials {
 
 #[cfg(test)]
 mod tests {
-    use dioxus::server::axum::http::{header::COOKIE, HeaderMap, HeaderValue};
+    use dioxus::server::axum::http::{
+        header::{COOKIE, HOST, ORIGIN},
+        HeaderMap, HeaderValue, Method,
+    };
+    use sea_orm::{ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, Set};
+    use uuid::Uuid;
 
-    use super::{credentials, session, Argon2, PasswordHash, PasswordVerifier, SessionToken};
+    use crate::{
+        api::types::{UserRole, UserStatus},
+        server::{
+            config::OriginConfig,
+            entities::{session as session_entity, user, user_cred},
+            test_support::TestDatabase,
+        },
+    };
+
+    use super::{
+        account::{generate_username, validate_and_sanitize_username},
+        credentials,
+        middleware::{check_origin_host, is_api_path, OriginCheckError},
+        session, Argon2, PasswordHash, PasswordVerifier, SessionToken,
+    };
 
     fn cookie_headers(value: &str) -> HeaderMap {
         let mut headers = HeaderMap::new();
         headers.insert(COOKIE, HeaderValue::from_str(value).expect("cookie valide"));
         headers
+    }
+
+    fn request_headers(origin: &str, host: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            ORIGIN,
+            HeaderValue::from_str(origin).expect("Origin valide"),
+        );
+        headers.insert(HOST, HeaderValue::from_str(host).expect("Host valide"));
+        headers
+    }
+
+    async fn setup_database() -> Option<TestDatabase> {
+        let database = TestDatabase::create().await?;
+        database
+            .connection
+            .execute_unprepared(include_str!("../init.sql"))
+            .await
+            .expect("création du schéma de test impossible");
+        Some(database)
+    }
+
+    async fn seed_user(database: &TestDatabase, username: &str, password: &str) -> Uuid {
+        let user_id = Uuid::now_v7();
+        user::ActiveModel {
+            id: Set(user_id),
+            email: Set(format!("test-{}@example.com", user_id.simple())),
+            username: Set(username.to_string()),
+            member_since: Set(0),
+            elo: Set(400),
+            best_elo: Set(400),
+            games_played: Set(0),
+            games_won: Set(0),
+            role: Set(UserRole::User),
+            status: Set(UserStatus::Active),
+            suspended_until: Set(None),
+            status_reason: Set(None),
+            moderated_at: Set(None),
+            moderated_by: Set(None),
+        }
+        .insert(&database.connection)
+        .await
+        .expect("insertion utilisateur de test impossible");
+
+        let password_hash = credentials::create_hash(password)
+            .await
+            .expect("hash de test impossible");
+        user_cred::ActiveModel {
+            id: Set(Uuid::now_v7()),
+            user_id: Set(user_id),
+            password_hash: Set(password_hash),
+        }
+        .insert(&database.connection)
+        .await
+        .expect("insertion identifiants de test impossible");
+
+        user_id
+    }
+
+    async fn insert_session(database: &TestDatabase, user_id: Uuid) -> Uuid {
+        let session_id = Uuid::now_v7();
+        session_entity::ActiveModel {
+            id: Set(session_id),
+            user_id: Set(user_id),
+            expires_at: Set(4_000_000_000),
+        }
+        .insert(&database.connection)
+        .await
+        .expect("insertion session de test impossible");
+        session_id
     }
 
     #[test]
@@ -749,5 +1061,272 @@ mod tests {
         assert!(Argon2::default()
             .verify_password(b"MotDePasseClub2025!", &parsed)
             .is_err());
+    }
+
+    #[test]
+    fn password_validity_enforces_min_and_max_length() {
+        assert!(credentials::verify_password_validity("1234567").is_err());
+        assert!(credentials::verify_password_validity("12345678").is_ok());
+        assert!(credentials::verify_password_validity(&"a".repeat(128)).is_ok());
+        assert!(credentials::verify_password_validity(&"a".repeat(129)).is_err());
+        assert!(credentials::verify_password_validity(&"é".repeat(128)).is_ok());
+        assert!(credentials::verify_password_validity(&"é".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn username_validation_sanitizes_and_rejects_invalid_input() {
+        assert_eq!(
+            validate_and_sanitize_username("  Jean@@Dupont  "),
+            Ok("Jean Dupont".to_string())
+        );
+        assert_eq!(
+            validate_and_sanitize_username("Élise-O'Neil_dit."),
+            Ok("Élise-O'Neil_dit.".to_string())
+        );
+        assert!(validate_and_sanitize_username("ab").is_err());
+        assert!(validate_and_sanitize_username(&"a".repeat(33)).is_err());
+        assert!(validate_and_sanitize_username("Jean\nDupont").is_err());
+        assert!(validate_and_sanitize_username("@@@").is_err());
+    }
+
+    #[test]
+    fn generated_username_respects_database_length_constraints() {
+        assert_eq!(
+            generate_username(None, None, "abcd1234"),
+            "Anonyme abcd1234"
+        );
+        assert_eq!(
+            generate_username(Some("Jo"), None, "abcd1234"),
+            "Anonyme abcd1234"
+        );
+        assert_eq!(
+            generate_username(Some("Élise"), Some("Dupont"), "abcd1234"),
+            "Élise Dupont"
+        );
+
+        let long = generate_username(Some(&"a".repeat(40)), None, "abcd1234");
+        assert!((3..=32).contains(&long.chars().count()));
+
+        let symbols = generate_username(Some("@@@"), None, "abcd1234");
+        assert!((3..=32).contains(&symbols.chars().count()));
+    }
+
+    #[test]
+    fn origin_check_accepts_same_origin_state_changing_requests() {
+        let config = OriginConfig::parse("https://leaderboule.example.com").expect("config valide");
+        let headers = request_headers("https://leaderboule.example.com", "leaderboule.example.com");
+
+        for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
+            assert_eq!(check_origin_host(&method, &headers, &config), Ok(()));
+        }
+    }
+
+    #[test]
+    fn origin_check_normalizes_default_ports() {
+        let config = OriginConfig::parse("https://leaderboule.example.com:443,http://localhost")
+            .expect("config valide");
+
+        let https_headers = request_headers(
+            "https://leaderboule.example.com",
+            "leaderboule.example.com:443",
+        );
+        assert!(check_origin_host(&Method::POST, &https_headers, &config).is_ok());
+
+        let http_headers = request_headers("http://localhost:80", "localhost");
+        assert!(check_origin_host(&Method::POST, &http_headers, &config).is_ok());
+    }
+
+    #[test]
+    fn origin_check_rejects_missing_or_mismatched_origin() {
+        let config = OriginConfig::parse("https://leaderboule.example.com").expect("config valide");
+
+        let mut headers = HeaderMap::new();
+        headers.insert(HOST, HeaderValue::from_static("leaderboule.example.com"));
+        assert_eq!(
+            check_origin_host(&Method::POST, &headers, &config),
+            Err(OriginCheckError::MissingOrigin)
+        );
+
+        let headers = request_headers("https://evil.example.com", "leaderboule.example.com");
+        assert_eq!(
+            check_origin_host(&Method::POST, &headers, &config),
+            Err(OriginCheckError::OriginNotAllowed)
+        );
+
+        let headers = request_headers("null", "leaderboule.example.com");
+        assert_eq!(
+            check_origin_host(&Method::POST, &headers, &config),
+            Err(OriginCheckError::InvalidOrigin)
+        );
+    }
+
+    #[test]
+    fn origin_check_rejects_mismatched_or_invalid_host() {
+        let config = OriginConfig::parse("https://leaderboule.example.com").expect("config valide");
+
+        let headers = request_headers("https://leaderboule.example.com", "evil.example.com");
+        assert_eq!(
+            check_origin_host(&Method::POST, &headers, &config),
+            Err(OriginCheckError::HostMismatch)
+        );
+
+        let headers = request_headers(
+            "https://leaderboule.example.com",
+            "leaderboule.example.com:8443",
+        );
+        assert_eq!(
+            check_origin_host(&Method::POST, &headers, &config),
+            Err(OriginCheckError::HostMismatch)
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            ORIGIN,
+            HeaderValue::from_static("https://leaderboule.example.com"),
+        );
+        assert_eq!(
+            check_origin_host(&Method::POST, &headers, &config),
+            Err(OriginCheckError::MissingHost)
+        );
+
+        let headers = request_headers("https://leaderboule.example.com", "host invalide");
+        assert_eq!(
+            check_origin_host(&Method::POST, &headers, &config),
+            Err(OriginCheckError::InvalidHost)
+        );
+    }
+
+    #[test]
+    fn origin_check_leaves_safe_methods_unaffected() {
+        let config = OriginConfig::parse("https://leaderboule.example.com").expect("config valide");
+        let empty = HeaderMap::new();
+
+        assert!(check_origin_host(&Method::GET, &empty, &config).is_ok());
+        assert!(check_origin_host(&Method::HEAD, &empty, &config).is_ok());
+        assert!(check_origin_host(&Method::OPTIONS, &empty, &config).is_ok());
+    }
+
+    #[test]
+    fn origin_check_ignores_forwarded_headers() {
+        let config = OriginConfig::parse("https://leaderboule.example.com").expect("config valide");
+
+        let mut headers =
+            request_headers("https://leaderboule.example.com", "leaderboule.example.com");
+        headers.insert(
+            "x-forwarded-host",
+            HeaderValue::from_static("evil.example.com"),
+        );
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("http"));
+        assert!(check_origin_host(&Method::POST, &headers, &config).is_ok());
+
+        let mut headers = request_headers("https://evil.example.com", "leaderboule.example.com");
+        headers.insert(
+            "x-forwarded-host",
+            HeaderValue::from_static("leaderboule.example.com"),
+        );
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        assert_eq!(
+            check_origin_host(&Method::POST, &headers, &config),
+            Err(OriginCheckError::OriginNotAllowed)
+        );
+    }
+
+    #[test]
+    fn origin_check_rejects_multiple_origin_headers() {
+        let config = OriginConfig::parse("https://leaderboule.example.com").expect("config valide");
+        let mut headers =
+            request_headers("https://leaderboule.example.com", "leaderboule.example.com");
+        headers.append(ORIGIN, HeaderValue::from_static("https://evil.example.com"));
+
+        assert_eq!(
+            check_origin_host(&Method::POST, &headers, &config),
+            Err(OriginCheckError::InvalidOrigin)
+        );
+    }
+
+    #[test]
+    fn api_path_detection_matches_server_functions_only() {
+        assert!(is_api_path("/api"));
+        assert!(is_api_path("/api/login123"));
+        assert!(!is_api_path("/"));
+        assert!(!is_api_path("/assets/main.css"));
+        assert!(!is_api_path("/moderation"));
+    }
+
+    #[tokio::test]
+    async fn self_service_password_change_revokes_other_sessions_and_keeps_current() {
+        let Some(database) = setup_database().await else {
+            return;
+        };
+        let user_id = seed_user(&database, "user-sessions", "ancien-mot-de-passe").await;
+        let current_session = insert_session(&database, user_id).await;
+        let other_session = insert_session(&database, user_id).await;
+
+        let result = credentials::change_password_with_db(
+            &database.connection,
+            user_id,
+            current_session,
+            "ancien-mot-de-passe",
+            "nouveau-mot-de-passe",
+        )
+        .await
+        .expect("changement de mot de passe impossible");
+        assert!(result.is_ok());
+
+        let remaining = session_entity::Entity::find()
+            .filter(session_entity::Column::UserId.eq(user_id))
+            .all(&database.connection)
+            .await
+            .expect("lecture des sessions impossible");
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, current_session);
+        assert_ne!(remaining[0].id, other_session);
+
+        assert!(matches!(
+            credentials::verify_with_conn(&database.connection, user_id, "nouveau-mot-de-passe")
+                .await
+                .expect("vérification du nouveau mot de passe impossible"),
+            super::UserAuthTry::Success(_)
+        ));
+        assert!(matches!(
+            credentials::verify_with_conn(&database.connection, user_id, "ancien-mot-de-passe")
+                .await
+                .expect("vérification de l'ancien mot de passe impossible"),
+            super::UserAuthTry::WrongPassword
+        ));
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn username_validation_sanitizes_and_rejects_duplicates_in_db() {
+        let Some(database) = setup_database().await else {
+            return;
+        };
+        let _first_user = seed_user(&database, "Jean Dupont", "motdepasse-test").await;
+        let second_user = seed_user(&database, "second-user", "motdepasse-test").await;
+
+        let duplicate = super::account::check_username_validity_with_conn(
+            &database.connection,
+            "  Jean@@Dupont  ",
+            second_user,
+        )
+        .await
+        .expect("validation impossible");
+        assert_eq!(
+            duplicate,
+            Err("Ce nom d'utilisateur est déjà utilisé".to_string())
+        );
+
+        let sanitized = super::account::check_username_validity_with_conn(
+            &database.connection,
+            "  Élise@@Dupont ",
+            second_user,
+        )
+        .await
+        .expect("validation impossible");
+        assert_eq!(sanitized, Ok("Élise Dupont".to_string()));
+
+        database.cleanup().await;
     }
 }
