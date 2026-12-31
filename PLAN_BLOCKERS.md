@@ -239,7 +239,7 @@ This table records the audit baseline. Live progress is tracked only by the `**S
 - **Original ID:** `H1` (Verification regression introduced during fix)
 - **Severity:** High
 - **Step:** Step 4
-- **Status:** OPEN
+- **Status:** RESOLVED — Phase 2 and Phase 6 negative compose config checks now use `env -u POSTGRES_PASSWORD` and `env -u IMAGE_TAG`, with required `${POSTGRES_PASSWORD:?...}` syntax stated.
 - **Exact locations:**
   - Phase 2 compose bullet `L294` (`PUBLIC_ORIGIN=https://${HOST}` — plain `${HOST}` without `:?`); Phase 1 compose bullet `L244` ("use required-variable syntax" for DB URL vars)
   - Phase 2 `Verification` `L333–336` (`L334`: `! docker compose -f compose-infra.yaml config` run right after positive `L333` in same shell environment; prose `L336` repeats claim)
@@ -258,7 +258,7 @@ This table records the audit baseline. Live progress is tracked only by the `**S
 - **Original ID:** `H5` (Medium partial)
 - **Severity:** Medium
 - **Step:** Step 4
-- **Status:** OPEN
+- **Status:** RESOLVED — D9, 6a, Staging smoke and Done when now require the deploy job to sync `compose-infra.yaml` and `scripts/deploy-infra.sh` to the host and run the synced script for deploy/rollback.
 - **Exact locations:** D9 `L158–160`; 6a `L548`; Phase 6 `Files touched` `L534` (`scripts/deploy-infra.sh` new); Phase 6 `Staging smoke` `L575` and `Done when` `L577`. Repo fact: `docker compose pull` only pulls container images; it never fetches shell scripts or compose YAML from the Git repo.
 - **Why this is broken:**
   - D9/6a have the GitLab CI `deploy` job SSH to the school intranet host and run `IMAGE_TAG="$CI_COMMIT_SHORT_SHA" scripts/deploy-infra.sh` "in the host deployment directory", but never copy or update `scripts/deploy-infra.sh` or `compose-infra.yaml` on that host.
