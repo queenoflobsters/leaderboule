@@ -274,7 +274,7 @@ This table records the audit baseline. Live progress is tracked only by the `**S
 - **Original ID:** `H4` (Low–Medium residual of cross-reference check)
 - **Severity:** Medium
 - **Step:** Step 5
-- **Status:** OPEN
+- **Status:** RESOLVED — 5d now states remaining `src/client/moderation.rs` citations are pre-split anchors into the `src/client/moderation/` submodules.
 - **Exact locations:** Phase 5 `5d` `L501` (`split ... in src/client/moderation.rs into modules`) followed by `L503` and `L504` citing `src/client/moderation.rs:157-166`, `:291-297,1173-1177`, `:33`, `:203,1149`, etc. (`Files touched` `L458` also marks `src/client/moderation.rs → src/client/moderation/` replacement).
 - **Why this is broken:**
   - Once 5d bullet 1 (`L501`) splits `src/client/moderation.rs` into `src/client/moderation/` submodules, that monolithic file path no longer exists for the async/pagination bullets in the same sub-phase. The cited numbers are pre-split line positions of a file that has also changed in 5b and 5c.
@@ -288,7 +288,7 @@ This table records the audit baseline. Live progress is tracked only by the `**S
 - **Original ID:** `M5` (Low residual)
 - **Severity:** Low
 - **Step:** Step 5
-- **Status:** OPEN
+- **Status:** RESOLVED — 3a now cites `migrations/0001_baseline.sql` (`games_played_at_idx`) instead of removed `src/init.sql:81`.
 - **Exact locations:** 3a `L372` (`... (\`src/init.sql:81\`, \`src/server/moderation.rs:713\`)`); Phase 3 `Files touched` `L353` (`src/init.sql` removed in 3a). Repo fact: `src/init.sql:81` is `games_played_at_idx ON games (played_at DESC)`.
 - **Why this is a (small) issue:**
   - 3a deletes `src/init.sql` and moves baseline schema to `migrations/0001_baseline.sql` (`L353`). Inside 3a's own index checklist item, citing `src/init.sql:81` for baseline index order points to a deleted file instead of the baseline migration.
@@ -301,7 +301,7 @@ This table records the audit baseline. Live progress is tracked only by the `**S
 - **Original ID:** New Low regression from `M10` fix
 - **Severity:** Low
 - **Step:** Step 5
-- **Status:** OPEN
+- **Status:** RESOLVED — 6b now explicitly updates `AGENTS.md:56` to reference shared `public/theme-init.js` (`/theme-init.js`) and theme-color sync with `src/client/theme.rs`.
 - **Exact locations:**
   - Phase 6 `Files touched` `L538` (`public/theme-init.js (new shared pre-paint theme script)`)
   - 6a `L549` (moves both inline theme scripts to shared external `public/theme-init.js` served at `/theme-init.js`)
