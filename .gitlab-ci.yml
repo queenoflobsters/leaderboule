@@ -1,9 +1,94 @@
 stages:
+  - test
   - build
 
 variables:
   DOCKER_BUILDKIT: "1"
   DOCKER_TLS_CERTDIR: "/certs"
+  CARGO_HOME: "$CI_PROJECT_DIR/.cargo"
+  DIOXUS_CLI_VERSION: "0.7.10"
+
+.rust-test-job:
+  stage: test
+  image: rust:1-trixie
+  cache:
+    - key:
+        files:
+          - Cargo.lock
+          - Cargo.toml
+          - Dioxus.toml
+        prefix: "$CI_JOB_NAME-cargo"
+      paths:
+        - .cargo/registry
+        - .cargo/git
+        - target
+    - key: "dx-$DIOXUS_CLI_VERSION"
+      paths:
+        - .cargo/bin
+  before_script:
+    - apt-get update && apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev curl ca-certificates && rm -rf /var/lib/apt/lists/*
+    - rustup component add rustfmt clippy
+    - rustup target add wasm32-unknown-unknown
+    - |
+      export PATH="$CARGO_HOME/bin:$PATH"
+      if [ ! -x "$CARGO_HOME/bin/dx" ]; then
+        curl -L --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash
+        cargo binstall "dioxus-cli@${DIOXUS_CLI_VERSION}" -y --force
+      fi
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+test:
+  extends: .rust-test-job
+  script:
+    - export PATH="$CARGO_HOME/bin:$PATH"
+    - cargo check --all-targets
+    - cargo check --target wasm32-unknown-unknown --no-default-features --features web
+    - cargo clippy --all-targets
+    - cargo fmt --all -- --check
+    - cargo test --no-default-features --features server
+    - dx check --web
+
+test-db:
+  extends: .rust-test-job
+  cache:
+    - key:
+        files:
+          - Cargo.lock
+          - Cargo.toml
+        prefix: "test-db-cargo"
+      paths:
+        - .cargo/registry
+        - .cargo/git
+        - target
+  services:
+    - name: postgres:17-alpine
+      alias: postgres
+  variables:
+    POSTGRES_USER: "leaderboule_test"
+    POSTGRES_PASSWORD: "leaderboule_test"
+    POSTGRES_DB: "leaderboule_test"
+    TEST_DATABASE_URL: "postgres://leaderboule_test:leaderboule_test@postgres:5432/leaderboule_test"
+    REQUIRE_DB_TESTS: "1"
+  before_script:
+    - apt-get update && apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev ca-certificates && rm -rf /var/lib/apt/lists/*
+  script:
+    - |
+      for attempt in $(seq 1 30); do
+        if bash -c 'exec 3<>/dev/tcp/postgres/5432' 2>/dev/null; then
+          break
+        fi
+        if [ "$attempt" -eq 30 ]; then
+          echo "PostgreSQL n'est pas prêt" >&2
+          exit 1
+        fi
+        sleep 1
+      done
+    - |
+      set -eo pipefail
+      cargo test --no-default-features --features server -- --nocapture | tee db-tests.log
+      grep -q "DB_TEST_EXECUTED:" db-tests.log
 
 build-and-push:
   stage: build

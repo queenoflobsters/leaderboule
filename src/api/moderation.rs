@@ -276,3 +276,49 @@ pub async fn moderation_recent_audit(page: u64) -> Result<Vec<AuditEntry>, Serve
     let actor = access::require_admin().await?;
     moderation::recent_audit(&actor, page).await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_username;
+
+    #[test]
+    fn sanitize_username_trims_and_collapses_spaces() {
+        assert_eq!(sanitize_username("  Jean   Dupont  "), "Jean Dupont");
+    }
+
+    #[test]
+    fn sanitize_username_removes_control_characters() {
+        assert_eq!(sanitize_username("Jean\u{0007}Dupont"), "JeanDupont");
+        assert_eq!(sanitize_username("Jean\nDupont"), "JeanDupont");
+    }
+
+    #[test]
+    fn sanitize_username_keeps_accents_and_allowed_punctuation() {
+        assert_eq!(
+            sanitize_username("  Élise-O'Neil_dit. «Léo» "),
+            "Élise-O'Neil_dit. Léo"
+        );
+        assert_eq!(sanitize_username("l’été"), "l’été");
+    }
+
+    #[test]
+    fn sanitize_username_replaces_disallowed_runs_with_single_space() {
+        assert_eq!(sanitize_username("Jean@@@Dupont!!!"), "Jean Dupont");
+        assert_eq!(sanitize_username("@Début"), "Début");
+        assert_eq!(sanitize_username("Fin@"), "Fin");
+    }
+
+    #[test]
+    fn sanitize_username_truncates_to_32_chars() {
+        let sanitized = sanitize_username(&"é".repeat(40));
+        assert_eq!(sanitized.chars().count(), 32);
+        assert_eq!(sanitized, "é".repeat(32));
+    }
+
+    #[test]
+    fn sanitize_username_handles_empty_and_symbol_only_input() {
+        assert_eq!(sanitize_username(""), "");
+        assert_eq!(sanitize_username("   \n\t  "), "");
+        assert_eq!(sanitize_username("!!!@@@###"), "");
+    }
+}

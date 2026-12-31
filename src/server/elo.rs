@@ -345,6 +345,20 @@ mod tests {
         }
     }
 
+    fn game(
+        left_score: u64,
+        right_score: u64,
+        left_team: &[&str],
+        right_team: &[&str],
+    ) -> GameSendItem {
+        GameSendItem {
+            left_score,
+            right_score,
+            left_team: left_team.iter().map(|name| (*name).to_string()).collect(),
+            right_team: right_team.iter().map(|name| (*name).to_string()).collect(),
+        }
+    }
+
     fn deltas(
         left_score: u64,
         right_score: u64,
@@ -355,6 +369,146 @@ mod tests {
             .into_iter()
             .map(|update| update.elo_change)
             .collect()
+    }
+
+    #[test]
+    fn verify_game_accepts_valid_games() {
+        assert_eq!(verify_game(&game(13, 8, &["alice"], &["bob"])), Ok(()));
+        assert_eq!(verify_game(&game(3, 0, &["alice"], &["bob"])), Ok(()));
+        assert_eq!(
+            verify_game(&game(
+                10,
+                3,
+                &["a", "b", "c", "d", "e", "f"],
+                &["g", "h", "i", "j", "k", "l"],
+            )),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn verify_game_rejects_scores_above_13() {
+        let expected = "Le score maximum est de 13.";
+        assert_eq!(
+            verify_game(&game(14, 8, &["alice"], &["bob"])).unwrap_err(),
+            expected
+        );
+        assert_eq!(
+            verify_game(&game(8, 14, &["alice"], &["bob"])).unwrap_err(),
+            expected
+        );
+    }
+
+    #[test]
+    fn verify_game_rejects_tied_scores() {
+        assert_eq!(
+            verify_game(&game(8, 8, &["alice"], &["bob"])).unwrap_err(),
+            "Les deux équipes doivent avoir un score différent"
+        );
+    }
+
+    #[test]
+    fn verify_game_rejects_winner_below_3() {
+        let expected = "Le score minimum pour gagner est de 3";
+        assert_eq!(
+            verify_game(&game(2, 1, &["alice"], &["bob"])).unwrap_err(),
+            expected
+        );
+        assert_eq!(
+            verify_game(&game(2, 0, &["alice"], &["bob"])).unwrap_err(),
+            expected
+        );
+    }
+
+    #[test]
+    fn verify_game_rejects_duplicate_players() {
+        let expected = "Un joueur ne peut pas apparaître deux fois dans une partie";
+        assert_eq!(
+            verify_game(&game(13, 8, &["alice", "alice"], &["bob"])).unwrap_err(),
+            expected
+        );
+        assert_eq!(
+            verify_game(&game(13, 8, &["alice"], &["bob", "bob"])).unwrap_err(),
+            expected
+        );
+        assert_eq!(
+            verify_game(&game(13, 8, &["alice"], &["alice"])).unwrap_err(),
+            expected
+        );
+    }
+
+    #[test]
+    fn verify_game_rejects_empty_teams() {
+        let expected = "Les deux équipes doivent contenir au moins un joueur";
+        assert_eq!(
+            verify_game(&game(13, 8, &[], &["bob"])).unwrap_err(),
+            expected
+        );
+        assert_eq!(
+            verify_game(&game(13, 8, &["alice"], &[])).unwrap_err(),
+            expected
+        );
+    }
+
+    #[test]
+    fn verify_game_rejects_teams_larger_than_six() {
+        let expected = "La taille maximum d'une équipe est de six personnes";
+        let seven = ["a", "b", "c", "d", "e", "f", "g"];
+        let one = ["h"];
+        assert_eq!(
+            verify_game(&game(13, 8, &seven, &one)).unwrap_err(),
+            expected
+        );
+        assert_eq!(
+            verify_game(&game(13, 8, &one, &seven)).unwrap_err(),
+            expected
+        );
+    }
+
+    #[test]
+    fn mov_multiplier_clamps_at_bounds() {
+        assert_eq!(mov_multiplier(0), MOV_MAX);
+        assert_eq!(mov_multiplier(12), MOV_MIN);
+        assert!((mov_multiplier(8) - 1.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn placement_factor_bounds_and_zero_games_bonus() {
+        assert_eq!(placement_factor(&[], &[]), 1.0);
+        assert_eq!(
+            placement_factor(
+                &[player_with_games(1, 1500, 0)],
+                &[player_with_games(2, 1500, 0)],
+            ),
+            1.0 + PLACEMENT_MAX_BONUS
+        );
+        let veterans = placement_factor(
+            &[player_with_games(1, 1500, 100)],
+            &[player_with_games(2, 1500, 100)],
+        );
+        assert!(veterans > 1.0 && veterans < 1.0 + PLACEMENT_MAX_BONUS);
+    }
+
+    #[test]
+    fn round_preserving_sum_distributes_largest_fractions_first() {
+        assert_eq!(round_preserving_sum(&[0.1, 0.9, 0.4], 2), vec![0, 1, 1]);
+        assert_eq!(round_preserving_sum(&[1.2, 1.2, 1.2], 4), vec![2, 1, 1]);
+    }
+
+    #[test]
+    fn round_preserving_sum_handles_negative_pools() {
+        let rounded = round_preserving_sum(&[-1.4, -0.4], -2);
+        assert_eq!(rounded, vec![-1, -1]);
+        assert_eq!(rounded.iter().sum::<i64>(), -2);
+    }
+
+    #[test]
+    fn round_preserving_sum_defensive_branch_keeps_target() {
+        // Cible volontairement inférieure à la somme des planchers pour couvrir
+        // l'ajustement défensif sans dépendre du calcul des pools.
+        let rounded = round_preserving_sum(&[0.6, 0.6], -1);
+        assert_eq!(rounded.len(), 2);
+        assert_eq!(rounded.iter().sum::<i64>(), -1);
     }
 
     #[test]

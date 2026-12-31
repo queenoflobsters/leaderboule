@@ -651,7 +651,67 @@ pub mod credentials {
 
 #[cfg(test)]
 mod tests {
-    use super::{credentials, Argon2, PasswordHash, PasswordVerifier};
+    use dioxus::server::axum::http::{header::COOKIE, HeaderMap, HeaderValue};
+
+    use super::{credentials, session, Argon2, PasswordHash, PasswordVerifier, SessionToken};
+
+    fn cookie_headers(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(COOKIE, HeaderValue::from_str(value).expect("cookie valide"));
+        headers
+    }
+
+    #[test]
+    fn parse_session_cookie_returns_token() {
+        let token = SessionToken::new_v7();
+        let headers = cookie_headers(&format!("session_token={token}"));
+        assert_eq!(session::parse_token_from_cookie(&headers), Some(token));
+    }
+
+    #[test]
+    fn parse_session_cookie_extracts_token_among_other_cookies() {
+        let token = SessionToken::new_v7();
+        let headers = cookie_headers(&format!(
+            "theme=dark;  session_token={token} ; autre=valeur"
+        ));
+        assert_eq!(session::parse_token_from_cookie(&headers), Some(token));
+    }
+
+    #[test]
+    fn parse_session_cookie_rejects_missing_or_invalid_cookie() {
+        assert_eq!(session::parse_token_from_cookie(&HeaderMap::new()), None);
+        assert_eq!(
+            session::parse_token_from_cookie(&cookie_headers("theme=dark")),
+            None
+        );
+        assert_eq!(
+            session::parse_token_from_cookie(&cookie_headers("session_token=pas-un-uuid")),
+            None
+        );
+
+        let token = SessionToken::new_v7();
+        assert_eq!(
+            session::parse_token_from_cookie(&cookie_headers(&format!("Session_Token={token}"))),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_session_cookie_skips_malformed_pairs() {
+        let token = SessionToken::new_v7();
+        let headers = cookie_headers(&format!("malformed; =; session_token={token}"));
+        assert_eq!(session::parse_token_from_cookie(&headers), Some(token));
+    }
+
+    #[test]
+    fn parse_session_cookie_ignores_non_utf8_header() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            COOKIE,
+            HeaderValue::from_bytes(b"session_token=\xff").expect("valeur d'en-tête opaque"),
+        );
+        assert_eq!(session::parse_token_from_cookie(&headers), None);
+    }
 
     #[tokio::test]
     async fn argon2_hash_roundtrip() {

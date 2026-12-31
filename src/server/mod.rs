@@ -24,3 +24,6 @@ pub mod elo;
 
 /// Utilitaires serveur
 pub mod utils;
+
+#[cfg(test)]
+mod test_support;

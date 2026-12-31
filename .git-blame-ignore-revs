@@ -1,0 +1,5 @@
+# Revisions to ignore in git blame.
+#
+# The D8 formatting baseline commit is a no-op: the working tree was already
+# rustfmt-clean (`cargo fmt --all -- --check` passes with no diff), so there is
+# no formatting-only revision to ignore and no hash is recorded here.

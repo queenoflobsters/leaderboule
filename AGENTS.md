@@ -9,7 +9,7 @@ Leaderboule is a single Rust binary crate: Dioxus 0.7.10 fullstack + SeaORM 2 + 
 - `src/api/` is shared client/server code and contains the `#[server]` functions. `src/server/` is server-only; `src/client/` is the UI.
 - SeaORM/tokio/uuid/argon2 are only available for non-wasm targets. Do not import them from shared or client code.
 - Dioxus is pinned to `=0.7.10`; the Dockerfile installs the matching Dioxus CLI.
-- `src/server/elo.rs` implements the custom Pétanque Elo engine documented in `ELO_SYSTEM.md` (team dispersion, margin-of-victory, dynamic placement, individual weighting). Pure unit tests live in the same file and run with `cargo test --no-default-features --features server`.
+- `src/server/elo.rs` implements the custom Pétanque Elo engine documented in `ELO_SYSTEM.md` (team dispersion, margin-of-victory, dynamic placement, individual weighting). Pure unit tests live alongside their modules (including `elo.rs`, `auth.rs`, `db.rs`, and `api/moderation.rs`) and run with `cargo test --no-default-features --features server`.
 - User-facing copy and most comments are French; keep that language unless asked otherwise.
 
 ## Commands
@@ -26,14 +26,16 @@ dx serve
 cargo check --all-targets
 cargo check --target wasm32-unknown-unknown --no-default-features --features web
 cargo clippy --all-targets
+cargo fmt --all -- --check
+cargo test --no-default-features --features server
 dx check --web
 
 # Full web + server bundle (also validates assets/CSS)
 dx build --web --release
 ```
 
-- `cargo fmt --all` is **not** currently clean and rewrites unrelated files. Format only files you touched.
-- `cargo test --no-default-features --features server` runs the pure Elo unit tests. There are still no DB integration fixtures.
+- `cargo fmt --all` is clean and enforced: CI and the local verification checklist run `cargo fmt --all -- --check`. Format all Rust code with rustfmt.
+- `cargo test --no-default-features --features server` runs the pure unit tests plus the `TEST_DATABASE_URL`-gated PostgreSQL smoke test; DB tests skip cleanly when it is unset and fail if `REQUIRE_DB_TESTS` is set without `TEST_DATABASE_URL` (CI DB job). Shared test-only helpers live in `src/server/test_support.rs` and use isolated schemas, never the global `DB` `OnceCell`.
 - Unknown-email login calls the real Helloasso API. For local auth tests, seed users directly in PostgreSQL instead.
 
 ## Database
@@ -63,4 +65,4 @@ dx build --web --release
 - The Dockerfile deliberately builds a dummy app to cache dependencies, then deletes **all** `leaderboule*` artifacts and `target/dx` before the real build. Do not simplify steps 9-12 or remove the final `grep` assertions; otherwise the dummy app can be shipped.
 - `podman-compose up --build` does not recreate a container when only the image changes. Use `podman-compose up --build --force-recreate`, or `podman-compose down` then `up --build`. Check `podman ps` if the served asset still looks old.
 - `compose-infra.yaml` is the production/Traefik path: it pulls the CI-built `latest` image, needs the external `traefik-network`, and expects `HOST`, `POSTGRES_*`, and Helloasso env vars.
-- CI only builds/pushes the Docker image on the default branch; there is no test stage.
+- CI runs a `test` stage on merge requests and the default branch (`cargo check`, wasm check, `cargo clippy`, `cargo fmt --all -- --check`, server tests, `dx check --web`) plus a PostgreSQL 17 service-container DB test job; only the default branch builds/pushes the Docker image.
