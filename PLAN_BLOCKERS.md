@@ -120,7 +120,7 @@ This table records the audit baseline. Live progress is tracked only by the `**S
 - **Original ID:** `B1` / `M8` (High, partial)
 - **Severity:** High
 - **Step:** Step 2
-- **Status:** OPEN
+- **Status:** RESOLVED — Phase 0 now creates `test_support.rs` and `mod test_support;`, and D8, Phase 3 Files touched and 3a describe extending it with D1 provisioning while pre-3a tests use its SQL path.
 - **Exact locations:**
   - D8 `L146` (`via src/server/test_support.rs`)
   - D8 `L148` (Phase 0 smoke test) and `L148` rollout (`Phase 1 bootstrap failure, Phase 2 D4/D5` DB tests)
@@ -143,7 +143,7 @@ This table records the audit baseline. Live progress is tracked only by the `**S
 - **Original ID:** `B1` / `M8` (High, partial)
 - **Severity:** High
 - **Step:** Step 2
-- **Status:** OPEN
+- **Status:** RESOLVED — D8, 3a, 3b/3c and Non-Goals now require explicit-connection implementations with thin global `db::get()` wrappers and state DB tests never depend on the global `DB` `OnceCell`.
 - **Exact locations:**
   - D8 `L147` (`create an isolated ephemeral database per test or test module (or schemas with a per-test search_path set on every connection in the test pool)`), `L148` (`pre-3a DB tests use isolated databases/schemas`)
   - Phase 1 `L242` (`DB` `OnceCell` set once by `db::init()`, `db::get()` non-lazy global lookup)
@@ -164,7 +164,7 @@ This table records the audit baseline. Live progress is tracked only by the `**S
 - **Original ID:** `B1` (High residual)
 - **Severity:** High
 - **Step:** Step 2
-- **Status:** OPEN
+- **Status:** RESOLVED — D2 and Phase 1 now gate startup-success/bootstrap-failure subprocess tests on `TEST_DATABASE_URL` (skip when unset, run in CI DB job) and mark plain `cargo test` service-free.
 - **Exact locations:**
   - D2 `L65` (startup success and non-zero exit via `tests/` subprocess tests)
   - Phase 1 `L246` (subprocess tests in `tests/` covering startup success, missing `DATABASE_URL`, unreachable DB, and **bootstrap failure**)
@@ -187,7 +187,7 @@ This table records the audit baseline. Live progress is tracked only by the `**S
 - **Original ID:** `B1` / `M8` (Medium, test setup gap)
 - **Severity:** Medium
 - **Step:** Step 2
-- **Status:** OPEN
+- **Status:** RESOLVED — Phase 1–4 local DB test blocks now include the one-time `createdb -U leaderboule leaderboule_test` setup and state tests never run against the dev `leaderboule` database.
 - **Exact locations:** Local DB test commands in Phase 1 `L259`, Phase 2 `L329`, Phase 3 `L405`, Phase 4 `L442` (`postgres://leaderboule:leaderboule@127.0.0.1:5432/leaderboule_test`); D8 `L147` (`TEST_DATABASE_URL` points to an existing admin/base database); `docker-compose.yml:8–10` (creates only `POSTGRES_DB`, default `leaderboule`).
 - **Why this is broken:**
   - The harness connects to `TEST_DATABASE_URL` as an **existing** admin/base database and then runs `CREATE DATABASE` for per-test databases. PostgreSQL refuses a connection if database `leaderboule_test` does not exist yet (`FATAL: database "leaderboule_test" does not exist`). Fresh `docker compose up -d postgres` only creates `leaderboule`.
