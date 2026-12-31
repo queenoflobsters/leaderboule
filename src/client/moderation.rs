@@ -345,6 +345,7 @@ fn UserInspector(user_id: String) -> Element {
                     PasswordResetPanel {
                         user: detail.user.clone(),
                         has_password: detail.has_password,
+                        must_change_password: detail.must_change_password,
                         is_self: detail.is_self,
                         refresh,
                     }
@@ -841,10 +842,118 @@ fn UsernameEditor(user: ModerationUserSummary, refresh: Signal<u64>) -> Element 
     }
 }
 
+async fn copy_to_clipboard(value: &str) -> bool {
+    #[cfg(all(target_arch = "wasm32", feature = "web"))]
+    {
+        let mut eval = document::eval(
+            r#"
+            const text = await dioxus.recv();
+            if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
+                dioxus.send(false);
+            } else {
+                try {
+                    await navigator.clipboard.writeText(text);
+                    dioxus.send(true);
+                } catch (_) {
+                    dioxus.send(false);
+                }
+            }
+            "#,
+        );
+        if eval.send(value).is_err() {
+            return false;
+        }
+        match eval.recv::<bool>().await {
+            Ok(success) => success,
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", feature = "web")))]
+    {
+        let _ = value;
+        false
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "web"))]
+const TEMPORARY_PASSWORD_MODAL_ACTIVATE_SCRIPT: &str = r#"
+(() => {
+  const dialog = document.getElementById("temporary-password-dialog");
+  if (!dialog) return;
+  const backdrop = dialog.parentElement;
+  if (!backdrop) return;
+  const previous = window.__leaderbouleTemporaryPasswordModal;
+  if (previous) {
+    document.removeEventListener("keydown", previous.onKeyDown, true);
+    for (const entry of previous.inerted) {
+      if (!entry.hadInert) entry.element.removeAttribute("inert");
+    }
+  }
+  const previouslyFocused = document.activeElement;
+  const inerted = [];
+  let current = backdrop;
+  while (current && current !== document.body) {
+    const parent = current.parentElement;
+    if (!parent) break;
+    for (const sibling of Array.from(parent.children)) {
+      if (sibling === current) continue;
+      const hadInert = sibling.hasAttribute("inert");
+      if (!hadInert) sibling.setAttribute("inert", "");
+      inerted.push({ element: sibling, hadInert });
+    }
+    current = parent;
+  }
+  const focusable = () => Array.from(dialog.querySelectorAll(
+    'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
+  )).filter((element) => element.offsetParent !== null || element === document.activeElement);
+  const initialFocus = dialog.querySelector("input[readonly]") || focusable()[0] || dialog;
+  if (initialFocus && typeof initialFocus.focus === "function") initialFocus.focus();
+  const onKeyDown = (event) => {
+    if (event.key !== "Tab") return;
+    const items = focusable();
+    if (items.length === 0) {
+      event.preventDefault();
+      return;
+    }
+    const first = items[0];
+    const last = items[items.length - 1];
+    if (event.shiftKey) {
+      if (document.activeElement === first || !dialog.contains(document.activeElement)) {
+        event.preventDefault();
+        last.focus();
+      }
+    } else if (document.activeElement === last || !dialog.contains(document.activeElement)) {
+      event.preventDefault();
+      first.focus();
+    }
+  };
+  document.addEventListener("keydown", onKeyDown, true);
+  window.__leaderbouleTemporaryPasswordModal = { previouslyFocused, inerted, onKeyDown };
+})();
+"#;
+
+#[cfg(all(target_arch = "wasm32", feature = "web"))]
+const TEMPORARY_PASSWORD_MODAL_DEACTIVATE_SCRIPT: &str = r#"
+(() => {
+  const state = window.__leaderbouleTemporaryPasswordModal;
+  if (!state) return;
+  document.removeEventListener("keydown", state.onKeyDown, true);
+  for (const entry of state.inerted) {
+    if (!entry.hadInert) entry.element.removeAttribute("inert");
+  }
+  window.__leaderbouleTemporaryPasswordModal = null;
+  const target = state.previouslyFocused;
+  if (target && typeof target.focus === "function" && document.contains(target)) {
+    target.focus();
+  }
+})();
+"#;
+
 #[component]
 fn PasswordResetPanel(
     user: ModerationUserSummary,
     has_password: bool,
+    must_change_password: bool,
     is_self: bool,
     refresh: Signal<u64>,
 ) -> Element {
@@ -852,7 +961,25 @@ fn PasswordResetPanel(
     let mut confirm = use_signal(|| false);
     let mut loading = use_signal(|| false);
     let mut feedback = use_signal(|| Option::<(bool, String)>::None);
+    let mut issued_password = use_signal(|| Option::<String>::None);
+    let mut copied = use_signal(|| false);
+    let mut copy_failed = use_signal(|| false);
     let user_id = user.id.clone();
+
+    use_effect(move || {
+        #[cfg(all(target_arch = "wasm32", feature = "web"))]
+        {
+            if issued_password().is_some() {
+                let _ = document::eval(TEMPORARY_PASSWORD_MODAL_ACTIVATE_SCRIPT);
+            } else {
+                let _ = document::eval(TEMPORARY_PASSWORD_MODAL_DEACTIVATE_SCRIPT);
+            }
+        }
+    });
+    use_drop(|| {
+        #[cfg(all(target_arch = "wasm32", feature = "web"))]
+        let _ = document::eval(TEMPORARY_PASSWORD_MODAL_DEACTIVATE_SCRIPT);
+    });
 
     let reset = move |_| {
         if !confirm() {
@@ -865,16 +992,10 @@ fn PasswordResetPanel(
         feedback.set(None);
         spawn(async move {
             match moderation::moderation_reset_password(user_id).await {
-                Ok(()) => {
-                    if is_self {
-                        nav.push(Route::Login);
-                    } else {
-                        feedback.set(Some((
-                            true,
-                            "Mot de passe réinitialisé. Le prochain mot de passe saisi par l'utilisateur à la connexion deviendra le nouveau.".to_string(),
-                        )));
-                        refresh += 1;
-                    }
+                Ok(issued) => {
+                    issued_password.set(Some(issued.temporary_password));
+                    copied.set(false);
+                    copy_failed.set(false);
                 }
                 Err(error) => feedback.set(Some((false, error.to_string()))),
             }
@@ -883,25 +1004,64 @@ fn PasswordResetPanel(
         });
     };
 
+    let copy_password = move |_| {
+        if let Some(password) = issued_password() {
+            copied.set(false);
+            copy_failed.set(false);
+            spawn(async move {
+                if copy_to_clipboard(&password).await {
+                    copied.set(true);
+                } else {
+                    copy_failed.set(true);
+                }
+            });
+        }
+    };
+
+    let acknowledge = move |_| {
+        issued_password.set(None);
+        copied.set(false);
+        copy_failed.set(false);
+        if is_self {
+            nav.push(Route::Login);
+        } else {
+            feedback.set(Some((
+                true,
+                "Mot de passe temporaire généré. Communiquez-le à l'utilisateur par un canal sûr : il devra le changer à sa prochaine connexion.".to_string(),
+            )));
+            refresh += 1;
+        }
+    };
+
+    let password_state = if !has_password {
+        "Non défini"
+    } else if must_change_password {
+        "Changement requis"
+    } else {
+        "Défini"
+    };
+
     rsx! {
         section { class: "moderation-panel",
             h2 { "Mot de passe" }
             div { class: "sanction-state",
                 span {
-                    class: if has_password { "badge status-active" } else { "badge status-suspended" },
-                    { if has_password { "Défini" } else { "Non défini" } }
+                    class: if has_password && !must_change_password { "badge status-active" } else { "badge status-suspended" },
+                    "{password_state}"
                 }
             }
             p { class: "moderation-hint",
-                { if has_password {
-                    "Réinitialiser le mot de passe supprimera l'ancien. À sa prochaine connexion, l'utilisateur devra saisir un nouveau mot de passe : celui qu'il entrera deviendra son mot de passe."
+                { if !has_password {
+                    "Aucun mot de passe n'est défini : ce compte ne peut pas se connecter. Réinitialisez le mot de passe pour générer un mot de passe temporaire."
+                } else if must_change_password {
+                    "Un mot de passe temporaire est en attente. L'utilisateur doit le saisir à la connexion pour définir un nouveau mot de passe."
                 } else {
-                    "Aucun mot de passe n'est défini. Le prochain mot de passe saisi à la connexion sera enregistré."
+                    "Réinitialiser le mot de passe générera un mot de passe temporaire à usage unique. Toutes les sessions de l'utilisateur seront fermées et il devra définir un nouveau mot de passe à la prochaine connexion."
                 } }
             }
             if is_self {
                 p { class: "moderation-hint",
-                    "Vous réinitialisez votre propre mot de passe : vous serez déconnecté après l'opération."
+                    "Vous réinitialisez votre propre mot de passe : votre session sera fermée et vous devrez vous reconnecter avec le mot de passe temporaire."
                 }
             }
             Feedback { message: feedback() }
@@ -915,6 +1075,58 @@ fn PasswordResetPanel(
                 disabled: loading(),
                 onclick: reset,
                 { if confirm() { "Confirmer la réinitialisation" } else { "Réinitialiser le mot de passe" } }
+            }
+
+            if let Some(password) = issued_password() {
+                div { class: "modal-backdrop",
+                    div {
+                        id: "temporary-password-dialog",
+                        class: "modal-dialog",
+                        role: "dialog",
+                        aria_modal: "true",
+                        aria_labelledby: "temporary-password-title",
+                        tabindex: "-1",
+                        h2 { id: "temporary-password-title", "Mot de passe temporaire" }
+                        p { class: "moderation-hint",
+                            "Copiez ce mot de passe maintenant : il ne sera plus affiché après la fermeture de cette fenêtre."
+                        }
+                        div { class: "temporary-password-row",
+                            input {
+                                class: "important-input temporary-password-input",
+                                r#type: "text",
+                                readonly: true,
+                                value: "{password}",
+                                aria_label: "Mot de passe temporaire",
+                            }
+                            button {
+                                class: "important-button",
+                                r#type: "button",
+                                onclick: copy_password,
+                                { if copied() { "Copié" } else { "Copier" } }
+                            }
+                        }
+                        if copy_failed() {
+                            p { class: "form-error", role: "alert",
+                                "La copie automatique a échoué. Sélectionnez le mot de passe et copiez-le manuellement."
+                            }
+                        }
+                        if is_self {
+                            p { class: "moderation-hint",
+                                "Votre session a été fermée. Connectez-vous avec ce mot de passe temporaire pour définir votre nouveau mot de passe."
+                            }
+                        } else {
+                            p { class: "moderation-hint",
+                                "Transmettez-le à l'utilisateur par un canal sûr. À sa prochaine connexion, il devra définir un nouveau mot de passe."
+                            }
+                        }
+                        button {
+                            class: "important-button",
+                            r#type: "button",
+                            onclick: acknowledge,
+                            { if is_self { "Se reconnecter" } else { "J'ai noté le mot de passe" } }
+                        }
+                    }
+                }
             }
         }
     }

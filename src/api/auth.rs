@@ -1,12 +1,19 @@
 use dioxus::prelude::*;
+use serde::{Deserialize, Serialize};
 
 use crate::api::error::AppError;
+
+/// Résultat d'une connexion réussie ou d'un mot de passe temporaire à changer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LoginOutcome {
+    Success,
+    PasswordChangeRequired,
+}
 
 /// Demande de login
 /// (j'ai précédemment fait la doc interne en anglais et j'ai la flemme de la traduire)
 #[server]
-pub async fn login(email: String, password: String) -> Result<(), AppError> {
-    use crate::server::auth::UserAuthTry;
+pub async fn login(email: String, password: String) -> Result<LoginOutcome, AppError> {
     use crate::server::{access, audit, auth, error as server_error};
     if !email.contains('@') || !email.contains('.') {
         return Err(AppError::Validation {
@@ -18,39 +25,53 @@ pub async fn login(email: String, password: String) -> Result<(), AppError> {
     debug!("AUTH : tentative de connexion");
 
     // Search inside the DB for user with this email
-    match auth::account::exists(&email, &password)
+    match auth::account::check_login(&email, &password)
         .await
         .map_err(|error| server_error::sanitize_server_fn_error("auth::login", error))?
     {
         // SCENARIO 1 : The user exists and it's the good password
-        UserAuthTry::Success(user_id) => {
+        auth::account::LoginCheck::Success {
+            user_id,
+            password_hash,
+        } => {
             access::prepare_login(user_id)
                 .await
                 .map_err(|error| server_error::sanitize_server_fn_error("auth::login", error))?
                 .map_err(|message| AppError::Forbidden { message })?;
             // Create a session_record and fill the cookie
-            let token = auth::session::create(user_id)
+            let token = auth::credentials::create_login_session(user_id, &password_hash)
                 .await
-                .map_err(|error| server_error::sanitize_server_fn_error("auth::login", error))?;
+                .map_err(|error| server_error::sanitize_server_fn_error("auth::login", error))?
+                .ok_or_else(|| AppError::InvalidCredentials {
+                    message: "Mot de passe incorrect.".to_string(),
+                })?;
             auth::cookie::create_in_response(token)
                 .map_err(|error| server_error::sanitize_server_fn_error("auth::login", error))?;
             audit::log_activity_best_effort(user_id, "login", "Connexion réussie".to_string())
                 .await;
-            Ok(())
+            Ok(LoginOutcome::Success)
+        }
+        // SCENARIO 1 bis : mot de passe temporaire, aucune session normale.
+        auth::account::LoginCheck::PasswordChangeRequired(user_id) => {
+            access::prepare_login(user_id)
+                .await
+                .map_err(|error| server_error::sanitize_server_fn_error("auth::login", error))?
+                .map_err(|message| AppError::Forbidden { message })?;
+            Ok(LoginOutcome::PasswordChangeRequired)
         }
         // SCENARIO 2 : The user exists but wrong password
-        UserAuthTry::WrongPassword => Err(AppError::InvalidCredentials {
+        auth::account::LoginCheck::WrongPassword => Err(AppError::InvalidCredentials {
             message: "Mot de passe incorrect.".to_string(),
         }),
         // SCENARIO 3 : The user doesn't exist in the DB
-        UserAuthTry::NonexistentAccount => {
+        auth::account::LoginCheck::NonexistentAccount => {
             // Check Helloasso to see the email is registered
             match auth::account::try_create(&email, &password)
                 .await
                 .map_err(|error| server_error::sanitize_server_fn_error("auth::login", error))?
             {
                 // SCENARIO 3.1 The user exists in Helloasso
-                Ok(user_id) => {
+                Ok((user_id, password_hash)) => {
                     access::prepare_login(user_id)
                         .await
                         .map_err(|error| {
@@ -58,9 +79,14 @@ pub async fn login(email: String, password: String) -> Result<(), AppError> {
                         })?
                         .map_err(|message| AppError::Forbidden { message })?;
                     // Create a session_record and fill the cookie
-                    let token = auth::session::create(user_id).await.map_err(|error| {
-                        server_error::sanitize_server_fn_error("auth::login", error)
-                    })?;
+                    let token = auth::credentials::create_login_session(user_id, &password_hash)
+                        .await
+                        .map_err(|error| {
+                            server_error::sanitize_server_fn_error("auth::login", error)
+                        })?
+                        .ok_or_else(|| AppError::InvalidCredentials {
+                            message: "Mot de passe incorrect.".to_string(),
+                        })?;
                     auth::cookie::create_in_response(token).map_err(|error| {
                         server_error::sanitize_server_fn_error("auth::login", error)
                     })?;
@@ -70,54 +96,44 @@ pub async fn login(email: String, password: String) -> Result<(), AppError> {
                         "Création du compte et connexion".to_string(),
                     )
                     .await;
-                    Ok(())
+                    Ok(LoginOutcome::Success)
                 }
                 // SCENARIO 3.2 : The user is not registered in Helloasso
                 Err(message) => Err(map_account_creation_error(message)),
             }
         }
-        // SCENARIO 4 : User exists in DB but has no credentials. Cela couvre
-        // aussi le cas d'un mot de passe réinitialisé par un administrateur :
-        // le mot de passe saisi devient immédiatement le nouveau.
-        UserAuthTry::NonexistentCredentials(user_id) => {
-            access::prepare_login(user_id)
-                .await
-                .map_err(|error| server_error::sanitize_server_fn_error("auth::login", error))?
-                .map_err(|message| AppError::Forbidden { message })?;
-
-            match auth::credentials::create(user_id, &password)
-                .await
-                .map_err(|error| server_error::sanitize_server_fn_error("auth::login", error))?
-            {
-                Ok(()) => {
-                    let token = auth::session::create(user_id).await.map_err(|error| {
-                        server_error::sanitize_server_fn_error("auth::login", error)
-                    })?;
-                    auth::cookie::create_in_response(token).map_err(|error| {
-                        server_error::sanitize_server_fn_error("auth::login", error)
-                    })?;
-                    audit::log_activity_best_effort(
-                        user_id,
-                        "password_changed",
-                        "Nouveau mot de passe défini à la connexion après réinitialisation"
-                            .to_string(),
-                    )
-                    .await;
-                    audit::log_activity_best_effort(
-                        user_id,
-                        "login",
-                        "Connexion réussie".to_string(),
-                    )
-                    .await;
-                    Ok(())
-                }
-                Err(message) => Err(AppError::Validation {
-                    field: Some("password".to_string()),
-                    message,
-                }),
-            }
-        }
     }
+}
+
+/// Finalise un mot de passe temporaire et ouvre la session normale.
+#[server]
+pub async fn complete_password_change(
+    email: String,
+    temporary_password: String,
+    new_password: String,
+) -> Result<(), AppError> {
+    use crate::server::{auth, error as server_error};
+
+    if !email.contains('@') || !email.contains('.') {
+        return Err(AppError::Validation {
+            field: Some("email".to_string()),
+            message: "Email invalide".to_string(),
+        });
+    }
+
+    let token =
+        auth::credentials::complete_password_change(&email, &temporary_password, &new_password)
+            .await
+            .map_err(|error| {
+                server_error::sanitize_server_fn_error("auth::complete_password_change", error)
+            })?
+            .map_err(map_complete_password_change_error)?;
+
+    auth::cookie::create_in_response(token).map_err(|error| {
+        server_error::sanitize_server_fn_error("auth::complete_password_change", error)
+    })?;
+
+    Ok(())
 }
 
 /// Demande de logout
@@ -204,6 +220,10 @@ fn map_username_change_error(message: String) -> AppError {
 
 #[cfg(feature = "server")]
 fn map_password_change_error(message: String) -> AppError {
+    if message == crate::server::auth::credentials::PASSWORD_CHANGE_CONFLICT {
+        return AppError::Conflict { message };
+    }
+
     match message.as_str() {
         "Mot de passe incorrect" => AppError::InvalidCredentials { message },
         _ => AppError::Validation {
@@ -213,10 +233,45 @@ fn map_password_change_error(message: String) -> AppError {
     }
 }
 
+#[cfg(feature = "server")]
+fn map_complete_password_change_error(
+    error: crate::server::auth::CompletePasswordChangeError,
+) -> AppError {
+    use crate::server::auth::CompletePasswordChangeError;
+    match error {
+        CompletePasswordChangeError::InvalidTemporaryPassword => AppError::InvalidCredentials {
+            message: "Mot de passe temporaire invalide ou expiré.".to_string(),
+        },
+        CompletePasswordChangeError::ReuseTemporaryPassword => AppError::Validation {
+            field: Some("new_password".to_string()),
+            message: "Le nouveau mot de passe doit être différent du mot de passe temporaire."
+                .to_string(),
+        },
+        CompletePasswordChangeError::InvalidNewPassword(message) => AppError::Validation {
+            field: Some("new_password".to_string()),
+            message,
+        },
+        CompletePasswordChangeError::Forbidden(message) => AppError::Forbidden { message },
+    }
+}
+
 #[cfg(all(test, feature = "server"))]
 mod tests {
-    use super::{map_account_creation_error, map_password_change_error, map_username_change_error};
+    use super::{
+        map_account_creation_error, map_complete_password_change_error, map_password_change_error,
+        map_username_change_error, LoginOutcome,
+    };
     use crate::api::error::AppError;
+
+    #[test]
+    fn login_outcome_serializes_and_deserializes_both_variants() {
+        for outcome in [LoginOutcome::Success, LoginOutcome::PasswordChangeRequired] {
+            let encoded = serde_json::to_value(outcome).expect("sérialisation LoginOutcome");
+            let decoded: LoginOutcome =
+                serde_json::from_value(encoded).expect("désérialisation LoginOutcome");
+            assert_eq!(decoded, outcome);
+        }
+    }
 
     #[test]
     fn account_creation_error_maps_password_policy_to_password_field() {
@@ -279,6 +334,53 @@ mod tests {
             AppError::Validation {
                 field: Some("new_password".to_string()),
                 message: "Mot de passe trop long".to_string(),
+            }
+        );
+        assert_eq!(
+            map_password_change_error(
+                crate::server::auth::credentials::PASSWORD_CHANGE_CONFLICT.to_string()
+            ),
+            AppError::Conflict {
+                message: crate::server::auth::credentials::PASSWORD_CHANGE_CONFLICT.to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn complete_password_change_error_maps_domain_variants() {
+        use crate::server::auth::CompletePasswordChangeError;
+
+        assert_eq!(
+            map_complete_password_change_error(
+                CompletePasswordChangeError::InvalidTemporaryPassword
+            ),
+            AppError::InvalidCredentials {
+                message: "Mot de passe temporaire invalide ou expiré.".to_string(),
+            }
+        );
+        assert_eq!(
+            map_complete_password_change_error(CompletePasswordChangeError::ReuseTemporaryPassword),
+            AppError::Validation {
+                field: Some("new_password".to_string()),
+                message: "Le nouveau mot de passe doit être différent du mot de passe temporaire."
+                    .to_string(),
+            }
+        );
+        assert_eq!(
+            map_complete_password_change_error(CompletePasswordChangeError::InvalidNewPassword(
+                "Mot de passe trop court".to_string()
+            )),
+            AppError::Validation {
+                field: Some("new_password".to_string()),
+                message: "Mot de passe trop court".to_string(),
+            }
+        );
+        assert_eq!(
+            map_complete_password_change_error(CompletePasswordChangeError::Forbidden(
+                "Compte bloqué".to_string()
+            )),
+            AppError::Forbidden {
+                message: "Compte bloqué".to_string(),
             }
         );
     }

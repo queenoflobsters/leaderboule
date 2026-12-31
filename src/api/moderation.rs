@@ -86,10 +86,18 @@ pub struct ModerationUserDetail {
     pub moderated_by: Option<String>,
     pub activity: Vec<ActivityEntry>,
     pub games: Vec<ModerationGameSummary>,
-    /// `false` si aucun hash n'est présent (jamais défini ou réinitialisé) :
-    /// le prochain mot de passe saisi à la connexion sera enregistré.
+    /// `false` si aucun mot de passe n'est défini : une réinitialisation
+    /// administrateur est nécessaire.
     pub has_password: bool,
+    /// `true` si un mot de passe temporaire doit être changé à la connexion.
+    pub must_change_password: bool,
     pub is_self: bool,
+}
+
+/// Réponse à usage unique d'une réinitialisation de mot de passe.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct IssuedTemporaryPassword {
+    pub temporary_password: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq)]
@@ -217,7 +225,9 @@ pub async fn moderation_change_username(
 
 /// Réinitialise le mot de passe d'un utilisateur.
 #[server]
-pub async fn moderation_reset_password(user_id: String) -> Result<(), AppError> {
+pub async fn moderation_reset_password(
+    user_id: String,
+) -> Result<IssuedTemporaryPassword, AppError> {
     use crate::server::{access, error as server_error, moderation};
     let actor = access::require_admin().await.map_err(|error| {
         server_error::sanitize_server_fn_error("moderation::reset_password", error)

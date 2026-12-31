@@ -31,12 +31,13 @@ PUBLIC_ORIGIN="https://leaderboule.example.com"
 Un modèle complet est disponible dans `.env.example`.
 
 Le schéma est créé automatiquement au démarrage du serveur
-(voir `src/init.sql` et `src/server/db.rs`). `DATABASE_URL` est obligatoire :
-si elle manque ou si PostgreSQL est injoignable, le serveur s'arrête avec un
-message clair avant de servir la moindre requête. Les variables Helloasso sont
-optionnelles au démarrage : si elles manquent, un avertissement est journalisé
-et la connexion d'un email inconnu échoue proprement (503) sans faire planter
-le serveur.
+(voir `src/init.sql` et `src/server/db.rs`). Les bases existantes reçoivent au
+même moment la colonne additive `user_creds.must_change_password` si elle leur
+manque. `DATABASE_URL` est obligatoire : si elle manque ou si PostgreSQL est
+injoignable, le serveur s'arrête avec un message clair avant de servir la
+moindre requête. Les variables Helloasso sont optionnelles au démarrage : si
+elles manquent, un avertissement est journalisé et la connexion d'un email
+inconnu échoue proprement (503) sans faire planter le serveur.
 
 Les emails listés dans `ADMIN_EMAILS` sont forcés au rôle `admin` : ils ne
 peuvent pas être rétrogradés depuis l'interface, même par un autre
@@ -77,6 +78,21 @@ cette variable.
   sessions de l'utilisateur tout en conservant la session courante ; la
   déconnexion efface le cookie même si la suppression de la session en base
   échoue ou si elle est absente.
+- **Réinitialisation et changement forcé (D4) :** une réinitialisation
+  administrateur génère un mot de passe temporaire aléatoire à forte entropie
+  (64 caractères hexadécimaux), remplace ou crée les identifiants avec
+  `must_change_password = true`, révoque toutes les sessions de la cible et
+  n'affiche le mot de passe en clair qu'une seule fois à l'administrateur.
+  Ce mot de passe temporaire ne crée aucune session normale : la connexion
+  renvoie un état « changement de mot de passe requis » et l'utilisateur doit
+  définir un mot de passe définitif (différent du temporaire) avant d'obtenir
+  sa session. Les comptes sans mot de passe ne peuvent pas s'en attribuer un
+  eux-mêmes : seule une réinitialisation administrateur les débloque.
+- **Risque résiduel de première connexion (D4) :** la correspondance d'email
+  avec Helloasso lors de la première connexion (création de compte) n'est pas
+  une preuve de possession de la boîte mail. Ce risque est accepté : aucune
+  vérification d'email, aucun jeton de vérification et aucun mailer ne sont
+  implémentés ; le parcours de récupération reste médié par un administrateur.
 
 ### Développement
 
@@ -155,7 +171,7 @@ DATABASE_URL="postgres://leaderboule:leaderboule@127.0.0.1:5433/leaderboule" dx 
   - [x] Recherche et inspection des comptes
   - [x] Édition de l'Elo et des compteurs avec validation
   - [x] Changement forcé / assainissement du nom d'utilisateur
-  - [x] Réinitialisation du mot de passe d'un utilisateur
+  - [x] Réinitialisation du mot de passe d'un utilisateur (mot de passe temporaire à changement forcé)
   - [x] Suspension, bannissement, promotion / rétrogradation
   - [x] Journal d'audit et historique d'activité
   - [x] Correction et suppression de parties avec recalcul des effets

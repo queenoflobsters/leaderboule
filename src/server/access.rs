@@ -122,6 +122,15 @@ pub async fn sync_env_admins(conn: &impl ConnectionTrait) -> Result<(), ServerFn
 /// Un administrateur du `.env` ne doit jamais rester rétrogradé, suspendu ou
 /// banni, même si son rôle ou son statut a été modifié directement en base.
 pub async fn ensure_env_admin_role(user: user::Model) -> Result<user::Model, ServerFnError> {
+    let db = db::get().await?;
+    ensure_env_admin_role_with_conn(db, user).await
+}
+
+/// Variante explicite de `ensure_env_admin_role` pour les transactions.
+pub async fn ensure_env_admin_role_with_conn(
+    conn: &impl ConnectionTrait,
+    user: user::Model,
+) -> Result<user::Model, ServerFnError> {
     let needs_update = is_env_admin(&user.email)
         && (user.role != UserRole::Admin
             || user.status != UserStatus::Active
@@ -137,7 +146,7 @@ pub async fn ensure_env_admin_role(user: user::Model) -> Result<user::Model, Ser
             status_reason: Set(None),
             ..Default::default()
         }
-        .update(db::get().await?)
+        .update(conn)
         .await
         .map_err(db::db_err)
     } else {
@@ -149,6 +158,15 @@ pub async fn ensure_env_admin_role(user: user::Model) -> Result<user::Model, Ser
 ///
 /// Retourne `None` si le compte est banni ou encore suspendu.
 pub async fn refresh_sanction_state(
+    user: user::Model,
+) -> Result<Option<user::Model>, ServerFnError> {
+    let db = db::get().await?;
+    refresh_sanction_state_with_conn(db, user).await
+}
+
+/// Variante explicite de `refresh_sanction_state` pour les transactions.
+pub async fn refresh_sanction_state_with_conn(
+    conn: &impl ConnectionTrait,
     user: user::Model,
 ) -> Result<Option<user::Model>, ServerFnError> {
     match user.status {
@@ -164,7 +182,7 @@ pub async fn refresh_sanction_state(
                     status_reason: Set(None),
                     ..Default::default()
                 }
-                .update(db::get().await?)
+                .update(conn)
                 .await
                 .map_err(db::db_err)?;
                 Ok(Some(updated))
@@ -176,21 +194,32 @@ pub async fn refresh_sanction_state(
     }
 }
 
+/// Applique le contrôle de connexion (rôle `.env` puis sanction) sur une
+/// connexion explicite.
+pub(crate) async fn prepare_login_user_with_conn(
+    conn: &impl ConnectionTrait,
+    user: user::Model,
+) -> Result<Result<user::Model, String>, ServerFnError> {
+    // Les administrateurs du `.env` sont réactivés avant le contrôle de
+    // sanction : ils ne doivent jamais rester bloqués.
+    let user = ensure_env_admin_role_with_conn(conn, user).await?;
+    let original = user.clone();
+    let Some(user) = refresh_sanction_state_with_conn(conn, user).await? else {
+        return Ok(Err(sanction_message(&original)));
+    };
+
+    Ok(Ok(user))
+}
+
 /// Vérifie qu'un compte peut se connecter et synchronise son rôle admin.
 pub async fn prepare_login(user_id: Uuid) -> Result<Result<(), String>, ServerFnError> {
+    let db = db::get().await?;
     let Some(user) = db::get_user(user_id).await? else {
         return Ok(Err("Compte introuvable".to_string()));
     };
 
-    // Les administrateurs du `.env` sont réactivés avant le contrôle de
-    // sanction : ils ne doivent jamais rester bloqués.
-    let user = ensure_env_admin_role(user).await?;
-    let original = user.clone();
-    let Some(_user) = refresh_sanction_state(user).await? else {
-        return Ok(Err(sanction_message(&original)));
-    };
-
-    Ok(Ok(()))
+    let result = prepare_login_user_with_conn(db, user).await?;
+    Ok(result.map(|_| ()))
 }
 
 /// Récupère l'utilisateur courant et exige le rôle admin.

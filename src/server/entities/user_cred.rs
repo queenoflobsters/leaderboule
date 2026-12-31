@@ -8,6 +8,7 @@ pub struct Model {
     #[sea_orm(unique)]
     pub user_id: Uuid,
     pub password_hash: String,
+    pub must_change_password: bool,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

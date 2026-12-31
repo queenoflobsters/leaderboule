@@ -104,6 +104,7 @@ CREATE TABLE user_creds (
     id UUID PRIMARY KEY,
     user_id UUID NOT NULL UNIQUE REFERENCES users (id) ON DELETE CASCADE,
     password_hash TEXT NOT NULL,
+    must_change_password BOOLEAN NOT NULL DEFAULT FALSE,
     CONSTRAINT user_creds_password_hash_valid CHECK (password_hash LIKE '$argon2%')
 );
 

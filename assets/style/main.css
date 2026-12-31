@@ -129,6 +129,7 @@
   --z-header: 100;
   --z-sidebar: 110;
   --z-popover: 120;
+  --z-modal: 200;
 }
 
 /* 2. Reset / base -------------------------------------------------------- */
@@ -1127,6 +1128,22 @@ a.important-button:active {
   line-height: 1.6;
 }
 
+.login-rotation-title {
+  font-size: var(--text-lg);
+  font-weight: 700;
+}
+
+.login-rotation-hint,
+.login-rotation-account {
+  color: var(--color-text-muted);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+.login-rotation-account {
+  font-weight: 700;
+}
+
 .petanque-email {
   color: var(--color-accent);
   font-weight: 700;
@@ -1700,6 +1717,52 @@ a.important-button:active {
 
 .moderation-button-row {
   align-items: stretch;
+}
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-modal);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-4);
+  background-color: light-dark(rgb(46 21 12 / 55%), rgb(0 0 0 / 65%));
+}
+
+.modal-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  width: min(100%, 30rem);
+  padding: var(--space-5);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-lg);
+  background-color: var(--color-bg-elevated);
+  box-shadow: var(--shadow-lg);
+}
+
+.modal-dialog h2 {
+  font-size: var(--text-xl);
+}
+
+.temporary-password-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.temporary-password-input {
+  flex: 1;
+  min-width: min(100%, 18rem);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: var(--text-sm);
+}
+
+.temporary-password-row .important-button {
+  flex: none;
+  width: auto;
+  margin-top: 0;
 }
 
 .warning-button {

@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use argon2::{Argon2, PasswordHasher};
 use sea_orm::{ConnectOptions, ConnectionTrait, Database, DbBackend, Statement};
 use tokio::process::Command;
 use uuid::Uuid;
@@ -423,6 +424,128 @@ async fn startup_initializes_database_and_serves() {
     assert!(
         text.contains("Helloasso"),
         "avertissement de configuration Helloasso attendu : {text}"
+    );
+
+    ephemeral
+        .cleanup()
+        .await
+        .expect("nettoyage de la base de test impossible");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn temporary_password_login_returns_change_required_without_session_cookie() {
+    let Some(ephemeral) = EphemeralDatabase::create().await else {
+        return;
+    };
+    let temp = TempDir::new();
+    let port = free_loopback_port();
+    let mut command = server_command(temp.path(), port);
+    command.env("DATABASE_URL", &ephemeral.url).env(
+        "DIOXUS_PUBLIC_PATH",
+        concat!(env!("CARGO_MANIFEST_DIR"), "/public"),
+    );
+
+    let mut child = command.spawn().expect("lancement du serveur impossible");
+    if !wait_until_ready(&mut child, port).await {
+        let _ = child.kill().await;
+        let output = child
+            .wait_with_output()
+            .await
+            .expect("sortie du serveur impossible");
+        panic!("le serveur n'a pas démarré : {}", combined_output(&output));
+    }
+
+    let db = Database::connect(connect_options(&ephemeral.url))
+        .await
+        .expect("connexion à la base de test impossible");
+    let user_id = Uuid::now_v7();
+    let email = format!("temp-{}@example.com", user_id.simple());
+    let temporary_password = "a".repeat(64);
+    let password_hash = Argon2::default()
+        .hash_password(temporary_password.as_bytes())
+        .expect("hachage du mot de passe temporaire impossible")
+        .to_string();
+    db.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "INSERT INTO users (id, email, username, member_since) VALUES ($1, $2, $3, 0)",
+        [
+            user_id.into(),
+            email.clone().into(),
+            "temp-login".to_string().into(),
+        ],
+    ))
+    .await
+    .expect("insertion utilisateur temporaire impossible");
+    db.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "INSERT INTO user_creds (id, user_id, password_hash, must_change_password) \
+         VALUES ($1, $2, $3, TRUE)",
+        [Uuid::now_v7().into(), user_id.into(), password_hash.into()],
+    ))
+    .await
+    .expect("insertion identifiants temporaires impossible");
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("client HTTP de test impossible");
+    let body = serde_json::json!({
+        "email": email,
+        "password": temporary_password,
+    })
+    .to_string();
+    let response = client
+        .post(format!("http://127.0.0.1:{port}{}", login_endpoint_path()))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(reqwest::header::ORIGIN, format!("http://127.0.0.1:{port}"))
+        .body(body)
+        .send()
+        .await
+        .expect("requête HTTP vers le serveur impossible");
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert!(
+        response
+            .headers()
+            .get(reqwest::header::SET_COOKIE)
+            .is_none(),
+        "une connexion avec mot de passe temporaire ne doit pas créer de cookie de session"
+    );
+    let body = response
+        .text()
+        .await
+        .expect("corps de réponse HTTP illisible");
+    assert!(
+        body.contains("PasswordChangeRequired"),
+        "résultat PasswordChangeRequired attendu : {body}"
+    );
+
+    let session_count = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT COUNT(*) AS session_count FROM sessions WHERE user_id = $1",
+            [user_id.into()],
+        ))
+        .await
+        .expect("comptage des sessions impossible")
+        .expect("une ligne de résultat attendue");
+    let session_count: i64 = session_count
+        .try_get("", "session_count")
+        .expect("compteur de sessions attendu");
+    assert_eq!(
+        session_count, 0,
+        "aucune session ne doit être créée pour un mot de passe temporaire"
+    );
+
+    let _ = db.close().await;
+    let _ = child.kill().await;
+    let output = child
+        .wait_with_output()
+        .await
+        .expect("sortie du serveur impossible");
+    let text = combined_output(&output);
+    assert!(
+        !text.contains("panicked at"),
+        "le serveur ne doit pas paniquer : {text}"
     );
 
     ephemeral

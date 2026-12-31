@@ -149,11 +149,13 @@ pub async fn get() -> Result<&'static DatabaseConnection, ServerFnError> {
 ///
 /// Il n'y a pas encore de base existante à migrer : `init.sql` est le schéma
 /// de référence et n'est exécuté que si la table `users` est absente. Un
-/// redémarrage normal ne rejoue donc jamais le script.
+/// redémarrage normal ne rejoue donc jamais le script, mais la colonne additive
+/// `must_change_password` est ajoutée de manière idempotente à chaque démarrage
+/// pour les bases existantes (en attendant le runner de migrations D1).
 async fn ensure_schema(db: &DatabaseConnection) -> Result<(), InitError> {
     let statement = Statement::from_string(
         DbBackend::Postgres,
-        "SELECT to_regclass('public.users') IS NOT NULL AS initialized",
+        "SELECT to_regclass('users') IS NOT NULL AS initialized",
     );
 
     let row = db.query_one_raw(statement).await.map_err(|error| {
@@ -170,28 +172,44 @@ async fn ensure_schema(db: &DatabaseConnection) -> Result<(), InitError> {
         None => false,
     };
 
-    if already_initialized {
-        return Ok(());
-    }
-
-    // Le DDL PostgreSQL est transactionnel : un échec ne laisse pas un schéma
-    // à moitié créé derrière lui.
-    let transaction = db.begin().await.map_err(|error| {
-        InitError::new(format!(
-            "Impossible de démarrer la création du schéma PostgreSQL : {error}"
-        ))
-    })?;
-    transaction
-        .execute_unprepared(INIT_SQL)
-        .await
-        .map_err(|error| {
+    if !already_initialized {
+        // Le DDL PostgreSQL est transactionnel : un échec ne laisse pas un schéma
+        // à moitié créé derrière lui.
+        let transaction = db.begin().await.map_err(|error| {
             InitError::new(format!(
-                "Impossible de créer le schéma PostgreSQL : {error}"
+                "Impossible de démarrer la création du schéma PostgreSQL : {error}"
             ))
         })?;
-    transaction.commit().await.map_err(|error| {
+        transaction
+            .execute_unprepared(INIT_SQL)
+            .await
+            .map_err(|error| {
+                InitError::new(format!(
+                    "Impossible de créer le schéma PostgreSQL : {error}"
+                ))
+            })?;
+        transaction.commit().await.map_err(|error| {
+            InitError::new(format!(
+                "Impossible de valider la création du schéma PostgreSQL : {error}"
+            ))
+        })?;
+    }
+
+    ensure_user_cred_schema(db).await
+}
+
+/// Ajoute la colonne `must_change_password` aux bases déjà initialisées.
+///
+/// Le DDL est idempotent et exécuté à chaque démarrage, avant de servir les
+/// requêtes. La migration versionnée D1 reprendra cette colonne dans sa base.
+async fn ensure_user_cred_schema(conn: &impl ConnectionTrait) -> Result<(), InitError> {
+    conn.execute_unprepared(
+        "ALTER TABLE user_creds ADD COLUMN IF NOT EXISTS must_change_password BOOLEAN NOT NULL DEFAULT FALSE",
+    )
+    .await
+    .map_err(|error| {
         InitError::new(format!(
-            "Impossible de valider la création du schéma PostgreSQL : {error}"
+            "Impossible de mettre à jour le schéma PostgreSQL : {error}"
         ))
     })?;
 
@@ -212,10 +230,22 @@ pub async fn get_user(user_id: Uuid) -> Result<Option<user::Model>, ServerFnErro
 }
 
 /// Récupère un utilisateur par son adresse e-mail.
+///
+/// Façade historique conservée ; les appelants avec connexion explicite
+/// utilisent `get_user_by_email_with_conn`.
+#[allow(dead_code)]
 pub async fn get_user_by_email(email: &str) -> Result<Option<user::Model>, ServerFnError> {
+    get_user_by_email_with_conn(get().await?, email).await
+}
+
+/// Variante explicite de `get_user_by_email` pour les connexions/transactions.
+pub(crate) async fn get_user_by_email_with_conn(
+    conn: &impl ConnectionTrait,
+    email: &str,
+) -> Result<Option<user::Model>, ServerFnError> {
     user::Entity::find()
         .filter(user::Column::Email.eq(email))
-        .one(get().await?)
+        .one(conn)
         .await
         .map_err(db_err)
 }
@@ -633,7 +663,98 @@ pub(crate) fn escape_like(input: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{escape_like, validate_page, validate_search_query};
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+    use uuid::Uuid;
+
+    use super::{ensure_schema, escape_like, validate_page, validate_search_query};
+    use crate::server::test_support::TestDatabase;
+
+    #[tokio::test]
+    async fn legacy_user_creds_schema_gains_must_change_password_idempotently() {
+        let Some(database) = TestDatabase::create().await else {
+            return;
+        };
+
+        database
+            .connection
+            .execute_unprepared(
+                r#"
+                CREATE TABLE users (
+                    id UUID PRIMARY KEY
+                );
+                CREATE TABLE user_creds (
+                    id UUID PRIMARY KEY,
+                    user_id UUID NOT NULL UNIQUE REFERENCES users (id) ON DELETE CASCADE,
+                    password_hash TEXT NOT NULL
+                );
+                "#,
+            )
+            .await
+            .expect("création de l'ancien schéma impossible");
+
+        let cred_id = Uuid::now_v7();
+        let user_id = Uuid::now_v7();
+        database
+            .connection
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "INSERT INTO users (id) VALUES ($1)",
+                [user_id.into()],
+            ))
+            .await
+            .expect("insertion de l'ancien utilisateur impossible");
+        database
+            .connection
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "INSERT INTO user_creds (id, user_id, password_hash) VALUES ($1, $2, $3)",
+                [cred_id.into(), user_id.into(), "$argon2id$legacy".into()],
+            ))
+            .await
+            .expect("insertion de l'ancienne ligne impossible");
+
+        ensure_schema(&database.connection)
+            .await
+            .expect("migration additive impossible");
+        ensure_schema(&database.connection)
+            .await
+            .expect("migration additive non idempotente");
+
+        let row = database
+            .connection
+            .query_one_raw(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT column_name, is_nullable, column_default FROM information_schema.columns \
+                 WHERE table_schema = current_schema() AND table_name = 'user_creds' \
+                 AND column_name = 'must_change_password'",
+            ))
+            .await
+            .expect("lecture de la colonne impossible")
+            .expect("colonne must_change_password absente");
+        let is_nullable: String = row.try_get("", "is_nullable").expect("is_nullable attendu");
+        assert_eq!(is_nullable, "NO");
+        let column_default: Option<String> = row
+            .try_get("", "column_default")
+            .expect("column_default attendu");
+        assert_eq!(column_default.as_deref(), Some("false"));
+
+        let existing = database
+            .connection
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT must_change_password FROM user_creds WHERE id = $1",
+                [cred_id.into()],
+            ))
+            .await
+            .expect("lecture de la ligne existante impossible")
+            .expect("ligne existante introuvable");
+        let must_change: bool = existing
+            .try_get("", "must_change_password")
+            .expect("booléen must_change_password attendu");
+        assert!(!must_change);
+
+        database.cleanup().await;
+    }
 
     #[test]
     fn escape_like_leaves_regular_text_unchanged() {

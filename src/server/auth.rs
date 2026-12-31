@@ -33,8 +33,8 @@ use reqwest::{
     Method,
 };
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
-    QuerySelect, Set, TransactionTrait,
+    sea_query::LockType, ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection,
+    DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect, Set, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
@@ -67,11 +67,20 @@ impl FromStr for SessionToken {
 }
 
 /// Résultat d'une tentative de connexion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserAuthTry {
     Success(Uuid),
-    NonexistentCredentials(Uuid),
+    PasswordChangeRequired(Uuid),
     WrongPassword,
-    NonexistentAccount,
+}
+
+/// Erreur métier de la finalisation d'un mot de passe temporaire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompletePasswordChangeError {
+    InvalidTemporaryPassword,
+    ReuseTemporaryPassword,
+    InvalidNewPassword(String),
+    Forbidden(String),
 }
 
 /// Gère la session de l'utilisateur.
@@ -185,6 +194,50 @@ pub mod session {
         };
 
         if active_user.is_some() {
+            let must_change_password = match user_cred::Entity::find()
+                .select_only()
+                .column(user_cred::Column::MustChangePassword)
+                .filter(user_cred::Column::UserId.eq(session_match.user_id))
+                .into_tuple::<bool>()
+                .one(db)
+                .await
+            {
+                Ok(Some(must_change_password)) => must_change_password,
+                Ok(None) => {
+                    debug!("AUTH : session sans identifiants de mot de passe, suppression");
+                    if session_entity::Entity::delete_by_id(session_match.id)
+                        .exec(db)
+                        .await
+                        .is_err()
+                    {
+                        warn!(
+                            "AUTH : impossible de supprimer une session sans identifiants de mot de passe"
+                        );
+                    }
+                    return None;
+                }
+                Err(_) => {
+                    warn!("AUTH : erreur de lecture des identifiants liés à la session");
+                    return None;
+                }
+            };
+
+            if must_change_password {
+                debug!(
+                    "AUTH : session rattachée à un changement de mot de passe obligatoire, suppression"
+                );
+                if session_entity::Entity::delete_by_id(session_match.id)
+                    .exec(db)
+                    .await
+                    .is_err()
+                {
+                    warn!(
+                        "AUTH : impossible de supprimer une session avec changement de mot de passe requis"
+                    );
+                }
+                return None;
+            }
+
             debug!("AUTH : session valide");
             Some(session_match)
         } else {
@@ -207,8 +260,11 @@ pub mod session {
         ctx.extension::<session_entity::Model>()
     }
 
-    /// Génère une session et la range dans la base de données.
-    pub async fn create(user_id: Uuid) -> Result<SessionToken, ServerFnError> {
+    /// Variante explicite pour les transactions (rotation de mot de passe).
+    pub(crate) async fn create_with_conn(
+        conn: &impl ConnectionTrait,
+        user_id: Uuid,
+    ) -> Result<SessionToken, ServerFnError> {
         let session_token = SessionToken::new_v7();
         let expires_at = (utils::current_time_secs() + utils::THIRTY_DAYS_IN_SECS) as i64;
 
@@ -217,7 +273,7 @@ pub mod session {
             user_id: Set(user_id),
             expires_at: Set(expires_at),
         }
-        .insert(db::get().await?)
+        .insert(conn)
         .await
         .map_err(db::db_err)?;
 
@@ -254,7 +310,7 @@ pub mod cookie {
 
     /// Péremption un cookie en générant un nouveau vide.
     pub fn clear_from_response() -> Result<(), ServerFnError> {
-        let clear_cookie = "session_token=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0";
+        let clear_cookie = "session_token=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0";
 
         if let Some(ctx) = FullstackContext::current() {
             if let Ok(val) = HeaderValue::from_str(clear_cookie) {
@@ -510,17 +566,72 @@ pub mod account {
         }
     }
 
+    /// Résultat de la vérification des identifiants de connexion.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) enum LoginCheck {
+        Success {
+            user_id: Uuid,
+            password_hash: String,
+        },
+        PasswordChangeRequired(Uuid),
+        WrongPassword,
+        NonexistentAccount,
+    }
+
     /// Vérifie si l'utilisateur existe et si le mot de passe est le bon.
-    pub async fn exists(email: &str, password: &str) -> Result<UserAuthTry, ServerFnError> {
+    pub(crate) async fn check_login(
+        email: &str,
+        password: &str,
+    ) -> Result<LoginCheck, ServerFnError> {
+        let db = db::get().await?;
         debug!("AUTH : recherche de l'utilisateur en base");
 
-        let Some(user_record) = db::get_user_by_email(email).await? else {
+        let Some(user_record) = db::get_user_by_email_with_conn(db, email).await? else {
             debug!("AUTH : utilisateur introuvable en base");
-            return Ok(UserAuthTry::NonexistentAccount);
+            return Ok(LoginCheck::NonexistentAccount);
         };
 
         debug!("AUTH : utilisateur trouvé en base");
-        credentials::verify(user_record.id, password).await
+        check_login_user_with_conn(db, user_record.id, password).await
+    }
+
+    #[allow(dead_code)] // variante explicite utilisée par les tests DB et appelants directs
+    pub(crate) async fn check_login_with_conn(
+        conn: &impl ConnectionTrait,
+        email: &str,
+        password: &str,
+    ) -> Result<LoginCheck, ServerFnError> {
+        debug!("AUTH : recherche de l'utilisateur en base");
+
+        let Some(user_record) = db::get_user_by_email_with_conn(conn, email).await? else {
+            debug!("AUTH : utilisateur introuvable en base");
+            return Ok(LoginCheck::NonexistentAccount);
+        };
+
+        debug!("AUTH : utilisateur trouvé en base");
+        check_login_user_with_conn(conn, user_record.id, password).await
+    }
+
+    async fn check_login_user_with_conn(
+        conn: &impl ConnectionTrait,
+        user_id: Uuid,
+        password: &str,
+    ) -> Result<LoginCheck, ServerFnError> {
+        Ok(
+            match credentials::verify_password_with_conn(conn, user_id, password).await? {
+                credentials::PasswordVerification::Success {
+                    user_id,
+                    password_hash,
+                } => LoginCheck::Success {
+                    user_id,
+                    password_hash,
+                },
+                credentials::PasswordVerification::PasswordChangeRequired(user_id) => {
+                    LoginCheck::PasswordChangeRequired(user_id)
+                }
+                credentials::PasswordVerification::WrongPassword => LoginCheck::WrongPassword,
+            },
+        )
     }
 
     /// Appelle Helloasso pour vérifier si l'utilisateur est un adhérent.
@@ -528,7 +639,7 @@ pub mod account {
     pub async fn try_create(
         email: &str,
         password: &str,
-    ) -> Result<Result<Uuid, String>, ServerFnError> {
+    ) -> Result<Result<(Uuid, String), String>, ServerFnError> {
         debug!("AUTH : vérification de l'adhésion auprès de Helloasso");
         let helloasso_payer = helloasso::get_adherent(email).await?;
 
@@ -546,11 +657,10 @@ pub mod account {
                 }
 
                 let user_id = create_user_record_in_db(payer).await?;
-                if let Err(error) = credentials::create(user_id, password).await? {
-                    return Ok(Err(error));
+                match credentials::create(user_id, password).await? {
+                    Ok(password_hash) => Ok(Ok((user_id, password_hash))),
+                    Err(error) => Ok(Err(error)),
                 }
-
-                Ok(Ok(user_id))
             }
         }
     }
@@ -584,7 +694,6 @@ pub mod account {
             username: Set(username),
             member_since: Set(utils::current_time_secs() as i64),
             elo: Set(elo::DEFAULT_ELO as i64),
-            best_elo: Set(elo::DEFAULT_ELO as i64),
             games_played: Set(0),
             games_won: Set(0),
             role: Set(role),
@@ -593,6 +702,7 @@ pub mod account {
             status_reason: Set(None),
             moderated_at: Set(None),
             moderated_by: Set(None),
+            ..Default::default()
         }
         .insert(db::get().await?)
         .await
@@ -742,29 +852,14 @@ pub mod credentials {
         verify_with_conn(db, user_id, password).await
     }
 
-    pub(crate) async fn verify_with_conn(
-        conn: &impl ConnectionTrait,
-        user_id: Uuid,
+    async fn verify_password_hash(
+        password_hash: &str,
         password: &str,
-    ) -> Result<UserAuthTry, ServerFnError> {
-        if password.chars().count() > MAX_PASSWORD_CHARS {
-            return Ok(UserAuthTry::WrongPassword);
-        }
-
-        let user_cred_record = user_cred::Entity::find()
-            .filter(user_cred::Column::UserId.eq(user_id))
-            .one(conn)
-            .await
-            .map_err(db::db_err)?;
-
-        let Some(user_cred_record) = user_cred_record else {
-            return Ok(UserAuthTry::NonexistentCredentials(user_id));
-        };
-
-        let password_hash = user_cred_record.password_hash;
+    ) -> Result<bool, ServerFnError> {
+        let password_hash = password_hash.to_owned();
         let password = password.to_owned();
 
-        let is_valid = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             let parsed_hash = PasswordHash::new(&password_hash).map_err(|e| e.to_string())?;
             Ok::<bool, String>(
                 Argon2::default()
@@ -774,13 +869,73 @@ pub mod credentials {
         })
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?
-        .map_err(|e| ServerFnError::new(format!("Hash de mot de passe invalide : {e}")))?;
+        .map_err(|e| ServerFnError::new(format!("Hash de mot de passe invalide : {e}")))
+    }
+
+    /// Résultat détaillé de la vérification d'un mot de passe contre `user_creds`.
+    pub(crate) enum PasswordVerification {
+        Success {
+            user_id: Uuid,
+            password_hash: String,
+        },
+        PasswordChangeRequired(Uuid),
+        WrongPassword,
+    }
+
+    /// Message renvoyé lorsqu'un changement de mot de passe est invalidé par
+    /// une réinitialisation ou une autre modification concurrente.
+    pub(crate) const PASSWORD_CHANGE_CONFLICT: &str =
+        "Le mot de passe a été modifié entre-temps. Veuillez réessayer.";
+
+    pub(crate) async fn verify_password_with_conn(
+        conn: &impl ConnectionTrait,
+        user_id: Uuid,
+        password: &str,
+    ) -> Result<PasswordVerification, ServerFnError> {
+        if password.chars().count() > MAX_PASSWORD_CHARS {
+            return Ok(PasswordVerification::WrongPassword);
+        }
+
+        let user_cred_record = user_cred::Entity::find()
+            .filter(user_cred::Column::UserId.eq(user_id))
+            .one(conn)
+            .await
+            .map_err(db::db_err)?;
+
+        let Some(user_cred_record) = user_cred_record else {
+            return Ok(PasswordVerification::WrongPassword);
+        };
+
+        let is_valid = verify_password_hash(&user_cred_record.password_hash, password).await?;
 
         if is_valid {
-            Ok(UserAuthTry::Success(user_id))
+            if user_cred_record.must_change_password {
+                Ok(PasswordVerification::PasswordChangeRequired(user_id))
+            } else {
+                Ok(PasswordVerification::Success {
+                    user_id,
+                    password_hash: user_cred_record.password_hash,
+                })
+            }
         } else {
-            Ok(UserAuthTry::WrongPassword)
+            Ok(PasswordVerification::WrongPassword)
         }
+    }
+
+    pub(crate) async fn verify_with_conn(
+        conn: &impl ConnectionTrait,
+        user_id: Uuid,
+        password: &str,
+    ) -> Result<UserAuthTry, ServerFnError> {
+        Ok(
+            match verify_password_with_conn(conn, user_id, password).await? {
+                PasswordVerification::Success { user_id, .. } => UserAuthTry::Success(user_id),
+                PasswordVerification::PasswordChangeRequired(user_id) => {
+                    UserAuthTry::PasswordChangeRequired(user_id)
+                }
+                PasswordVerification::WrongPassword => UserAuthTry::WrongPassword,
+            },
+        )
     }
 
     /// Vérifie la conformité d'un mot de passe.
@@ -796,10 +951,13 @@ pub mod credentials {
     }
 
     /// Crée un mot de passe et le range dans la base de données.
+    ///
+    /// Renvoie le hash Argon2 stocké pour permettre une revérification atomique
+    /// lors de la création de la session.
     pub async fn create(
         user_id: Uuid,
         password: &str,
-    ) -> Result<Result<(), String>, ServerFnError> {
+    ) -> Result<Result<String, String>, ServerFnError> {
         if let Err(e) = verify_password_validity(password) {
             return Ok(Err(e));
         }
@@ -809,13 +967,257 @@ pub mod credentials {
         user_cred::ActiveModel {
             id: Set(Uuid::now_v7()),
             user_id: Set(user_id),
-            password_hash: Set(password_hash),
+            password_hash: Set(password_hash.clone()),
+            must_change_password: Set(false),
         }
         .insert(db::get().await?)
         .await
         .map_err(db::db_err)?;
 
-        Ok(Ok(()))
+        Ok(Ok(password_hash))
+    }
+
+    /// Crée une session de connexion après revérification atomique de
+    /// l'identifiant ayant servi à valider le mot de passe.
+    pub async fn create_login_session(
+        user_id: Uuid,
+        verified_password_hash: &str,
+    ) -> Result<Option<SessionToken>, ServerFnError> {
+        let db = db::get().await?;
+        create_login_session_with_db(db, user_id, verified_password_hash).await
+    }
+
+    /// Verrouille `user_creds` `FOR SHARE` puis crée la session dans la même
+    /// transaction : un reset concurrent attend puis supprime la session, ou
+    /// s'il a déjà eu lieu, le hash/drapeau ne correspondent plus et aucune
+    /// session n'est créée.
+    pub(crate) async fn create_login_session_with_db(
+        db: &DatabaseConnection,
+        user_id: Uuid,
+        verified_password_hash: &str,
+    ) -> Result<Option<SessionToken>, ServerFnError> {
+        let transaction = db.begin().await.map_err(db::db_err)?;
+        let outcome =
+            create_login_session_in_tx(&transaction, user_id, verified_password_hash).await;
+
+        match outcome {
+            Ok(Some(session_token)) => {
+                transaction.commit().await.map_err(db::db_err)?;
+                Ok(Some(session_token))
+            }
+            Ok(None) => {
+                transaction.rollback().await.map_err(db::db_err)?;
+                Ok(None)
+            }
+            Err(error) => {
+                if transaction.rollback().await.is_err() {
+                    warn!("AUTH : échec du rollback de la création de session");
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn create_login_session_in_tx(
+        transaction: &DatabaseTransaction,
+        user_id: Uuid,
+        verified_password_hash: &str,
+    ) -> Result<Option<SessionToken>, ServerFnError> {
+        let Some(cred) = user_cred::Entity::find()
+            .filter(user_cred::Column::UserId.eq(user_id))
+            .lock_shared()
+            .one(transaction)
+            .await
+            .map_err(db::db_err)?
+        else {
+            return Ok(None);
+        };
+
+        if cred.must_change_password || cred.password_hash.as_str() != verified_password_hash {
+            return Ok(None);
+        }
+
+        let session_token = session::create_with_conn(transaction, user_id).await?;
+        Ok(Some(session_token))
+    }
+
+    /// Finalise un mot de passe temporaire et crée la session normale.
+    ///
+    /// La ligne `user_creds` est verrouillée `FOR UPDATE` pendant toute la
+    /// rotation pour qu'une seule requête concurrente puisse réussir.
+    pub async fn complete_password_change(
+        email: &str,
+        temporary_password: &str,
+        new_password: &str,
+    ) -> Result<Result<SessionToken, CompletePasswordChangeError>, ServerFnError> {
+        let db = db::get().await?;
+        complete_password_change_with_db(db, email, temporary_password, new_password).await
+    }
+
+    pub(crate) async fn complete_password_change_with_db(
+        db: &DatabaseConnection,
+        email: &str,
+        temporary_password: &str,
+        new_password: &str,
+    ) -> Result<Result<SessionToken, CompletePasswordChangeError>, ServerFnError> {
+        if temporary_password.chars().count() > MAX_PASSWORD_CHARS {
+            return Ok(Err(CompletePasswordChangeError::InvalidTemporaryPassword));
+        }
+
+        // Les lectures et les deux opérations Argon2 restent hors transaction
+        // et hors verrou de ligne.
+        let Some(user) = user::Entity::find()
+            .filter(user::Column::Email.eq(email))
+            .one(db)
+            .await
+            .map_err(db::db_err)?
+        else {
+            return Ok(Err(CompletePasswordChangeError::InvalidTemporaryPassword));
+        };
+
+        let Some(cred) = user_cred::Entity::find()
+            .filter(user_cred::Column::UserId.eq(user.id))
+            .one(db)
+            .await
+            .map_err(db::db_err)?
+        else {
+            return Ok(Err(CompletePasswordChangeError::InvalidTemporaryPassword));
+        };
+
+        if !cred.must_change_password {
+            return Ok(Err(CompletePasswordChangeError::InvalidTemporaryPassword));
+        }
+
+        let verified_password_hash = cred.password_hash;
+        let temporary_password_valid =
+            verify_password_hash(&verified_password_hash, temporary_password).await?;
+        if !temporary_password_valid {
+            return Ok(Err(CompletePasswordChangeError::InvalidTemporaryPassword));
+        }
+
+        if let Err(message) = verify_password_validity(new_password) {
+            return Ok(Err(CompletePasswordChangeError::InvalidNewPassword(
+                message,
+            )));
+        }
+
+        if temporary_password == new_password {
+            return Ok(Err(CompletePasswordChangeError::ReuseTemporaryPassword));
+        }
+
+        let new_password_hash = create_hash(new_password).await?;
+
+        let transaction = db.begin().await.map_err(db::db_err)?;
+        let outcome = complete_password_change_in_tx(
+            &transaction,
+            email,
+            &verified_password_hash,
+            &new_password_hash,
+        )
+        .await;
+
+        match outcome {
+            Ok(Ok(session_token)) => {
+                transaction.commit().await.map_err(db::db_err)?;
+                Ok(Ok(session_token))
+            }
+            Ok(Err(error)) => {
+                transaction.rollback().await.map_err(db::db_err)?;
+                Ok(Err(error))
+            }
+            Err(error) => {
+                if transaction.rollback().await.is_err() {
+                    warn!("AUTH : échec du rollback de la rotation de mot de passe");
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn complete_password_change_in_tx(
+        transaction: &DatabaseTransaction,
+        email: &str,
+        verified_password_hash: &str,
+        new_password_hash: &str,
+    ) -> Result<Result<SessionToken, CompletePasswordChangeError>, ServerFnError> {
+        // `FOR NO KEY UPDATE` sérialise les changements d'état du compte tout en
+        // restant compatible avec le `FOR KEY SHARE` pris par les clés étrangères
+        // (`audit_logs`) d'une réinitialisation concurrente, évitant un interblocage.
+        let Some(user) = user::Entity::find()
+            .filter(user::Column::Email.eq(email))
+            .lock(LockType::NoKeyUpdate)
+            .one(transaction)
+            .await
+            .map_err(db::db_err)?
+        else {
+            return Ok(Err(CompletePasswordChangeError::InvalidTemporaryPassword));
+        };
+
+        let user = match access::prepare_login_user_with_conn(transaction, user).await? {
+            Ok(user) => user,
+            Err(message) => {
+                return Ok(Err(CompletePasswordChangeError::Forbidden(message)));
+            }
+        };
+
+        let Some(cred) = user_cred::Entity::find()
+            .filter(user_cred::Column::UserId.eq(user.id))
+            .lock_exclusive()
+            .one(transaction)
+            .await
+            .map_err(db::db_err)?
+        else {
+            return Ok(Err(CompletePasswordChangeError::InvalidTemporaryPassword));
+        };
+
+        if !cred.must_change_password || cred.password_hash.as_str() != verified_password_hash {
+            return Ok(Err(CompletePasswordChangeError::InvalidTemporaryPassword));
+        }
+
+        let updated = user_cred::Entity::update_many()
+            .col_expr(
+                user_cred::Column::PasswordHash,
+                sea_orm::sea_query::Expr::value(new_password_hash.to_string()),
+            )
+            .col_expr(
+                user_cred::Column::MustChangePassword,
+                sea_orm::sea_query::Expr::value(false),
+            )
+            .filter(user_cred::Column::Id.eq(cred.id))
+            .filter(user_cred::Column::MustChangePassword.eq(true))
+            .filter(user_cred::Column::PasswordHash.eq(verified_password_hash))
+            .exec(transaction)
+            .await
+            .map_err(db::db_err)?;
+
+        if updated.rows_affected != 1 {
+            return Ok(Err(CompletePasswordChangeError::InvalidTemporaryPassword));
+        }
+
+        session_entity::Entity::delete_many()
+            .filter(session_entity::Column::UserId.eq(user.id))
+            .exec(transaction)
+            .await
+            .map_err(db::db_err)?;
+
+        let session_token = session::create_with_conn(transaction, user.id).await?;
+
+        audit::log_activity(
+            transaction,
+            user.id,
+            "password_changed",
+            "Mot de passe défini après réinitialisation temporaire".to_string(),
+        )
+        .await?;
+        audit::log_activity(
+            transaction,
+            user.id,
+            "login",
+            "Connexion réussie".to_string(),
+        )
+        .await?;
+
+        Ok(Ok(session_token))
     }
 
     /// Change le mot de passe et révoque les autres sessions de l'utilisateur.
@@ -836,7 +1238,11 @@ pub mod credentials {
         old_password: &str,
         new_password: &str,
     ) -> Result<Result<(), String>, ServerFnError> {
-        let UserAuthTry::Success(_) = verify_with_conn(db, user_id, old_password).await? else {
+        let PasswordVerification::Success {
+            password_hash: verified_password_hash,
+            ..
+        } = verify_password_with_conn(db, user_id, old_password).await?
+        else {
             return Ok(Err("Mot de passe incorrect".to_string()));
         };
 
@@ -846,39 +1252,108 @@ pub mod credentials {
 
         let new_password_hash = create_hash(new_password).await?;
 
+        apply_password_change_with_db(
+            db,
+            user_id,
+            current_session_id,
+            &verified_password_hash,
+            &new_password_hash,
+        )
+        .await
+    }
+
+    /// Applique le changement de mot de passe dans une transaction : la ligne
+    /// `user_creds` est verrouillée `FOR UPDATE` puis le hash vérifié et le
+    /// drapeau de changement forcé sont recontrôlés avant toute mise à jour et
+    /// révocation des autres sessions.
+    pub(crate) async fn apply_password_change_with_db(
+        db: &DatabaseConnection,
+        user_id: Uuid,
+        current_session_id: Uuid,
+        verified_password_hash: &str,
+        new_password_hash: &str,
+    ) -> Result<Result<(), String>, ServerFnError> {
         let transaction = db.begin().await.map_err(db::db_err)?;
+        let outcome = apply_password_change_in_tx(
+            &transaction,
+            user_id,
+            current_session_id,
+            verified_password_hash,
+            new_password_hash,
+        )
+        .await;
+
+        match outcome {
+            Ok(Ok(())) => {
+                transaction.commit().await.map_err(db::db_err)?;
+                Ok(Ok(()))
+            }
+            Ok(Err(message)) => {
+                transaction.rollback().await.map_err(db::db_err)?;
+                Ok(Err(message))
+            }
+            Err(error) => {
+                if transaction.rollback().await.is_err() {
+                    warn!("AUTH : échec du rollback du changement de mot de passe");
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn apply_password_change_in_tx(
+        transaction: &DatabaseTransaction,
+        user_id: Uuid,
+        current_session_id: Uuid,
+        verified_password_hash: &str,
+        new_password_hash: &str,
+    ) -> Result<Result<(), String>, ServerFnError> {
+        let Some(cred) = user_cred::Entity::find()
+            .filter(user_cred::Column::UserId.eq(user_id))
+            .lock_exclusive()
+            .one(transaction)
+            .await
+            .map_err(db::db_err)?
+        else {
+            return Ok(Err(
+                "Cet utilisateur n'a aucun mot de passe enregistré. Absolument anormal".to_string(),
+            ));
+        };
+
+        if cred.must_change_password || cred.password_hash.as_str() != verified_password_hash {
+            return Ok(Err(PASSWORD_CHANGE_CONFLICT.to_string()));
+        }
 
         let result = user_cred::Entity::update_many()
             .col_expr(
                 user_cred::Column::PasswordHash,
-                sea_orm::sea_query::Expr::value(new_password_hash),
+                sea_orm::sea_query::Expr::value(new_password_hash.to_string()),
             )
-            .filter(user_cred::Column::UserId.eq(user_id))
-            .exec(&transaction)
+            .filter(user_cred::Column::Id.eq(cred.id))
+            .filter(user_cred::Column::MustChangePassword.eq(false))
+            .filter(user_cred::Column::PasswordHash.eq(verified_password_hash))
+            .exec(transaction)
             .await
             .map_err(db::db_err)?;
 
-        if result.rows_affected == 0 {
-            return Err(ServerFnError::new(
-                "Cet utilisateur n'a aucun mot de passe enregistré. Absolument anormal",
-            ));
+        if result.rows_affected != 1 {
+            return Ok(Err(PASSWORD_CHANGE_CONFLICT.to_string()));
         }
 
         session_entity::Entity::delete_many()
             .filter(session_entity::Column::UserId.eq(user_id))
             .filter(session_entity::Column::Id.ne(current_session_id))
-            .exec(&transaction)
+            .exec(transaction)
             .await
             .map_err(db::db_err)?;
 
-        transaction.commit().await.map_err(db::db_err)?;
-
-        audit::log_activity_best_effort(
+        audit::log_activity(
+            transaction,
             user_id,
             "password_changed",
             "Mot de passe modifié".to_string(),
         )
-        .await;
+        .await?;
 
         Ok(Ok(()))
     }
@@ -890,6 +1365,7 @@ mod tests {
         header::{COOKIE, HOST, ORIGIN},
         HeaderMap, HeaderValue, Method,
     };
+    use sea_orm::PaginatorTrait;
     use sea_orm::{ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, Set};
     use uuid::Uuid;
 
@@ -897,16 +1373,18 @@ mod tests {
         api::types::{UserRole, UserStatus},
         server::{
             config::OriginConfig,
-            entities::{session as session_entity, user, user_cred},
+            entities::{activity_log, session as session_entity, user, user_cred},
+            moderation::reset_password_with_db,
             test_support::TestDatabase,
         },
     };
 
     use super::{
-        account::{generate_username, validate_and_sanitize_username},
+        account::{self, generate_username, validate_and_sanitize_username},
         credentials,
         middleware::{check_origin_host, forbidden_json, is_api_path, OriginCheckError},
-        session, Argon2, PasswordHash, PasswordVerifier, SessionToken,
+        session, Argon2, CompletePasswordChangeError, PasswordHash, PasswordVerifier, SessionToken,
+        UserAuthTry,
     };
 
     fn cookie_headers(value: &str) -> HeaderMap {
@@ -935,15 +1413,20 @@ mod tests {
         Some(database)
     }
 
-    async fn seed_user(database: &TestDatabase, username: &str, password: &str) -> Uuid {
+    async fn seed_user_account(
+        database: &TestDatabase,
+        username: &str,
+        password: &str,
+        must_change_password: bool,
+    ) -> (Uuid, String) {
         let user_id = Uuid::now_v7();
+        let email = format!("test-{}@example.com", user_id.simple());
         user::ActiveModel {
             id: Set(user_id),
-            email: Set(format!("test-{}@example.com", user_id.simple())),
+            email: Set(email.clone()),
             username: Set(username.to_string()),
             member_since: Set(0),
             elo: Set(400),
-            best_elo: Set(400),
             games_played: Set(0),
             games_won: Set(0),
             role: Set(UserRole::User),
@@ -952,6 +1435,7 @@ mod tests {
             status_reason: Set(None),
             moderated_at: Set(None),
             moderated_by: Set(None),
+            ..Default::default()
         }
         .insert(&database.connection)
         .await
@@ -964,12 +1448,19 @@ mod tests {
             id: Set(Uuid::now_v7()),
             user_id: Set(user_id),
             password_hash: Set(password_hash),
+            must_change_password: Set(must_change_password),
         }
         .insert(&database.connection)
         .await
         .expect("insertion identifiants de test impossible");
 
-        user_id
+        (user_id, email)
+    }
+
+    async fn seed_user(database: &TestDatabase, username: &str, password: &str) -> Uuid {
+        seed_user_account(database, username, password, false)
+            .await
+            .0
     }
 
     async fn insert_session(database: &TestDatabase, user_id: Uuid) -> Uuid {
@@ -983,6 +1474,43 @@ mod tests {
         .await
         .expect("insertion session de test impossible");
         session_id
+    }
+
+    async fn seed_reset_actor(database: &TestDatabase) -> user::Model {
+        let (actor_id, _) =
+            seed_user_account(database, "reset-actor", "admin-password", false).await;
+        user::ActiveModel {
+            id: Set(actor_id),
+            role: Set(UserRole::Admin),
+            ..Default::default()
+        }
+        .update(&database.connection)
+        .await
+        .expect("promotion de l'acteur de test impossible");
+        user::Entity::find_by_id(actor_id)
+            .one(&database.connection)
+            .await
+            .expect("lecture de l'acteur impossible")
+            .expect("acteur introuvable")
+    }
+
+    async fn set_user_sanction(
+        database: &TestDatabase,
+        user_id: Uuid,
+        status: UserStatus,
+        suspended_until: Option<i64>,
+        status_reason: Option<&str>,
+    ) {
+        user::ActiveModel {
+            id: Set(user_id),
+            status: Set(status),
+            suspended_until: Set(suspended_until),
+            status_reason: Set(status_reason.map(str::to_string)),
+            ..Default::default()
+        }
+        .update(&database.connection)
+        .await
+        .expect("mise à jour de la sanction de test impossible");
     }
 
     #[test]
@@ -1363,6 +1891,18 @@ mod tests {
             super::UserAuthTry::WrongPassword
         ));
 
+        let logs = activity_log::Entity::find()
+            .filter(activity_log::Column::UserId.eq(user_id))
+            .all(&database.connection)
+            .await
+            .expect("lecture du journal d'activité impossible");
+        assert_eq!(
+            logs.iter()
+                .filter(|log| log.kind == "password_changed")
+                .count(),
+            1
+        );
+
         database.cleanup().await;
     }
 
@@ -1394,6 +1934,990 @@ mod tests {
         .await
         .expect("validation impossible");
         assert_eq!(sanitized, Ok("Élise Dupont".to_string()));
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn login_session_creation_uses_verified_credentials_and_rejects_stale_hash() {
+        let Some(database) = setup_database().await else {
+            return;
+        };
+        let password = "ancien-mot-de-passe";
+        let (user_id, email) = seed_user_account(&database, "login-session", password, false).await;
+
+        let account::LoginCheck::Success {
+            user_id: checked_user_id,
+            password_hash,
+        } = account::check_login_with_conn(&database.connection, &email, password)
+            .await
+            .expect("vérification de connexion impossible")
+        else {
+            panic!("connexion valide attendue");
+        };
+        assert_eq!(checked_user_id, user_id);
+
+        let token = credentials::create_login_session_with_db(
+            &database.connection,
+            user_id,
+            &password_hash,
+        )
+        .await
+        .expect("création de session impossible")
+        .expect("session attendue");
+        let stored = session_entity::Entity::find_by_id(token.0)
+            .one(&database.connection)
+            .await
+            .expect("lecture de la session impossible");
+        assert!(stored.is_some());
+
+        assert!(credentials::create_login_session_with_db(
+            &database.connection,
+            user_id,
+            "hash-d-un-autre-mot-de-passe",
+        )
+        .await
+        .expect("création de session impossible")
+        .is_none());
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn login_session_creation_rejects_credentials_verified_before_admin_reset() {
+        let Some(database) = setup_database().await else {
+            return;
+        };
+        let old_password = "ancien-mot-de-passe";
+        let (user_id, email) =
+            seed_user_account(&database, "stale-login", old_password, false).await;
+        let actor = seed_reset_actor(&database).await;
+
+        let account::LoginCheck::Success {
+            user_id: verified_user_id,
+            password_hash,
+        } = account::check_login_with_conn(&database.connection, &email, old_password)
+            .await
+            .expect("vérification initiale impossible")
+        else {
+            panic!("connexion initiale attendue");
+        };
+        assert_eq!(verified_user_id, user_id);
+
+        let issued = reset_password_with_db(&database.connection, &actor, user_id.to_string())
+            .await
+            .expect("réinitialisation impossible")
+            .expect("réinitialisation attendue");
+
+        assert!(credentials::create_login_session_with_db(
+            &database.connection,
+            user_id,
+            &password_hash,
+        )
+        .await
+        .expect("création de session impossible")
+        .is_none());
+
+        let sessions = session_entity::Entity::find()
+            .filter(session_entity::Column::UserId.eq(user_id))
+            .all(&database.connection)
+            .await
+            .expect("lecture des sessions impossible");
+        assert!(sessions.is_empty());
+        assert_eq!(
+            credentials::verify_with_conn(
+                &database.connection,
+                user_id,
+                &issued.temporary_password
+            )
+            .await
+            .expect("vérification du mot de passe temporaire impossible"),
+            UserAuthTry::PasswordChangeRequired(user_id)
+        );
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn admin_reset_and_login_race_never_leaves_session() {
+        let Some(database) = setup_database().await else {
+            return;
+        };
+        let old_password = "ancien-mot-de-passe";
+        let (user_id, email) =
+            seed_user_account(&database, "reset-login-race", old_password, false).await;
+        let actor = seed_reset_actor(&database).await;
+
+        let login = async {
+            match account::check_login_with_conn(&database.connection, &email, old_password)
+                .await
+                .expect("vérification de connexion impossible")
+            {
+                account::LoginCheck::Success {
+                    user_id,
+                    password_hash,
+                } => credentials::create_login_session_with_db(
+                    &database.connection,
+                    user_id,
+                    &password_hash,
+                )
+                .await
+                .expect("création de session impossible")
+                .is_some(),
+                _ => false,
+            }
+        };
+        let reset = reset_password_with_db(&database.connection, &actor, user_id.to_string());
+        let (session_created, reset_result) = tokio::join!(login, reset);
+        let issued = reset_result
+            .expect("réinitialisation impossible")
+            .expect("réinitialisation attendue");
+        let _ = session_created;
+
+        let sessions = session_entity::Entity::find()
+            .filter(session_entity::Column::UserId.eq(user_id))
+            .all(&database.connection)
+            .await
+            .expect("lecture des sessions impossible");
+        assert!(sessions.is_empty());
+        assert_eq!(
+            credentials::verify_with_conn(&database.connection, user_id, old_password)
+                .await
+                .expect("vérification de l'ancien mot de passe impossible"),
+            UserAuthTry::WrongPassword
+        );
+        assert_eq!(
+            credentials::verify_with_conn(
+                &database.connection,
+                user_id,
+                &issued.temporary_password
+            )
+            .await
+            .expect("vérification du mot de passe temporaire impossible"),
+            UserAuthTry::PasswordChangeRequired(user_id)
+        );
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn self_service_password_change_rejects_stale_hash_after_admin_reset() {
+        let Some(database) = setup_database().await else {
+            return;
+        };
+        let old_password = "ancien-mot-de-passe";
+        let chosen_password = "mot-de-passe-choisi";
+        let (user_id, _) = seed_user_account(&database, "stale-change", old_password, false).await;
+        let actor = seed_reset_actor(&database).await;
+        let current_session = insert_session(&database, user_id).await;
+        let other_session = insert_session(&database, user_id).await;
+        assert_ne!(current_session, other_session);
+
+        let credentials::PasswordVerification::Success {
+            password_hash: verified_hash,
+            ..
+        } = credentials::verify_password_with_conn(&database.connection, user_id, old_password)
+            .await
+            .expect("vérification initiale impossible")
+        else {
+            panic!("mot de passe initial valide attendu");
+        };
+
+        let issued = reset_password_with_db(&database.connection, &actor, user_id.to_string())
+            .await
+            .expect("réinitialisation impossible")
+            .expect("réinitialisation attendue");
+
+        let new_password_hash = credentials::create_hash(chosen_password)
+            .await
+            .expect("hachage impossible");
+        let result = credentials::apply_password_change_with_db(
+            &database.connection,
+            user_id,
+            current_session,
+            &verified_hash,
+            &new_password_hash,
+        )
+        .await
+        .expect("changement de mot de passe impossible");
+        assert_eq!(
+            result,
+            Err(credentials::PASSWORD_CHANGE_CONFLICT.to_string())
+        );
+
+        let credential = user_cred::Entity::find()
+            .filter(user_cred::Column::UserId.eq(user_id))
+            .one(&database.connection)
+            .await
+            .expect("lecture des identifiants impossible")
+            .expect("identifiants introuvables");
+        assert!(credential.must_change_password);
+        assert_ne!(credential.password_hash, new_password_hash);
+        assert_eq!(
+            credentials::verify_with_conn(&database.connection, user_id, chosen_password)
+                .await
+                .expect("vérification du mot de passe choisi impossible"),
+            UserAuthTry::WrongPassword
+        );
+        assert_eq!(
+            credentials::verify_with_conn(
+                &database.connection,
+                user_id,
+                &issued.temporary_password
+            )
+            .await
+            .expect("vérification du mot de passe temporaire impossible"),
+            UserAuthTry::PasswordChangeRequired(user_id)
+        );
+        let sessions = session_entity::Entity::find()
+            .filter(session_entity::Column::UserId.eq(user_id))
+            .all(&database.connection)
+            .await
+            .expect("lecture des sessions impossible");
+        assert!(sessions.is_empty());
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn admin_reset_and_self_service_change_race_never_bypasses_forced_rotation() {
+        let Some(database) = setup_database().await else {
+            return;
+        };
+        let old_password = "ancien-mot-de-passe";
+        let chosen_password = "mot-de-passe-choisi";
+        let (user_id, _) =
+            seed_user_account(&database, "reset-change-race", old_password, false).await;
+        let actor = seed_reset_actor(&database).await;
+        let current_session = insert_session(&database, user_id).await;
+        let _other_session = insert_session(&database, user_id).await;
+
+        let change = credentials::change_password_with_db(
+            &database.connection,
+            user_id,
+            current_session,
+            old_password,
+            chosen_password,
+        );
+        let reset = reset_password_with_db(&database.connection, &actor, user_id.to_string());
+        let (change_result, reset_result) = tokio::join!(change, reset);
+        let change_result = change_result.expect("changement de mot de passe impossible");
+        let issued = reset_result
+            .expect("réinitialisation impossible")
+            .expect("réinitialisation attendue");
+        if let Err(message) = change_result {
+            assert!(
+                message == "Mot de passe incorrect"
+                    || message == credentials::PASSWORD_CHANGE_CONFLICT
+            );
+        }
+
+        let credential = user_cred::Entity::find()
+            .filter(user_cred::Column::UserId.eq(user_id))
+            .one(&database.connection)
+            .await
+            .expect("lecture des identifiants impossible")
+            .expect("identifiants introuvables");
+        assert!(credential.must_change_password);
+        assert_eq!(
+            credentials::verify_with_conn(&database.connection, user_id, old_password)
+                .await
+                .expect("vérification de l'ancien mot de passe impossible"),
+            UserAuthTry::WrongPassword
+        );
+        assert_eq!(
+            credentials::verify_with_conn(&database.connection, user_id, chosen_password)
+                .await
+                .expect("vérification du mot de passe choisi impossible"),
+            UserAuthTry::WrongPassword
+        );
+        assert_eq!(
+            credentials::verify_with_conn(
+                &database.connection,
+                user_id,
+                &issued.temporary_password
+            )
+            .await
+            .expect("vérification du mot de passe temporaire impossible"),
+            UserAuthTry::PasswordChangeRequired(user_id)
+        );
+        let sessions = session_entity::Entity::find()
+            .filter(session_entity::Column::UserId.eq(user_id))
+            .all(&database.connection)
+            .await
+            .expect("lecture des sessions impossible");
+        assert!(sessions.is_empty());
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn temporary_password_requires_change_without_session_and_passwordless_is_rejected() {
+        let Some(database) = setup_database().await else {
+            return;
+        };
+        let temporary_password = "a".repeat(64);
+        let (user_id, email) =
+            seed_user_account(&database, "temp-user", &temporary_password, true).await;
+
+        assert_eq!(
+            account::check_login_with_conn(&database.connection, &email, &temporary_password)
+                .await
+                .expect("vérification du mot de passe temporaire impossible"),
+            account::LoginCheck::PasswordChangeRequired(user_id)
+        );
+        assert_eq!(
+            credentials::verify_with_conn(&database.connection, user_id, &temporary_password)
+                .await
+                .expect("vérification du mot de passe temporaire impossible"),
+            UserAuthTry::PasswordChangeRequired(user_id)
+        );
+        let session_count = session_entity::Entity::find()
+            .filter(session_entity::Column::UserId.eq(user_id))
+            .count(&database.connection)
+            .await
+            .expect("comptage des sessions impossible");
+        assert_eq!(session_count, 0);
+
+        // Un compte sans identifiants (ancienne réinitialisation) ne peut pas
+        // revendiquer un mot de passe : la connexion échoue.
+        user_cred::Entity::delete_many()
+            .filter(user_cred::Column::UserId.eq(user_id))
+            .exec(&database.connection)
+            .await
+            .expect("suppression des identifiants impossible");
+        assert_eq!(
+            account::check_login_with_conn(
+                &database.connection,
+                &email,
+                "nimporte-quel-mot-de-passe"
+            )
+            .await
+            .expect("vérification du compte sans mot de passe impossible"),
+            account::LoginCheck::WrongPassword
+        );
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn complete_password_change_rotates_credentials_revokes_sessions_and_logs() {
+        let Some(database) = setup_database().await else {
+            return;
+        };
+        let temporary_password = "b".repeat(64);
+        let (user_id, email) =
+            seed_user_account(&database, "rotation-user", &temporary_password, true).await;
+        let first_session = insert_session(&database, user_id).await;
+        let second_session = insert_session(&database, user_id).await;
+
+        let token = credentials::complete_password_change_with_db(
+            &database.connection,
+            &email,
+            &temporary_password,
+            "nouveau-mot-de-passe",
+        )
+        .await
+        .expect("rotation impossible")
+        .expect("le mot de passe temporaire doit être accepté");
+
+        let sessions = session_entity::Entity::find()
+            .filter(session_entity::Column::UserId.eq(user_id))
+            .all(&database.connection)
+            .await
+            .expect("lecture des sessions impossible");
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, token.0);
+        assert_ne!(sessions[0].id, first_session);
+        assert_ne!(sessions[0].id, second_session);
+
+        let credential = user_cred::Entity::find()
+            .filter(user_cred::Column::UserId.eq(user_id))
+            .one(&database.connection)
+            .await
+            .expect("lecture des identifiants impossible")
+            .expect("identifiants introuvables");
+        assert!(!credential.must_change_password);
+
+        assert_eq!(
+            credentials::verify_with_conn(&database.connection, user_id, &temporary_password)
+                .await
+                .expect("vérification de l'ancien mot de passe temporaire impossible"),
+            UserAuthTry::WrongPassword
+        );
+        assert_eq!(
+            credentials::verify_with_conn(&database.connection, user_id, "nouveau-mot-de-passe")
+                .await
+                .expect("vérification du nouveau mot de passe impossible"),
+            UserAuthTry::Success(user_id)
+        );
+
+        let logs = activity_log::Entity::find()
+            .filter(activity_log::Column::UserId.eq(user_id))
+            .all(&database.connection)
+            .await
+            .expect("lecture du journal d'activité impossible");
+        assert!(logs.iter().any(|log| log.kind == "password_changed"));
+        assert!(logs.iter().any(|log| log.kind == "login"));
+
+        let replay = credentials::complete_password_change_with_db(
+            &database.connection,
+            &email,
+            &temporary_password,
+            "encore-un-autre-mot-de-passe",
+        )
+        .await
+        .expect("nouvelle tentative impossible");
+        assert_eq!(
+            replay,
+            Err(CompletePasswordChangeError::InvalidTemporaryPassword)
+        );
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn complete_password_change_rejects_reuse_and_invalid_new_passwords() {
+        let Some(database) = setup_database().await else {
+            return;
+        };
+        let temporary_password = "c".repeat(64);
+        let (user_id, email) =
+            seed_user_account(&database, "rotation-policy", &temporary_password, true).await;
+        let existing_session = insert_session(&database, user_id).await;
+
+        assert_eq!(
+            credentials::complete_password_change_with_db(
+                &database.connection,
+                &email,
+                &temporary_password,
+                &temporary_password,
+            )
+            .await
+            .expect("rotation impossible"),
+            Err(CompletePasswordChangeError::ReuseTemporaryPassword)
+        );
+
+        assert_eq!(
+            credentials::complete_password_change_with_db(
+                &database.connection,
+                &email,
+                &temporary_password,
+                "court",
+            )
+            .await
+            .expect("rotation impossible"),
+            Err(CompletePasswordChangeError::InvalidNewPassword(
+                "Mot de passe trop court".to_string()
+            ))
+        );
+
+        assert_eq!(
+            credentials::complete_password_change_with_db(
+                &database.connection,
+                &email,
+                &temporary_password,
+                &"d".repeat(129),
+            )
+            .await
+            .expect("rotation impossible"),
+            Err(CompletePasswordChangeError::InvalidNewPassword(
+                "Mot de passe trop long".to_string()
+            ))
+        );
+
+        let credential = user_cred::Entity::find()
+            .filter(user_cred::Column::UserId.eq(user_id))
+            .one(&database.connection)
+            .await
+            .expect("lecture des identifiants impossible")
+            .expect("identifiants introuvables");
+        assert!(credential.must_change_password);
+        assert_eq!(
+            credentials::verify_with_conn(&database.connection, user_id, &temporary_password)
+                .await
+                .expect("vérification du mot de passe temporaire impossible"),
+            UserAuthTry::PasswordChangeRequired(user_id)
+        );
+        let sessions = session_entity::Entity::find()
+            .filter(session_entity::Column::UserId.eq(user_id))
+            .all(&database.connection)
+            .await
+            .expect("lecture des sessions impossible");
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, existing_session);
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn complete_password_change_is_serialized_by_row_lock() {
+        let Some(database) = setup_database().await else {
+            return;
+        };
+        let temporary_password = "e".repeat(64);
+        let (user_id, email) =
+            seed_user_account(&database, "rotation-concurrent", &temporary_password, true).await;
+
+        let first = credentials::complete_password_change_with_db(
+            &database.connection,
+            &email,
+            &temporary_password,
+            "premier-nouveau-mot-de-passe",
+        );
+        let second = credentials::complete_password_change_with_db(
+            &database.connection,
+            &email,
+            &temporary_password,
+            "second-nouveau-mot-de-passe",
+        );
+        let (first, second) = tokio::join!(first, second);
+        let outcomes = [
+            first.expect("première rotation impossible"),
+            second.expect("seconde rotation impossible"),
+        ];
+
+        assert_eq!(outcomes.iter().filter(|outcome| outcome.is_ok()).count(), 1);
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|outcome| matches!(
+                    outcome,
+                    Err(CompletePasswordChangeError::InvalidTemporaryPassword)
+                ))
+                .count(),
+            1
+        );
+
+        let sessions = session_entity::Entity::find()
+            .filter(session_entity::Column::UserId.eq(user_id))
+            .all(&database.connection)
+            .await
+            .expect("lecture des sessions impossible");
+        assert_eq!(sessions.len(), 1);
+
+        let logs = activity_log::Entity::find()
+            .filter(activity_log::Column::UserId.eq(user_id))
+            .all(&database.connection)
+            .await
+            .expect("lecture du journal d'activité impossible");
+        assert_eq!(
+            logs.iter()
+                .filter(|log| log.kind == "password_changed")
+                .count(),
+            1
+        );
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn complete_password_change_rejects_wrong_temporary_password() {
+        let Some(database) = setup_database().await else {
+            return;
+        };
+        let temporary_password = "f".repeat(64);
+        let (user_id, email) =
+            seed_user_account(&database, "rotation-wrong-temp", &temporary_password, true).await;
+        let existing_session = insert_session(&database, user_id).await;
+
+        let outcome = credentials::complete_password_change_with_db(
+            &database.connection,
+            &email,
+            &"0".repeat(64),
+            "nouveau-mot-de-passe",
+        )
+        .await
+        .expect("rotation impossible");
+        assert_eq!(
+            outcome,
+            Err(CompletePasswordChangeError::InvalidTemporaryPassword)
+        );
+
+        let credential = user_cred::Entity::find()
+            .filter(user_cred::Column::UserId.eq(user_id))
+            .one(&database.connection)
+            .await
+            .expect("lecture des identifiants impossible")
+            .expect("identifiants introuvables");
+        assert!(credential.must_change_password);
+        assert_eq!(
+            credentials::verify_with_conn(&database.connection, user_id, &temporary_password)
+                .await
+                .expect("vérification du mot de passe temporaire impossible"),
+            UserAuthTry::PasswordChangeRequired(user_id)
+        );
+        assert_eq!(
+            credentials::verify_with_conn(&database.connection, user_id, "nouveau-mot-de-passe")
+                .await
+                .expect("vérification du nouveau mot de passe impossible"),
+            UserAuthTry::WrongPassword
+        );
+        let sessions = session_entity::Entity::find()
+            .filter(session_entity::Column::UserId.eq(user_id))
+            .all(&database.connection)
+            .await
+            .expect("lecture des sessions impossible");
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, existing_session);
+        let logs = activity_log::Entity::find()
+            .filter(activity_log::Column::UserId.eq(user_id))
+            .all(&database.connection)
+            .await
+            .expect("lecture du journal d'activité impossible");
+        assert!(logs.is_empty());
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn complete_password_change_forbids_banned_and_suspended_accounts() {
+        let Some(database) = setup_database().await else {
+            return;
+        };
+        let cases = [
+            ("rotation-banned", UserStatus::Banned, None, "banni", 1u8),
+            (
+                "rotation-active-suspension",
+                UserStatus::Suspended,
+                Some(4_000_000_000),
+                "suspendu",
+                2u8,
+            ),
+            (
+                "rotation-indefinite-suspension",
+                UserStatus::Suspended,
+                None,
+                "suspendu",
+                3u8,
+            ),
+        ];
+
+        for (username, status, suspended_until, expected_fragment, seed) in cases {
+            let temporary_password = seed.to_string().repeat(64);
+            let (user_id, email) =
+                seed_user_account(&database, username, &temporary_password, true).await;
+            let existing_session = insert_session(&database, user_id).await;
+            set_user_sanction(
+                &database,
+                user_id,
+                status,
+                suspended_until,
+                Some("motif de test"),
+            )
+            .await;
+
+            let outcome = credentials::complete_password_change_with_db(
+                &database.connection,
+                &email,
+                &temporary_password,
+                "nouveau-mot-de-passe",
+            )
+            .await
+            .expect("rotation impossible");
+            match outcome {
+                Err(CompletePasswordChangeError::Forbidden(message)) => {
+                    assert!(
+                        message.contains(expected_fragment),
+                        "message de refus inattendu : {message}"
+                    );
+                }
+                other => panic!("refus attendu, obtenu : {other:?}"),
+            }
+
+            let credential = user_cred::Entity::find()
+                .filter(user_cred::Column::UserId.eq(user_id))
+                .one(&database.connection)
+                .await
+                .expect("lecture des identifiants impossible")
+                .expect("identifiants introuvables");
+            assert!(credential.must_change_password);
+            assert_eq!(
+                credentials::verify_with_conn(&database.connection, user_id, &temporary_password)
+                    .await
+                    .expect("vérification du mot de passe temporaire impossible"),
+                UserAuthTry::PasswordChangeRequired(user_id)
+            );
+            let sessions = session_entity::Entity::find()
+                .filter(session_entity::Column::UserId.eq(user_id))
+                .all(&database.connection)
+                .await
+                .expect("lecture des sessions impossible");
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions[0].id, existing_session);
+            let logs = activity_log::Entity::find()
+                .filter(activity_log::Column::UserId.eq(user_id))
+                .all(&database.connection)
+                .await
+                .expect("lecture du journal d'activité impossible");
+            assert!(logs.is_empty());
+        }
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn complete_password_change_reactivates_expired_suspension() {
+        let Some(database) = setup_database().await else {
+            return;
+        };
+        let temporary_password = "4".repeat(64);
+        let (user_id, email) = seed_user_account(
+            &database,
+            "rotation-expired-suspension",
+            &temporary_password,
+            true,
+        )
+        .await;
+        set_user_sanction(
+            &database,
+            user_id,
+            UserStatus::Suspended,
+            Some(1),
+            Some("suspension expirée"),
+        )
+        .await;
+        insert_session(&database, user_id).await;
+
+        let token = credentials::complete_password_change_with_db(
+            &database.connection,
+            &email,
+            &temporary_password,
+            "nouveau-mot-de-passe",
+        )
+        .await
+        .expect("rotation impossible")
+        .expect("la suspension expirée doit être réactivée");
+
+        let user = user::Entity::find_by_id(user_id)
+            .one(&database.connection)
+            .await
+            .expect("lecture utilisateur impossible")
+            .expect("utilisateur introuvable");
+        assert_eq!(user.status, UserStatus::Active);
+        assert_eq!(user.suspended_until, None);
+        assert_eq!(user.status_reason, None);
+
+        let credential = user_cred::Entity::find()
+            .filter(user_cred::Column::UserId.eq(user_id))
+            .one(&database.connection)
+            .await
+            .expect("lecture des identifiants impossible")
+            .expect("identifiants introuvables");
+        assert!(!credential.must_change_password);
+        assert_eq!(
+            credentials::verify_with_conn(&database.connection, user_id, "nouveau-mot-de-passe")
+                .await
+                .expect("vérification du nouveau mot de passe impossible"),
+            UserAuthTry::Success(user_id)
+        );
+        let sessions = session_entity::Entity::find()
+            .filter(session_entity::Column::UserId.eq(user_id))
+            .all(&database.connection)
+            .await
+            .expect("lecture des sessions impossible");
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, token.0);
+        let logs = activity_log::Entity::find()
+            .filter(activity_log::Column::UserId.eq(user_id))
+            .all(&database.connection)
+            .await
+            .expect("lecture du journal d'activité impossible");
+        assert!(logs.iter().any(|log| log.kind == "password_changed"));
+        assert!(logs.iter().any(|log| log.kind == "login"));
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn admin_reset_and_completion_race_never_accepts_stale_temporary_password() {
+        let Some(database) = setup_database().await else {
+            return;
+        };
+        let temporary_password = "5".repeat(64);
+        let chosen_password = "nouveau-mot-de-passe";
+        let (user_id, email) = seed_user_account(
+            &database,
+            "reset-completion-race",
+            &temporary_password,
+            true,
+        )
+        .await;
+        let actor = seed_reset_actor(&database).await;
+
+        let complete = credentials::complete_password_change_with_db(
+            &database.connection,
+            &email,
+            &temporary_password,
+            chosen_password,
+        );
+        let reset = reset_password_with_db(&database.connection, &actor, user_id.to_string());
+        let (complete_result, reset_result) = tokio::join!(complete, reset);
+        let complete_result = complete_result.expect("rotation impossible");
+        let issued = reset_result
+            .expect("réinitialisation impossible")
+            .expect("réinitialisation attendue");
+
+        match complete_result {
+            Ok(token) => {
+                let stored_session = session_entity::Entity::find_by_id(token.0)
+                    .one(&database.connection)
+                    .await
+                    .expect("lecture de la session impossible");
+                assert!(
+                    stored_session.is_none(),
+                    "la session de la rotation doit être révoquée par le reset"
+                );
+            }
+            Err(error) => {
+                assert_eq!(error, CompletePasswordChangeError::InvalidTemporaryPassword);
+            }
+        }
+
+        let credential = user_cred::Entity::find()
+            .filter(user_cred::Column::UserId.eq(user_id))
+            .one(&database.connection)
+            .await
+            .expect("lecture des identifiants impossible")
+            .expect("identifiants introuvables");
+        assert!(credential.must_change_password);
+        assert_eq!(
+            credentials::verify_with_conn(&database.connection, user_id, &temporary_password)
+                .await
+                .expect("vérification de l'ancien mot de passe temporaire impossible"),
+            UserAuthTry::WrongPassword
+        );
+        assert_eq!(
+            credentials::verify_with_conn(&database.connection, user_id, chosen_password)
+                .await
+                .expect("vérification du mot de passe choisi impossible"),
+            UserAuthTry::WrongPassword
+        );
+        assert_eq!(
+            credentials::verify_with_conn(
+                &database.connection,
+                user_id,
+                &issued.temporary_password
+            )
+            .await
+            .expect("vérification du nouveau mot de passe temporaire impossible"),
+            UserAuthTry::PasswordChangeRequired(user_id)
+        );
+        let sessions = session_entity::Entity::find()
+            .filter(session_entity::Column::UserId.eq(user_id))
+            .all(&database.connection)
+            .await
+            .expect("lecture des sessions impossible");
+        assert!(sessions.is_empty());
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn completion_lock_is_compatible_with_concurrent_reset_audit_fk() {
+        use sea_orm::{DbBackend, Statement, TransactionTrait};
+
+        let Some(database) = setup_database().await else {
+            return;
+        };
+        let temporary_password = "6".repeat(64);
+        let (user_id, email) = seed_user_account(
+            &database,
+            "reset-completion-lock-order",
+            &temporary_password,
+            true,
+        )
+        .await;
+        let actor = seed_reset_actor(&database).await;
+        let replacement_hash = credentials::create_hash("mot-de-passe-reinitialise")
+            .await
+            .expect("hachage impossible");
+
+        // Reproduit l'ordre d'une réinitialisation concurrente : elle verrouille
+        // d'abord `user_creds`, puis insère son audit (clé étrangère vers `users`
+        // => `FOR KEY SHARE`).
+        let reset_transaction = database
+            .connection
+            .begin()
+            .await
+            .expect("transaction de reset impossible");
+        reset_transaction
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "UPDATE user_creds SET password_hash = $1, must_change_password = TRUE WHERE user_id = $2",
+                [replacement_hash.into(), user_id.into()],
+            ))
+            .await
+            .expect("verrouillage des identifiants impossible");
+
+        let completion_db = database.connection.clone();
+        let completion_email = email.clone();
+        let completion_temporary_password = temporary_password.clone();
+        let completion = tokio::spawn(async move {
+            credentials::complete_password_change_with_db(
+                &completion_db,
+                &completion_email,
+                &completion_temporary_password,
+                "nouveau-mot-de-passe",
+            )
+            .await
+        });
+
+        let mut waiting_on_credentials = false;
+        for _ in 0..600 {
+            let row = reset_transaction
+                .query_one_raw(Statement::from_string(
+                    DbBackend::Postgres,
+                    r#"
+                    SELECT EXISTS (
+                        SELECT 1
+                        FROM pg_locks
+                        WHERE locktype = 'transactionid'
+                          AND NOT granted
+                          AND transactionid = pg_current_xact_id()::text::xid
+                    ) AS waiting
+                    "#,
+                ))
+                .await
+                .expect("lecture des verrous impossible")
+                .expect("une ligne attendue");
+            waiting_on_credentials = row.try_get::<bool>("", "waiting").expect("booléen attendu");
+            if waiting_on_credentials {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            waiting_on_credentials,
+            "la rotation doit attendre le verrou user_creds"
+        );
+
+        // Avec `FOR UPDATE` sur `users`, cette insertion bloquerait en attendant
+        // `FOR KEY SHARE` et provoquerait un interblocage avec la rotation.
+        crate::server::audit::record_audit(
+            &reset_transaction,
+            &actor,
+            "reset_password",
+            Some(user_id),
+            Some("reset-completion-lock-order".to_string()),
+            None,
+            "Réinitialisation concurrente".to_string(),
+        )
+        .await
+        .expect("l'audit de réinitialisation ne doit pas être bloqué");
+        reset_transaction
+            .commit()
+            .await
+            .expect("validation du reset impossible");
+
+        let outcome = completion
+            .await
+            .expect("tâche de rotation impossible")
+            .expect("rotation impossible");
+        assert_eq!(
+            outcome,
+            Err(CompletePasswordChangeError::InvalidTemporaryPassword)
+        );
 
         database.cleanup().await;
     }
