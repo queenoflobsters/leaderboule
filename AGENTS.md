@@ -35,20 +35,20 @@ dx build --web --release
 ```
 
 - `cargo fmt --all` is clean and enforced: CI and the local verification checklist run `cargo fmt --all -- --check`. Format all Rust code with rustfmt.
-- `cargo test --no-default-features --features server` runs the pure unit tests plus the `TEST_DATABASE_URL`-gated PostgreSQL smoke test; DB tests skip cleanly when it is unset and fail if `REQUIRE_DB_TESTS` is set without `TEST_DATABASE_URL` (CI DB job). Shared test-only helpers live in `src/server/test_support.rs` and use isolated schemas, never the global `DB` `OnceCell`.
+- `cargo test --no-default-features --features server` runs the pure unit tests, subprocess startup tests in `tests/` (missing `DATABASE_URL` and unreachable DB run unconditionally; startup success and bootstrap failure are `TEST_DATABASE_URL`-gated), plus the `TEST_DATABASE_URL`-gated PostgreSQL smoke test; DB tests skip cleanly when it is unset and fail if `REQUIRE_DB_TESTS` is set without `TEST_DATABASE_URL` (CI DB job). Shared test-only helpers live in `src/server/test_support.rs` and use isolated schemas, never the global `DB` `OnceCell`; `tests/` startup tests spawn the binary against an isolated throwaway database and a temp cwd without `.env`.
 - Unknown-email login calls the real Helloasso API. For local auth tests, seed users directly in PostgreSQL instead.
 
 ## Database
 
-- `DATABASE_URL` must be a full `postgres://user:password@host:port/database` URL.
+- `DATABASE_URL` must be a full `postgres://user:password@host:port/database` URL; it is required and validated at eager startup (no hardcoded fallback).
 - Schema lives in `src/init.sql`; it is embedded with `include_str!` in `server/db.rs` and executed only when the `users` table is absent.
 - There is no migration system: the database is created from scratch, and restarting the app does not replay `init.sql`.
-- The connection and schema bootstrap are lazy: `server/db.rs::get()` runs on the first DB access, not at server boot.
+- Startup is eager and fail-fast: `src/main.rs::run_server_startup()` validates config and calls `db::init()` (connect, schema bootstrap, admin sync) before building the router, exiting non-zero on failure. `server/db.rs::get()` is a non-lazy `Result` lookup that never triggers bootstrap or panics.
 - Editing `src/init.sql` does **not** update an existing database. For dev, reset the Postgres volume (for example `docker compose down -v`).
 - `games_lost` and `win_ratio` are PostgreSQL generated columns; `best_elo` is maintained by a trigger. Do not write those columns through SeaORM.
 - Moderation adds `users.role` / `users.status` and the `activity_logs` / `audit_logs` tables. `UserRole` and `UserStatus` are shared enums mapped to text columns by SeaORM.
 - `ADMIN_EMAILS` is a comma-separated list of emails that are always admin (case-insensitive). They are synced to `role = 'admin'` at DB init and on login, and the moderation code refuses to demote or sanction them.
-- Helloasso reads `HELLOASSO_CLIENT_ID`, `HELLOASSO_CLIENT_SECRET`, `HELLOASSO_SLUG`, and `HELLOASSO_FORM_SLUG` with `unwrap()`; missing values panic on the first Helloasso login. The compose files currently forward only the client id/secret, so add the two slug variables when testing containerized login.
+- Helloasso reads `HELLOASSO_CLIENT_ID`, `HELLOASSO_CLIENT_SECRET`, `HELLOASSO_SLUG`, and `HELLOASSO_FORM_SLUG` through fallible startup config (`server/config.rs`); missing/invalid values only log a startup warning (no secret values) and make unknown-email login return a user-safe 503, never panic. Both compose files forward all four variables, and `.env.example` lists the dev/prod variables.
 
 ## Frontend / CSS
 

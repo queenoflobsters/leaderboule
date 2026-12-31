@@ -137,7 +137,7 @@ pub async fn ensure_env_admin_role(user: user::Model) -> Result<user::Model, Ser
             status_reason: Set(None),
             ..Default::default()
         }
-        .update(db::get().await)
+        .update(db::get().await?)
         .await
         .map_err(db::db_err)
     } else {
@@ -164,7 +164,7 @@ pub async fn refresh_sanction_state(
                     status_reason: Set(None),
                     ..Default::default()
                 }
-                .update(db::get().await)
+                .update(db::get().await?)
                 .await
                 .map_err(db::db_err)?;
                 Ok(Some(updated))

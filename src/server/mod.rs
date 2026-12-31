@@ -7,6 +7,9 @@ pub mod audit;
 /// Sous-système d'authentification
 pub mod auth;
 
+/// Configuration serveur chargée au démarrage
+pub mod config;
+
 /// Sous-système de communication avec la base de donnée
 pub mod db;
 

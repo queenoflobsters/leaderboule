@@ -15,17 +15,25 @@ DATABASE_URL="postgres://leaderboule:leaderboule@127.0.0.1:5432/leaderboule"
 POSTGRES_USER="leaderboule"
 POSTGRES_PASSWORD="leaderboule"
 POSTGRES_DB="leaderboule"
-# Pour l'intégration avec Helloasso
+# Pour l'intégration avec Helloasso (remplacez le placeholder par le slug du
+# formulaire d'adhésion en cours, visible dans l'URL Helloasso)
 HELLOASSO_CLIENT_ID="..."
 HELLOASSO_CLIENT_SECRET="..."
 HELLOASSO_SLUG="petanqu-insa-club"
-HELLOASSO_FORM_SLUG="adhesion-2025-2026-petanqu-insa-club"
+HELLOASSO_FORM_SLUG="<slug-du-formulaire-adhesion>"
 # Emails séparés par des virgules, toujours administrateurs
 ADMIN_EMAILS="admin1@example.com,admin2@example.com"
 ```
 
-Le schéma est créé automatiquement au premier accès à la base
-(voir `src/init.sql` et `src/server/db.rs`).
+Un modèle complet est disponible dans `.env.example`.
+
+Le schéma est créé automatiquement au démarrage du serveur
+(voir `src/init.sql` et `src/server/db.rs`). `DATABASE_URL` est obligatoire :
+si elle manque ou si PostgreSQL est injoignable, le serveur s'arrête avec un
+message clair avant de servir la moindre requête. Les variables Helloasso sont
+optionnelles au démarrage : si elles manquent, un avertissement est journalisé
+et la connexion d'un email inconnu échoue proprement (503) sans faire planter
+le serveur.
 
 Les emails listés dans `ADMIN_EMAILS` sont forcés au rôle `admin` : ils ne
 peuvent pas être rétrogradés depuis l'interface, même par un autre
@@ -38,7 +46,7 @@ cette variable.
 - Installe [Docker](https://docs.docker.com/engine/install/) ou Podman
 - Installe [Dioxus](https://dioxuslabs.com/learn/0.7/getting_started/)
 
-- Lance PostgreSQL :
+- Copie `.env.example` vers `.env` (Docker Compose exige `POSTGRES_PASSWORD`), puis lance PostgreSQL :
 ```bash
 docker compose up -d postgres
 # ou, avec Podman

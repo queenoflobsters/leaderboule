@@ -67,7 +67,11 @@ pub async fn log_activity<C: ConnectionTrait>(
 /// Variante « best effort » : une panne du journal ne doit pas bloquer une
 /// connexion ou l'enregistrement d'une partie.
 pub async fn log_activity_best_effort(user_id: Uuid, kind: &str, description: String) {
-    if let Err(error) = log_activity(db::get().await, user_id, kind, description).await {
+    let result = match db::get().await {
+        Ok(db) => log_activity(db, user_id, kind, description).await,
+        Err(error) => Err(error),
+    };
+    if let Err(error) = result {
         tracing::warn!("Impossible d'écrire dans le journal d'activité : {error}");
     }
 }

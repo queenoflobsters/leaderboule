@@ -9,27 +9,122 @@
 //     Donc ils sont rafraichis en même temps en fait
 // VOILÀ
 
-use dioxus::prelude::*;
-use serde::Deserialize;
+use dioxus::{
+    fullstack::encoding::{Encoding, JsonEncoding},
+    logger::tracing,
+    prelude::*,
+    server::axum::body::Bytes,
+};
+use serde::{de::DeserializeOwned, Deserialize};
 use std::{
+    fmt,
     sync::{Arc, OnceLock},
     time::Duration,
 };
-use tokio::{sync::RwLock, time::Instant};
+use tokio::{
+    sync::{Mutex, RwLock},
+    time::Instant,
+};
+
+use crate::server::config::{self, HelloassoConfig};
 
 const HELLOASSO_OAUTH_TOKEN_URL: &str = "https://api.helloasso.com/oauth2/token";
 const HELLOASSO_API_URL: &str = "https://api.helloasso.com/v5";
-static HELLOASSO_CLIENT: OnceLock<HelloassoClient> = OnceLock::new();
+const MAX_HELLOASSO_RESPONSE_BYTES: u64 = 1024 * 1024;
+const MAX_TOKEN_LIFETIME_SECS: u64 = 24 * 60 * 60;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Initialise la connexion Helloasso
-pub fn get() -> &'static HelloassoClient {
-    HELLOASSO_CLIENT.get_or_init(|| {
-        let client_id = std::env::var("HELLOASSO_CLIENT_ID").unwrap();
-        let client_secret = std::env::var("HELLOASSO_CLIENT_SECRET").unwrap();
-        let asso_slug = std::env::var("HELLOASSO_SLUG").unwrap();
-        let asso_form_slug = std::env::var("HELLOASSO_FORM_SLUG").unwrap();
-        HelloassoClient::new(client_id, client_secret, asso_slug, asso_form_slug)
-    })
+static HELLOASSO_CLIENT: OnceLock<Result<HelloassoClient, HelloassoError>> = OnceLock::new();
+
+/// Erreur Helloasso sans détail sensible (ni URL, ni e-mail, ni secret).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HelloassoError {
+    NotConfigured,
+    ClientBuild,
+    Request(&'static str),
+    HttpStatus(u16),
+    ResponseTooLarge,
+    InvalidResponse,
+}
+
+impl fmt::Display for HelloassoError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HelloassoError::NotConfigured => write!(f, "configuration Helloasso absente"),
+            HelloassoError::ClientBuild => write!(f, "client HTTP indisponible"),
+            HelloassoError::Request(reason) => write!(f, "requête impossible ({reason})"),
+            HelloassoError::HttpStatus(status) => write!(f, "statut HTTP {status}"),
+            HelloassoError::ResponseTooLarge => write!(f, "réponse trop volumineuse"),
+            HelloassoError::InvalidResponse => write!(f, "réponse invalide"),
+        }
+    }
+}
+
+fn service_unavailable() -> ServerFnError {
+    ServerFnError::ServerError {
+        message: "Le service Helloasso est temporairement indisponible. Réessayez plus tard."
+            .to_string(),
+        code: 503,
+        details: None,
+    }
+}
+
+fn request_error_label(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        "délai dépassé"
+    } else if error.is_connect() {
+        "connexion impossible"
+    } else if error.is_decode() {
+        "décodage impossible"
+    } else {
+        "erreur réseau"
+    }
+}
+
+async fn parse_json_response<T: DeserializeOwned>(
+    response: reqwest::Response,
+) -> Result<T, HelloassoError> {
+    let status = response.status();
+    let mut response = response
+        .error_for_status()
+        .map_err(|_| HelloassoError::HttpStatus(status.as_u16()))?;
+    if let Some(length) = response.content_length() {
+        if length > MAX_HELLOASSO_RESPONSE_BYTES {
+            return Err(HelloassoError::ResponseTooLarge);
+        }
+    }
+
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| HelloassoError::Request(request_error_label(&error)))?
+    {
+        if body.len() as u64 + chunk.len() as u64 > MAX_HELLOASSO_RESPONSE_BYTES {
+            return Err(HelloassoError::ResponseTooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    JsonEncoding::decode::<T>(Bytes::from(body)).ok_or(HelloassoError::InvalidResponse)
+}
+
+/// Retourne le client Helloasso configuré au démarrage.
+pub fn get() -> Result<&'static HelloassoClient, ServerFnError> {
+    let config = config::helloasso().ok_or_else(|| {
+        warn!("Helloasso indisponible : {}", HelloassoError::NotConfigured);
+        service_unavailable()
+    })?;
+    match HELLOASSO_CLIENT
+        .get_or_init(|| HelloassoClient::new(config).map_err(|_| HelloassoError::ClientBuild))
+    {
+        Ok(client) => Ok(client),
+        Err(error) => Err({
+            warn!("Helloasso indisponible : {error}");
+            service_unavailable()
+        }),
+    }
 }
 
 /// Communication avec l'API Helloasso
@@ -57,141 +152,199 @@ pub struct HelloassoClient {
     client_secret: String,
     asso_slug: String,
     asso_form_slug: String,
+    token_url: String,
+    api_base_url: String,
     tokens: Arc<RwLock<Option<HelloassoTokens>>>,
+    refresh_lock: Arc<Mutex<()>>,
 }
 
 /// Retourne les information d'un utilisateur si il est présent dans la base de donnée
 pub async fn get_adherent(email: &str) -> Result<Option<PayerInfo>, ServerFnError> {
     // TODO for faster login time, implement a helloasso hook to listen to new memberships
     // store them in a new database table a create a new account for them at every adhesion
-    let access_token = get()
-        .get_access_token()
-        .await
-        .map_err(|e| ServerFnError::new(e.to_string()))?;
-
-    debug!("HA : requesting payers list from Helloasso");
-
-    let response = get()
-        .client
-        .get(get().get_api_url())
-        .bearer_auth(access_token)
-        .query(&[
-            ("userSearchKey", email),
-            ("withDetails", "false"),
-            ("itemStates", "Processed"),
-        ])
-        .send()
-        .await
-        .map_err(|e| ServerFnError::new(e.to_string()))?
-        .json::<HelloassoResponse>()
-        .await
-        .map_err(|e| ServerFnError::new(e.to_string()))?;
-
-    debug!("HA : response : {:?}", response);
-    let agg = response.aggregate_payers(email);
-    debug!("HA : aggregate_payers : {:?}", agg);
-    Ok(agg)
+    get()?.get_adherent(email).await
 }
 
 impl HelloassoClient {
-    fn new(
-        client_id: String,
-        client_secret: String,
-        asso_slug: String,
-        asso_form_slug: String,
-    ) -> Self {
-        Self {
-            client: reqwest::Client::new(),
-            client_id,
-            client_secret,
-            asso_slug,
-            asso_form_slug,
-            tokens: Arc::new(RwLock::new(None)),
+    async fn get_adherent(&self, email: &str) -> Result<Option<PayerInfo>, ServerFnError> {
+        let access_token = self.get_access_token().await.map_err(|error| {
+            tracing::warn!("Helloasso : impossible d'obtenir un jeton d'accès ({error})");
+            service_unavailable()
+        })?;
+
+        debug!("HA : requesting payers list from Helloasso");
+
+        let response = self
+            .client
+            .get(self.get_api_url())
+            .bearer_auth(&access_token)
+            .query(&[
+                ("userSearchKey", email),
+                ("withDetails", "false"),
+                ("itemStates", "Processed"),
+            ])
+            .send()
+            .await
+            .map_err(|error| {
+                let error = HelloassoError::Request(request_error_label(&error));
+                tracing::warn!(
+                    "Helloasso : échec de la requête de la liste des adhérents ({error})"
+                );
+                service_unavailable()
+            })?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            self.invalidate_access_token(&access_token).await;
+            tracing::warn!("Helloasso : jeton d'accès refusé par l'API (401)");
+            return Err(service_unavailable());
         }
+        let response: HelloassoResponse = parse_json_response(response).await.map_err(|error| {
+            tracing::warn!("Helloasso : réponse de la liste des adhérents invalide ({error})");
+            service_unavailable()
+        })?;
+
+        Ok(response.aggregate_payers(email))
+    }
+
+    fn new(config: &HelloassoConfig) -> Result<Self, reqwest::Error> {
+        let client = reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
+            .build()?;
+
+        Ok(Self {
+            client,
+            client_id: config.client_id.clone(),
+            client_secret: config.client_secret.clone(),
+            asso_slug: config.asso_slug.clone(),
+            asso_form_slug: config.form_slug.clone(),
+            token_url: HELLOASSO_OAUTH_TOKEN_URL.to_string(),
+            api_base_url: HELLOASSO_API_URL.to_string(),
+            tokens: Arc::new(RwLock::new(None)),
+            refresh_lock: Arc::new(Mutex::new(())),
+        })
     }
 
     fn get_api_url(&self) -> String {
         format!(
             "{}/organizations/{}/forms/Membership/{}/items",
-            HELLOASSO_API_URL, self.asso_slug, self.asso_form_slug
+            self.api_base_url, self.asso_slug, self.asso_form_slug
         )
     }
 
-    /// Retourne le token d'accès à l'API
-    async fn get_access_token(&self) -> Result<String, reqwest::Error> {
+    async fn invalidate_access_token(&self, rejected_access_token: &str) {
+        let mut tokens = self.tokens.write().await;
+        if tokens
+            .as_ref()
+            .is_some_and(|tokens| tokens.access_token == rejected_access_token)
+        {
+            *tokens = None;
+        }
+    }
+
+    /// Retourne le token d'accès à l'API.
+    ///
+    /// Le rafraîchissement est sérialisé par `refresh_lock` : le
+    /// `refresh_token` tourne à chaque rafraîchissement et deux requêtes
+    /// concurrentes ne doivent jamais l'utiliser en parallèle.
+    async fn get_access_token(&self) -> Result<String, HelloassoError> {
         debug!("HA : trying to read access_token");
 
-        // added time for security
-        let expire_instant = Instant::now() + Duration::from_secs(60);
-
-        let token_read_guard = self.tokens.write().await.clone();
-
-        match token_read_guard {
-            Some(ref tokens) if tokens.expires_at > expire_instant => {
-                debug!("HA : found access_token, returning");
-                Ok(tokens.access_token.clone())
-            }
-            Some(ref tokens) => {
-                debug!("HA : access_token expired, requesting token refresh");
-                self.request_token_refresh(tokens).await
-            }
-            None => {
-                debug!("HA : no access_token, requesting full access_token and refresh_token");
-                self.request_access_token().await
+        {
+            let tokens = self.tokens.read().await;
+            if let Some(tokens) = tokens.as_ref() {
+                if tokens.expires_at > Instant::now() + Duration::from_secs(60) {
+                    debug!("HA : found access_token, returning");
+                    return Ok(tokens.access_token.clone());
+                }
             }
         }
+
+        let _refresh_guard = self.refresh_lock.lock().await;
+
+        // Un autre appel a pu rafraîchir pendant l'attente du verrou.
+        let refresh_token = {
+            let tokens = self.tokens.read().await;
+            match tokens.as_ref() {
+                Some(tokens) if tokens.expires_at > Instant::now() + Duration::from_secs(60) => {
+                    debug!("HA : access_token déjà rafraîchi par une autre requête");
+                    return Ok(tokens.access_token.clone());
+                }
+                Some(tokens) => {
+                    debug!("HA : access_token expired, requesting token refresh");
+                    Some(tokens.refresh_token.clone())
+                }
+                None => {
+                    debug!("HA : no access_token, requesting full access_token and refresh_token");
+                    None
+                }
+            }
+        };
+
+        let response = match refresh_token {
+            Some(refresh_token) => match self.request_token_refresh(&refresh_token).await {
+                Ok(response) => response,
+                Err(error) => {
+                    tracing::warn!(
+                        "Helloasso : échec du rafraîchissement des jetons ({error}), nouvelle demande d'un jeton"
+                    );
+                    *self.tokens.write().await = None;
+                    self.request_access_token().await?
+                }
+            },
+            None => self.request_access_token().await?,
+        };
+        let access_token = response.access_token.clone();
+        let expires_at =
+            Instant::now() + Duration::from_secs(response.expires_in.min(MAX_TOKEN_LIFETIME_SECS));
+
+        let mut tokens = self.tokens.write().await;
+        *tokens = Some(HelloassoTokens {
+            access_token: response.access_token,
+            refresh_token: response.refresh_token,
+            expires_at,
+        });
+
+        Ok(access_token)
     }
 
     /// Fais une requête pour rafraîchir les tokens
     async fn request_token_refresh(
         &self,
-        tokens: &HelloassoTokens,
-    ) -> Result<String, reqwest::Error> {
-        let res = self
+        refresh_token: &str,
+    ) -> Result<TokenResponse, HelloassoError> {
+        let response = self
             .client
-            .post(HELLOASSO_OAUTH_TOKEN_URL)
+            .post(&self.token_url)
             .form(&[
                 ("grant_type", "refresh_token"),
-                ("refresh_token", &tokens.refresh_token),
+                ("refresh_token", refresh_token),
             ])
             .send()
-            .await?
-            .json::<TokenResponse>()
-            .await?;
+            .await
+            .map_err(|error| HelloassoError::Request(request_error_label(&error)))?;
 
-        let mut token_write_guard = self.tokens.write().await;
-        *token_write_guard = Some(HelloassoTokens {
-            access_token: res.access_token.clone(),
-            refresh_token: res.refresh_token,
-            expires_at: Instant::now() + Duration::from_secs(res.expires_in),
-        });
+        let response: TokenResponse = parse_json_response(response).await?;
         debug!("HA : successfully refreshed tokens");
-        Ok(res.access_token)
+        Ok(response)
     }
 
     /// Fais une requête pour le token d'accès
-    async fn request_access_token(&self) -> Result<String, reqwest::Error> {
-        let res = self
+    async fn request_access_token(&self) -> Result<TokenResponse, HelloassoError> {
+        let response = self
             .client
-            .post(HELLOASSO_OAUTH_TOKEN_URL)
+            .post(&self.token_url)
             .form(&[
                 ("grant_type", "client_credentials"),
                 ("client_id", &self.client_id),
                 ("client_secret", &self.client_secret),
             ])
             .send()
-            .await?
-            .json::<TokenResponse>()
-            .await?;
+            .await
+            .map_err(|error| HelloassoError::Request(request_error_label(&error)))?;
 
-        let mut token_write_guard = self.tokens.write().await;
-        *token_write_guard = Some(HelloassoTokens {
-            access_token: res.access_token.clone(),
-            refresh_token: res.refresh_token,
-            expires_at: Instant::now() + Duration::from_secs(res.expires_in),
-        });
+        let response: TokenResponse = parse_json_response(response).await?;
         debug!("HA : successfully acquired access and refresh tokens");
-        Ok(res.access_token)
+        Ok(response)
     }
 }
 
@@ -238,5 +391,219 @@ impl HelloassoResponse {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex as StdMutex;
+
+    use dioxus::server::ServerFnError;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    use super::*;
+
+    fn test_config() -> HelloassoConfig {
+        HelloassoConfig {
+            client_id: "id".to_string(),
+            client_secret: "secret".to_string(),
+            asso_slug: "petanqu-insa-club".to_string(),
+            form_slug: "form".to_string(),
+        }
+    }
+
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> String {
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let header_end = loop {
+            let read = stream
+                .read(&mut chunk)
+                .await
+                .expect("lecture HTTP mock impossible");
+            if read == 0 {
+                return String::new();
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+            if let Some(index) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+                break index + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&buffer[..header_end]);
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                if name.eq_ignore_ascii_case("content-length") {
+                    value.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        while buffer.len() < header_end + content_length {
+            let read = stream
+                .read(&mut chunk)
+                .await
+                .expect("lecture HTTP mock impossible");
+            if read == 0 {
+                break;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+        }
+        String::from_utf8_lossy(&buffer).to_string()
+    }
+
+    async fn start_mock_server(
+        respond: impl Fn(&str) -> (u16, &'static str) + Send + 'static,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("serveur mock impossible");
+        let port = listener
+            .local_addr()
+            .expect("adresse du serveur mock introuvable")
+            .port();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let request = read_http_request(&mut stream).await;
+                let (status, body) = respond(&request);
+                let reason = match status {
+                    200 => "OK",
+                    401 => "Unauthorized",
+                    503 => "Service Unavailable",
+                    _ => "Error",
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), handle)
+    }
+
+    #[test]
+    fn missing_config_returns_user_safe_503() {
+        let error = match super::get() {
+            Ok(_) => panic!("la configuration Helloasso ne doit pas être disponible"),
+            Err(error) => error,
+        };
+        match error {
+            ServerFnError::ServerError {
+                message,
+                code,
+                details,
+            } => {
+                assert_eq!(code, 503);
+                assert!(details.is_none());
+                assert!(message.contains("Helloasso"));
+            }
+            other => panic!("erreur inattendue : {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_failure_clears_stale_token_and_falls_back_to_client_credentials() {
+        let requests = Arc::new(StdMutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        let (base_url, _server) = start_mock_server(move |request| {
+            recorded
+                .lock()
+                .expect("journal des requêtes mock")
+                .push(request.to_string());
+            if request.contains("grant_type=refresh_token") {
+                (401, r#"{"error":"invalid_grant"}"#)
+            } else if request.contains("grant_type=client_credentials") {
+                (
+                    200,
+                    r#"{"access_token":"fresh-access","refresh_token":"fresh-refresh","expires_in":3600}"#,
+                )
+            } else {
+                (404, r#"{"error":"not_found"}"#)
+            }
+        })
+        .await;
+        let mut client = HelloassoClient::new(&test_config()).expect("client de test");
+        client.token_url = format!("{base_url}/oauth2/token");
+        *client.tokens.write().await = Some(HelloassoTokens {
+            access_token: "stale-access".to_string(),
+            refresh_token: "dead-refresh".to_string(),
+            expires_at: Instant::now() - Duration::from_secs(1),
+        });
+
+        let token = client
+            .get_access_token()
+            .await
+            .expect("jeton de repli attendu");
+        assert_eq!(token, "fresh-access");
+        let tokens = client.tokens.read().await;
+        let tokens = tokens.as_ref().expect("jetons remplacés");
+        assert_eq!(tokens.access_token, "fresh-access");
+        assert_eq!(tokens.refresh_token, "fresh-refresh");
+
+        let requests = requests.lock().expect("journal des requêtes mock");
+        assert!(requests
+            .iter()
+            .any(|request| request.contains("grant_type=refresh_token")));
+        assert!(requests
+            .iter()
+            .any(|request| request.contains("grant_type=client_credentials")));
+    }
+
+    #[tokio::test]
+    async fn refresh_failure_with_failed_fallback_clears_stale_tokens() {
+        let requests = Arc::new(StdMutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        let (base_url, _server) = start_mock_server(move |request| {
+            recorded
+                .lock()
+                .expect("journal des requêtes mock")
+                .push(request.to_string());
+            (401, r#"{"error":"invalid_grant"}"#)
+        })
+        .await;
+        let mut client = HelloassoClient::new(&test_config()).expect("client de test");
+        client.token_url = format!("{base_url}/oauth2/token");
+        *client.tokens.write().await = Some(HelloassoTokens {
+            access_token: "stale-access".to_string(),
+            refresh_token: "dead-refresh".to_string(),
+            expires_at: Instant::now() - Duration::from_secs(1),
+        });
+
+        assert!(client.get_access_token().await.is_err());
+        assert!(client.tokens.read().await.is_none());
+        let requests = requests.lock().expect("journal des requêtes mock");
+        assert!(requests
+            .iter()
+            .any(|request| request.contains("grant_type=refresh_token")));
+        assert!(requests
+            .iter()
+            .any(|request| request.contains("grant_type=client_credentials")));
+    }
+
+    #[tokio::test]
+    async fn adherent_401_invalidates_cached_access_token() {
+        let (base_url, _server) =
+            start_mock_server(|_request| (401, r#"{"error":"invalid_token"}"#)).await;
+        let mut client = HelloassoClient::new(&test_config()).expect("client de test");
+        client.token_url = format!("{base_url}/oauth2/token");
+        client.api_base_url = format!("{base_url}/v5");
+        *client.tokens.write().await = Some(HelloassoTokens {
+            access_token: "rejected-access".to_string(),
+            refresh_token: "refresh".to_string(),
+            expires_at: Instant::now() + Duration::from_secs(3600),
+        });
+
+        let result = client.get_adherent("inconnu@example.com").await;
+        assert!(result.is_err());
+        assert!(client.tokens.read().await.is_none());
     }
 }

@@ -1,0 +1,447 @@
+#![cfg(all(feature = "server", not(target_arch = "wasm32")))]
+
+use std::{
+    path::{Path, PathBuf},
+    process::{Output, Stdio},
+    time::Duration,
+};
+
+use sea_orm::{ConnectOptions, ConnectionTrait, Database, DbBackend, Statement};
+use tokio::process::Command;
+use uuid::Uuid;
+
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn test_database_url() -> Option<String> {
+    match std::env::var("TEST_DATABASE_URL") {
+        Ok(url) if !url.trim().is_empty() => Some(url),
+        _ => {
+            if std::env::var_os("REQUIRE_DB_TESTS").is_some() {
+                panic!("TEST_DATABASE_URL doit être défini lorsque REQUIRE_DB_TESTS est activé");
+            }
+            eprintln!("TEST_DATABASE_URL absent : test de démarrage PostgreSQL ignoré");
+            None
+        }
+    }
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("leaderboule-startup-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&path).expect("création du dossier temporaire impossible");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn free_loopback_port() -> u16 {
+    let listener =
+        std::net::TcpListener::bind(("127.0.0.1", 0)).expect("port loopback libre introuvable");
+    listener
+        .local_addr()
+        .expect("adresse locale du port libre introuvable")
+        .port()
+}
+
+fn two_loopback_ports() -> (u16, u16) {
+    let first =
+        std::net::TcpListener::bind(("127.0.0.1", 0)).expect("premier port loopback introuvable");
+    let second =
+        std::net::TcpListener::bind(("127.0.0.1", 0)).expect("second port loopback introuvable");
+    let first_port = first
+        .local_addr()
+        .expect("adresse locale du premier port introuvable")
+        .port();
+    let second_port = second
+        .local_addr()
+        .expect("adresse locale du second port introuvable")
+        .port();
+    (first_port, second_port)
+}
+
+fn server_command(cwd: &Path, port: u16) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_leaderboule"));
+    command
+        .current_dir(cwd)
+        .env("IP", "127.0.0.1")
+        .env("PORT", port.to_string())
+        .env("RUST_LOG", "info")
+        .env_remove("DATABASE_URL")
+        .env_remove("ADMIN_EMAILS")
+        .env_remove("HELLOASSO_CLIENT_ID")
+        .env_remove("HELLOASSO_CLIENT_SECRET")
+        .env_remove("HELLOASSO_SLUG")
+        .env_remove("HELLOASSO_FORM_SLUG")
+        .env_remove("DIOXUS_PUBLIC_PATH")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    command
+}
+
+async fn wait_for_output(mut command: Command, timeout: Duration) -> Output {
+    let child = command.spawn().expect("lancement du binaire impossible");
+    tokio::time::timeout(timeout, child.wait_with_output())
+        .await
+        .expect("le serveur aurait dû s'arrêter avant le délai")
+        .expect("attente de la sortie du serveur impossible")
+}
+
+fn combined_output(output: &Output) -> String {
+    format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+fn assert_clean_failure(output: &Output, expected_hint: &str) {
+    let text = combined_output(output);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "code de sortie inattendu : {text}"
+    );
+    assert!(
+        !text.contains("panicked at"),
+        "le serveur ne doit pas paniquer : {text}"
+    );
+    assert!(
+        text.contains(expected_hint),
+        "message d'erreur attendu ({expected_hint}) : {text}"
+    );
+}
+
+fn connect_options(url: &str) -> ConnectOptions {
+    let mut options = ConnectOptions::new(url.to_string());
+    options
+        .max_connections(1)
+        .min_connections(1)
+        .connect_timeout(Duration::from_secs(10))
+        .sqlx_logging(false);
+    options
+}
+
+fn replace_database_name(url: &str, database: &str) -> String {
+    let (base, query) = match url.split_once('?') {
+        Some((base, query)) => (base, Some(query)),
+        None => (url, None),
+    };
+    let Some((prefix, _)) = base.rsplit_once('/') else {
+        panic!("TEST_DATABASE_URL doit contenir un nom de base");
+    };
+    match query {
+        Some(query) => format!("{prefix}/{database}?{query}"),
+        None => format!("{prefix}/{database}"),
+    }
+}
+
+async fn drop_database(base_url: &str, name: &str) -> Result<(), &'static str> {
+    let admin = Database::connect(connect_options(base_url))
+        .await
+        .map_err(|_| "connexion administrateur impossible")?;
+    admin
+        .execute_unprepared(&format!(r#"DROP DATABASE IF EXISTS "{name}" WITH (FORCE)"#))
+        .await
+        .map_err(|_| "suppression de la base impossible")?;
+    admin
+        .close()
+        .await
+        .map_err(|_| "fermeture de la connexion administrateur impossible")?;
+    Ok(())
+}
+
+struct EphemeralDatabase {
+    base_url: String,
+    name: String,
+    url: String,
+    cleaned_up: bool,
+}
+
+impl EphemeralDatabase {
+    async fn create() -> Option<Self> {
+        let base_url = test_database_url()?;
+        let name = format!("leaderboule_startup_{}", Uuid::new_v4().simple());
+
+        let admin = Database::connect(connect_options(&base_url))
+            .await
+            .expect("connexion à la base de test impossible");
+        admin
+            .execute_unprepared(&format!(r#"CREATE DATABASE "{name}""#))
+            .await
+            .expect("création de la base de test impossible");
+        let _ = admin.close().await;
+
+        let url = replace_database_name(&base_url, &name);
+        println!("DB_TEST_EXECUTED: database={name}");
+
+        Some(Self {
+            base_url,
+            name,
+            url,
+            cleaned_up: false,
+        })
+    }
+
+    async fn cleanup(mut self) -> Result<(), &'static str> {
+        drop_database(&self.base_url, &self.name).await?;
+        self.cleaned_up = true;
+        Ok(())
+    }
+}
+
+impl Drop for EphemeralDatabase {
+    fn drop(&mut self) {
+        if self.cleaned_up {
+            return;
+        }
+        let base_url = self.base_url.clone();
+        let name = self.name.clone();
+        let log_name = name.clone();
+        let outcome = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| "runtime temporaire impossible")?;
+            runtime.block_on(drop_database(&base_url, &name))
+        })
+        .join();
+        match outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                eprintln!("Nettoyage de la base de test {log_name} échoué : {error}");
+            }
+            Err(_) => eprintln!("Nettoyage de la base de test {log_name} interrompu"),
+        }
+    }
+}
+
+async fn wait_until_ready(child: &mut tokio::process::Child, port: u16) -> bool {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(1))
+        .build()
+        .expect("client HTTP de test impossible");
+    let deadline = tokio::time::Instant::now() + STARTUP_TIMEOUT;
+    loop {
+        if let Ok(Some(_status)) = child.try_wait() {
+            return false;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        if client
+            .get(format!("http://127.0.0.1:{port}/"))
+            .send()
+            .await
+            .is_ok()
+        {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
+async fn startup_fails_without_database_url() {
+    let temp = TempDir::new();
+    let port = free_loopback_port();
+    let command = server_command(temp.path(), port);
+
+    let output = wait_for_output(command, STARTUP_TIMEOUT).await;
+    assert_clean_failure(&output, "DATABASE_URL");
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err(),
+        "le serveur ne doit pas rester à l'écoute après un échec de démarrage"
+    );
+}
+
+#[tokio::test]
+async fn startup_fails_when_database_is_unreachable() {
+    let temp = TempDir::new();
+    let (port, database_port) = two_loopback_ports();
+    let mut command = server_command(temp.path(), port);
+    command.env(
+        "DATABASE_URL",
+        format!("postgres://leaderboule:leaderboule@127.0.0.1:{database_port}/leaderboule"),
+    );
+
+    let output = wait_for_output(command, STARTUP_TIMEOUT).await;
+    assert_clean_failure(&output, "PostgreSQL");
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err(),
+        "le serveur ne doit pas rester à l'écoute après un échec de démarrage"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_initializes_database_and_serves() {
+    let Some(ephemeral) = EphemeralDatabase::create().await else {
+        return;
+    };
+    let temp = TempDir::new();
+    let port = free_loopback_port();
+    let mut command = server_command(temp.path(), port);
+    command.env("DATABASE_URL", &ephemeral.url).env(
+        "DIOXUS_PUBLIC_PATH",
+        concat!(env!("CARGO_MANIFEST_DIR"), "/public"),
+    );
+
+    let mut child = command.spawn().expect("lancement du serveur impossible");
+    if !wait_until_ready(&mut child, port).await {
+        let _ = child.kill().await;
+        let output = child
+            .wait_with_output()
+            .await
+            .expect("sortie du serveur impossible");
+        panic!("le serveur n'a pas démarré : {}", combined_output(&output));
+    }
+
+    let db = Database::connect(connect_options(&ephemeral.url))
+        .await
+        .expect("connexion à la base de test impossible");
+    let row = db
+        .query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT to_regclass('public.users') IS NOT NULL AS initialized",
+        ))
+        .await
+        .expect("vérification du schéma impossible")
+        .expect("une ligne de résultat attendue");
+    let initialized: bool = row
+        .try_get("", "initialized")
+        .expect("booléen d'initialisation attendu");
+    assert!(
+        initialized,
+        "le schéma doit être créé au démarrage avant de servir"
+    );
+    let _ = db.close().await;
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("client HTTP de test impossible");
+    let response = client
+        .get(format!("http://127.0.0.1:{port}/"))
+        .send()
+        .await
+        .expect("requête HTTP vers le serveur impossible");
+    assert!(
+        response.status().is_success(),
+        "statut HTTP inattendu : {}",
+        response.status()
+    );
+
+    let response = client
+        .post(format!("http://127.0.0.1:{port}{}", login_endpoint_path()))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(r#"{"email":"inconnu@example.com","password":"motdepasse-test"}"#)
+        .send()
+        .await
+        .expect("requête HTTP vers le serveur impossible");
+    assert_eq!(
+        response.status(),
+        reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        "statut HTTP inattendu pour un email inconnu sans Helloasso"
+    );
+    let body = response
+        .text()
+        .await
+        .expect("corps de réponse HTTP illisible");
+    assert!(
+        body.contains("Le service Helloasso est temporairement indisponible. Réessayez plus tard."),
+        "message 503 attendu : {body}"
+    );
+    assert!(
+        !body.contains("postgres") && !body.contains("DATABASE_URL") && !body.contains("panicked"),
+        "détail interne inattendu dans la réponse 503 : {body}"
+    );
+
+    let _ = child.kill().await;
+    let output = child
+        .wait_with_output()
+        .await
+        .expect("sortie du serveur impossible");
+    let text = combined_output(&output);
+    assert!(
+        !text.contains("panicked at"),
+        "le serveur ne doit pas paniquer : {text}"
+    );
+    assert!(
+        text.contains("Helloasso"),
+        "avertissement de configuration Helloasso attendu : {text}"
+    );
+
+    ephemeral
+        .cleanup()
+        .await
+        .expect("nettoyage de la base de test impossible");
+}
+
+fn login_endpoint_path() -> String {
+    let hash = dioxus::fullstack::xxhash_rust::const_xxh64::xxh64(
+        format!(
+            "{}:{}::api::auth",
+            env!("CARGO_MANIFEST_DIR"),
+            env!("CARGO_PKG_NAME")
+        )
+        .as_bytes(),
+        0,
+    );
+    format!("/api/login{hash}")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_fails_on_conflicting_schema() {
+    let Some(ephemeral) = EphemeralDatabase::create().await else {
+        return;
+    };
+
+    let db = Database::connect(connect_options(&ephemeral.url))
+        .await
+        .expect("connexion à la base de test impossible");
+    db.execute_unprepared("CREATE TABLE users (id INTEGER PRIMARY KEY)")
+        .await
+        .expect("création du schéma conflictuel impossible");
+    let _ = db.close().await;
+
+    let temp = TempDir::new();
+    let (port, _) = two_loopback_ports();
+    let mut command = server_command(temp.path(), port);
+    command
+        .env("DATABASE_URL", &ephemeral.url)
+        .env("ADMIN_EMAILS", "admin@example.com")
+        .env(
+            "DIOXUS_PUBLIC_PATH",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/public"),
+        );
+
+    let output = wait_for_output(command, STARTUP_TIMEOUT).await;
+    assert_clean_failure(&output, "Échec du démarrage");
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err(),
+        "le serveur ne doit pas rester à l'écoute après un échec de démarrage"
+    );
+
+    ephemeral
+        .cleanup()
+        .await
+        .expect("nettoyage de la base de test impossible");
+}

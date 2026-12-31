@@ -1,4 +1,4 @@
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, fmt, time::Duration};
 
 use dioxus::server::ServerFnError;
 use sea_orm::{
@@ -17,11 +17,29 @@ use crate::{
         },
     },
     server::{
-        elo,
+        config, elo,
         entities::{game, game_player, user},
         utils,
     },
 };
+
+/// Erreur d'initialisation de la base de données, sûre à journaliser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitError(String);
+
+impl InitError {
+    fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+impl fmt::Display for InitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InitError {}
 
 /// Schéma PostgreSQL complet, embarqué dans le binaire.
 const INIT_SQL: &str = include_str!("../init.sql");
@@ -42,35 +60,61 @@ pub struct UserWithElo {
     pub games_played: u64,
 }
 
-/// Initialise la connexion PostgreSQL et crée le schéma s'il n'existe pas.
-pub async fn get() -> &'static DatabaseConnection {
-    DB.get_or_init(|| async {
-        let database_url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
-            "postgres://leaderboule:leaderboule@127.0.0.1:5432/leaderboule".to_string()
-        });
+/// Initialise la connexion PostgreSQL, crée le schéma s'il n'existe pas et
+/// remplit la connexion globale. Appelée une fois au démarrage avant de servir.
+pub async fn init() -> Result<(), InitError> {
+    if DB.get().is_some() {
+        return Ok(());
+    }
 
-        let mut options = ConnectOptions::new(database_url);
-        options
-            .max_connections(10)
-            .min_connections(1)
-            .connect_timeout(Duration::from_secs(10))
-            .sqlx_logging(false);
+    let database_url = config::database_url().map_err(|error| InitError::new(error.to_string()))?;
 
-        let db = Database::connect(options)
-            .await
-            .expect("Impossible de se connecter à PostgreSQL");
+    let mut options = ConnectOptions::new(database_url);
+    options
+        .max_connections(10)
+        .min_connections(1)
+        .connect_timeout(Duration::from_secs(10))
+        .sqlx_logging(false);
 
-        ensure_schema(&db).await;
+    // Ne pas inclure l'erreur brute de connexion : elle peut contenir l'URL
+    // complète, donc le mot de passe.
+    let db = Database::connect(options).await.map_err(|_| {
+        InitError::new(
+            "Impossible de se connecter à PostgreSQL ; vérifiez DATABASE_URL et que le serveur est disponible",
+        )
+    })?;
 
-        // Les emails de `ADMIN_EMAILS` déjà présents en base doivent toujours
-        // avoir le rôle admin, même après une rétrogradation manuelle.
-        crate::server::access::sync_env_admins(&db)
-            .await
-            .expect("Impossible de synchroniser les administrateurs du .env");
+    ensure_schema(&db).await?;
 
-        db
+    // Les emails de `ADMIN_EMAILS` déjà présents en base doivent toujours
+    // avoir le rôle admin, même après une rétrogradation manuelle.
+    crate::server::access::sync_env_admins(&db)
+        .await
+        .map_err(|error| {
+            let cause = match error {
+                ServerFnError::ServerError { message, .. } => message,
+                other => other.to_string(),
+            };
+            InitError::new(format!(
+                "Impossible de synchroniser les administrateurs du .env : {cause}"
+            ))
+        })?;
+
+    DB.set(db)
+        .map_err(|_| InitError::new("La base de données est déjà initialisée"))?;
+
+    Ok(())
+}
+
+/// Retourne la connexion globale, déjà initialisée au démarrage.
+///
+/// Ne déclenche jamais d'initialisation paresseuse.
+pub async fn get() -> Result<&'static DatabaseConnection, ServerFnError> {
+    DB.get().ok_or_else(|| ServerFnError::ServerError {
+        message: "Base de données non initialisée".to_string(),
+        code: 500,
+        details: None,
     })
-    .await
 }
 
 /// Crée le schéma au premier démarrage.
@@ -78,40 +122,52 @@ pub async fn get() -> &'static DatabaseConnection {
 /// Il n'y a pas encore de base existante à migrer : `init.sql` est le schéma
 /// de référence et n'est exécuté que si la table `users` est absente. Un
 /// redémarrage normal ne rejoue donc jamais le script.
-async fn ensure_schema(db: &DatabaseConnection) {
+async fn ensure_schema(db: &DatabaseConnection) -> Result<(), InitError> {
     let statement = Statement::from_string(
         DbBackend::Postgres,
         "SELECT to_regclass('public.users') IS NOT NULL AS initialized",
     );
 
-    let already_initialized = db
-        .query_one_raw(statement)
-        .await
-        .expect("Impossible de vérifier le schéma PostgreSQL")
-        .map(|row| {
-            row.try_get::<bool>("", "initialized")
-                .expect("Réponse inattendue lors de la vérification du schéma PostgreSQL")
-        })
-        .unwrap_or(false);
+    let row = db.query_one_raw(statement).await.map_err(|error| {
+        InitError::new(format!(
+            "Impossible de vérifier le schéma PostgreSQL : {error}"
+        ))
+    })?;
+    let already_initialized = match row {
+        Some(row) => row.try_get::<bool>("", "initialized").map_err(|error| {
+            InitError::new(format!(
+                "Réponse inattendue lors de la vérification du schéma PostgreSQL : {error}"
+            ))
+        })?,
+        None => false,
+    };
 
     if already_initialized {
-        return;
+        return Ok(());
     }
 
     // Le DDL PostgreSQL est transactionnel : un échec ne laisse pas un schéma
     // à moitié créé derrière lui.
-    let transaction = db
-        .begin()
-        .await
-        .expect("Impossible de démarrer la création du schéma PostgreSQL");
+    let transaction = db.begin().await.map_err(|error| {
+        InitError::new(format!(
+            "Impossible de démarrer la création du schéma PostgreSQL : {error}"
+        ))
+    })?;
     transaction
         .execute_unprepared(INIT_SQL)
         .await
-        .expect("Impossible de créer le schéma PostgreSQL");
-    transaction
-        .commit()
-        .await
-        .expect("Impossible de valider la création du schéma PostgreSQL");
+        .map_err(|error| {
+            InitError::new(format!(
+                "Impossible de créer le schéma PostgreSQL : {error}"
+            ))
+        })?;
+    transaction.commit().await.map_err(|error| {
+        InitError::new(format!(
+            "Impossible de valider la création du schéma PostgreSQL : {error}"
+        ))
+    })?;
+
+    Ok(())
 }
 
 /// Convertit une erreur SeaORM en erreur de server function.
@@ -122,7 +178,7 @@ pub fn db_err(error: DbErr) -> ServerFnError {
 /// Récupère un utilisateur par son identifiant.
 pub async fn get_user(user_id: Uuid) -> Result<Option<user::Model>, ServerFnError> {
     user::Entity::find_by_id(user_id)
-        .one(get().await)
+        .one(get().await?)
         .await
         .map_err(db_err)
 }
@@ -131,7 +187,7 @@ pub async fn get_user(user_id: Uuid) -> Result<Option<user::Model>, ServerFnErro
 pub async fn get_user_by_email(email: &str) -> Result<Option<user::Model>, ServerFnError> {
     user::Entity::find()
         .filter(user::Column::Email.eq(email))
-        .one(get().await)
+        .one(get().await?)
         .await
         .map_err(db_err)
 }
@@ -142,7 +198,7 @@ pub async fn get_username(user_id: Uuid) -> Result<Option<String>, ServerFnError
         .select_only()
         .column(user::Column::Username)
         .into_tuple::<String>()
-        .one(get().await)
+        .one(get().await?)
         .await
         .map_err(db_err)
 }
@@ -220,7 +276,7 @@ pub async fn get_leaderboard_cards(
             offset.into(),
         ],
     ))
-    .all(get().await)
+    .all(get().await?)
     .await
     .map_err(db_err)?;
 
@@ -264,7 +320,7 @@ pub async fn search_user(search_query: &str) -> Result<Vec<UserSearchItem>, Serv
         .order_by_desc(user::Column::Elo)
         .limit(USER_PAGE_SIZE)
         .into_tuple::<(String, i64)>()
-        .all(get().await)
+        .all(get().await?)
         .await
         .map_err(db_err)?;
 
@@ -281,7 +337,7 @@ pub async fn search_user(search_query: &str) -> Result<Vec<UserSearchItem>, Serv
 pub async fn get_elo_rank(elo: u64) -> Result<u64, ServerFnError> {
     let higher_count = user::Entity::find()
         .filter(user::Column::Elo.gt(elo as i64))
-        .count(get().await)
+        .count(get().await?)
         .await
         .map_err(db_err)?;
 
@@ -338,7 +394,7 @@ pub async fn register_game(
         played_at: Set(played_at as i64),
     };
 
-    let db = get().await;
+    let db = get().await?;
     let transaction = db.begin().await.map_err(db_err)?;
 
     game::Entity::insert(game)
@@ -393,7 +449,7 @@ async fn get_recent_game(user_id: Uuid) -> Result<Option<game::Model>, ServerFnE
         .filter(game_player::Column::UserId.eq(user_id))
         .filter(game::Column::PlayedAt.gte(cutoff_time))
         .order_by_desc(game::Column::PlayedAt)
-        .one(get().await)
+        .one(get().await?)
         .await
         .map_err(db_err)
 }
@@ -408,7 +464,7 @@ pub(crate) async fn map_usernames(
 
     let users = user::Entity::find()
         .filter(user::Column::Username.is_in(usernames))
-        .all(get().await)
+        .all(get().await?)
         .await
         .map_err(db_err)?;
 
@@ -470,7 +526,7 @@ pub async fn get_game_history(
             offset.into(),
         ],
     ))
-    .all(get().await)
+    .all(get().await?)
     .await
     .map_err(db_err)?;
 
@@ -482,7 +538,7 @@ pub async fn get_game_history(
     let participants = game_player::Entity::find()
         .find_also_related(user::Entity)
         .filter(game_player::Column::GameId.is_in(game_ids))
-        .all(get().await)
+        .all(get().await?)
         .await
         .map_err(db_err)?;
 

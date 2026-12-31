@@ -127,7 +127,7 @@ pub async fn list_users(
 
     let total = query
         .clone()
-        .count(db::get().await)
+        .count(db::get().await?)
         .await
         .map_err(db::db_err)?;
     let users = query
@@ -135,7 +135,7 @@ pub async fn list_users(
         .order_by_asc(user::Column::Username)
         .offset(page.saturating_mul(USER_PAGE_SIZE))
         .limit(USER_PAGE_SIZE)
-        .all(db::get().await)
+        .all(db::get().await?)
         .await
         .map_err(db::db_err)?;
 
@@ -152,7 +152,7 @@ pub async fn get_user_detail(
     user_id: String,
 ) -> Result<ModerationUserDetail, ServerFnError> {
     let user_id = Uuid::parse_str(&user_id).map_err(|_| invalid_id())?;
-    let db = db::get().await;
+    let db = db::get().await?;
 
     let user = user::Entity::find_by_id(user_id)
         .one(db)
@@ -290,7 +290,7 @@ pub async fn update_stats(
         ));
     }
 
-    let db = db::get().await;
+    let db = db::get().await?;
     let transaction = db.begin().await.map_err(db::db_err)?;
 
     let Some(target) = user::Entity::find_by_id(user_id)
@@ -362,7 +362,7 @@ pub async fn change_username(
         ));
     }
 
-    let db = db::get().await;
+    let db = db::get().await?;
     let transaction = db.begin().await.map_err(db::db_err)?;
 
     let Some(target) = user::Entity::find_by_id(user_id)
@@ -418,7 +418,7 @@ pub async fn reset_password(
         return Ok(Err("Identifiant utilisateur invalide".to_string()));
     };
 
-    let db = db::get().await;
+    let db = db::get().await?;
     let transaction = db.begin().await.map_err(db::db_err)?;
 
     let Some(target) = user::Entity::find_by_id(user_id)
@@ -466,7 +466,7 @@ pub async fn set_role(
         return Ok(Err("Identifiant utilisateur invalide".to_string()));
     };
 
-    let db = db::get().await;
+    let db = db::get().await?;
     let transaction = db.begin().await.map_err(db::db_err)?;
 
     let Some(target) = user::Entity::find_by_id(user_id)
@@ -539,7 +539,7 @@ pub async fn apply_sanction(
         return Ok(Err("Le motif est trop long".to_string()));
     }
 
-    let db = db::get().await;
+    let db = db::get().await?;
     let transaction = db.begin().await.map_err(db::db_err)?;
 
     let Some(target) = user::Entity::find_by_id(user_id)
@@ -633,7 +633,7 @@ pub async fn lift_sanction(
         return Ok(Err("Identifiant utilisateur invalide".to_string()));
     };
 
-    let db = db::get().await;
+    let db = db::get().await?;
     let transaction = db.begin().await.map_err(db::db_err)?;
 
     let Some(target) = user::Entity::find_by_id(user_id)
@@ -720,7 +720,7 @@ pub async fn list_games(
             offset.into(),
         ],
     ))
-    .all(db::get().await)
+    .all(db::get().await?)
     .await
     .map_err(db::db_err)?;
 
@@ -748,7 +748,7 @@ pub async fn get_game(
         "#,
         [game_id.into()],
     ))
-    .one(db::get().await)
+    .one(db::get().await?)
     .await
     .map_err(db::db_err)?
     .ok_or_else(|| not_found("Partie introuvable"))?;
@@ -814,7 +814,7 @@ pub async fn update_game(
             Err(e) => return Ok(Err(e)),
         };
 
-    let db = db::get().await;
+    let db = db::get().await?;
     let transaction = db.begin().await.map_err(db::db_err)?;
 
     let Some(old_game) = game::Entity::find_by_id(game_id)
@@ -971,7 +971,7 @@ pub async fn delete_game(
         return Ok(Err("Identifiant de partie invalide".to_string()));
     };
 
-    let db = db::get().await;
+    let db = db::get().await?;
     let transaction = db.begin().await.map_err(db::db_err)?;
 
     let Some(game_record) = game::Entity::find_by_id(game_id)
@@ -1042,7 +1042,7 @@ pub async fn recent_audit(
         .order_by_desc(audit_log::Column::CreatedAt)
         .offset(page.saturating_mul(20))
         .limit(20)
-        .all(db::get().await)
+        .all(db::get().await?)
         .await
         .map_err(db::db_err)?;
 
@@ -1132,7 +1132,7 @@ async fn games_for_user(
         "#,
         [user_id.into(), (limit as i64).into()],
     ))
-    .all(db::get().await)
+    .all(db::get().await?)
     .await
     .map_err(db::db_err)?;
 
@@ -1151,7 +1151,7 @@ async fn assemble_game_summaries(
     let participants = game_player::Entity::find()
         .find_also_related(user::Entity)
         .filter(game_player::Column::GameId.is_in(game_ids))
-        .all(db::get().await)
+        .all(db::get().await?)
         .await
         .map_err(db::db_err)?;
 

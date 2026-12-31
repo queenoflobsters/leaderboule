@@ -92,7 +92,7 @@ pub mod session {
             .ok_or_else(|| ServerFnError::new("Unable to get SessionRecord from FullstackCtx"))?;
 
         session_entity::Entity::delete_by_id(session_record.id)
-            .exec(db::get().await)
+            .exec(db::get().await?)
             .await
             .map_err(db::db_err)?;
 
@@ -101,8 +101,16 @@ pub mod session {
 
     /// Récupère la session depuis la base de données.
     pub async fn get_from_db(session_token: &SessionToken) -> Option<session_entity::Model> {
+        let db = match db::get().await {
+            Ok(db) => db,
+            Err(error) => {
+                warn!("AUTH : base de données indisponible pour vérifier la session : {error}");
+                return None;
+            }
+        };
+
         let session_match = session_entity::Entity::find_by_id(session_token.0)
-            .one(db::get().await)
+            .one(db)
             .await
             .ok()
             .flatten()?;
@@ -124,14 +132,14 @@ pub mod session {
             } else {
                 debug!("AUTH : session belongs to a blocked account, removing it");
                 let _ = session_entity::Entity::delete_by_id(session_match.id)
-                    .exec(db::get().await)
+                    .exec(db)
                     .await;
                 None
             }
         } else {
             debug!("AUTH : session_record is expired");
             let _ = session_entity::Entity::delete_by_id(session_match.id)
-                .exec(db::get().await)
+                .exec(db)
                 .await;
             None
         }
@@ -154,7 +162,7 @@ pub mod session {
             user_id: Set(user_id),
             expires_at: Set(expires_at),
         }
-        .insert(db::get().await)
+        .insert(db::get().await?)
         .await
         .map_err(db::db_err)?;
 
@@ -387,8 +395,6 @@ pub mod account {
 
     /// Crée le `UserRecord` grâce aux données de Helloasso.
     async fn create_user_record_in_db(payer: helloasso::PayerInfo) -> Result<Uuid, ServerFnError> {
-        debug!("AUTH : creating user with : {:?}", &payer);
-
         let email = payer
             .email
             .ok_or_else(|| ServerFnError::new("Empty E-Mail field in helloasso answer"))?;
@@ -427,7 +433,7 @@ pub mod account {
             moderated_at: Set(None),
             moderated_by: Set(None),
         }
-        .insert(db::get().await)
+        .insert(db::get().await?)
         .await
         .map_err(db::db_err)?;
 
@@ -460,7 +466,7 @@ pub mod account {
             username: Set(username_trimmed.to_owned()),
             ..Default::default()
         }
-        .update(db::get().await)
+        .update(db::get().await?)
         .await
         .map_err(|error| {
             if error.to_string().contains("users_username_unique") {
@@ -506,7 +512,7 @@ pub mod account {
             .filter(user::Column::Username.eq(username))
             .filter(user::Column::Id.ne(user_id))
             .into_tuple::<Uuid>()
-            .one(db::get().await)
+            .one(db::get().await?)
             .await
             .map_err(db::db_err)?;
 
@@ -545,7 +551,7 @@ pub mod credentials {
     pub async fn verify(user_id: Uuid, password: &str) -> Result<UserAuthTry, ServerFnError> {
         let user_cred_record = user_cred::Entity::find()
             .filter(user_cred::Column::UserId.eq(user_id))
-            .one(db::get().await)
+            .one(db::get().await?)
             .await
             .map_err(db::db_err)?;
 
@@ -599,7 +605,7 @@ pub mod credentials {
             user_id: Set(user_id),
             password_hash: Set(password_hash),
         }
-        .insert(db::get().await)
+        .insert(db::get().await?)
         .await
         .map_err(db::db_err)?;
 
@@ -628,7 +634,7 @@ pub mod credentials {
                 sea_orm::sea_query::Expr::value(new_password_hash),
             )
             .filter(user_cred::Column::UserId.eq(user_id))
-            .exec(db::get().await)
+            .exec(db::get().await?)
             .await
             .map_err(db::db_err)?;
 

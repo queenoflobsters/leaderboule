@@ -6,7 +6,7 @@ services:
     image: postgres:17-alpine
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-leaderboule}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-leaderboule}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD est requis}
       POSTGRES_DB: ${POSTGRES_DB:-leaderboule}
     ports:
       - "${POSTGRES_PORT:-5432}:5432" # For me to access the db anytime
@@ -28,10 +28,14 @@ services:
     image: registry.gitlab.com/sia-insa-lyon/va/petanque-insa-club:latest
     init: true
     environment:
-      - DATABASE_URL=postgres://${POSTGRES_USER:-leaderboule}:${POSTGRES_PASSWORD:-leaderboule}@postgres:5432/${POSTGRES_DB:-leaderboule}
-      - HELLOASSO_CLIENT_ID=${HELLOASSO_CLIENT_ID}
-      - HELLOASSO_CLIENT_SECRET=${HELLOASSO_CLIENT_SECRET}
-      - ADMIN_EMAILS=${ADMIN_EMAILS}
+      # Les identifiants PostgreSQL sont interpolés tels quels dans DATABASE_URL :
+      # utilisez des caractères compatibles URL (encodez %, @, :, /, ?, # si besoin).
+      - DATABASE_URL=postgres://${POSTGRES_USER:-leaderboule}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD est requis}@postgres:5432/${POSTGRES_DB:-leaderboule}
+      - HELLOASSO_CLIENT_ID=${HELLOASSO_CLIENT_ID:-}
+      - HELLOASSO_CLIENT_SECRET=${HELLOASSO_CLIENT_SECRET:-}
+      - HELLOASSO_SLUG=${HELLOASSO_SLUG:-}
+      - HELLOASSO_FORM_SLUG=${HELLOASSO_FORM_SLUG:-}
+      - ADMIN_EMAILS=${ADMIN_EMAILS:-}
     ports:
       - "${APP_PORT:-8080}:8080"
     restart: unless-stopped
