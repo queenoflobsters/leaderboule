@@ -31,7 +31,6 @@
 ---
 
 ## 2. Architectural Decisions
-## Locked Positions
 
 ### D1. Schema lifecycle: versioned migrations for existing production data (LOCKED)
 
@@ -144,9 +143,9 @@
 
 - **Current:** only pure unit tests run (15 total) with no DB integration harness; `cargo fmt --all` is not clean (`AGENTS.md:35-36`) and CI runs no checks (`.gitlab-ci.yml:8-29`).
 - **Decision (LOCKED) — pure unit tests always, DB-backed tests in CI against an ephemeral `postgres:17-alpine` service container gated by `TEST_DATABASE_URL`, and one isolated mechanical formatting commit followed by an enforced `cargo fmt --all -- --check` gate.**
-  - **Test split:** pure unit/characterization tests (Elo, validators, config parsing, serde/conversion, etc.) run everywhere with no services. Migration, constraint, query and concurrency tests (D1, D4, D6 and later DB work) require real PostgreSQL, are gated by `TEST_DATABASE_URL` (skipped locally when unset so pure checks stay runnable), and run in the dedicated GitLab CI DB job where the runner is confirmed to support service containers.
+  - **Test split:** pure unit/characterization tests (Elo, validators, config parsing, serde/conversion, etc.) run everywhere with no services. Migration, constraint, query and concurrency tests (D1, D4, D6 and later DB work) require real PostgreSQL, are gated by `TEST_DATABASE_URL` (skipped locally when unset so pure checks stay runnable), and run in the dedicated GitLab CI DB job on a service-container-capable runner (verified by the Phase 0 smoke test before requiring the job).
   - **CI Postgres service:** the job declares an ephemeral `postgres:17-alpine` service container (same major version as dev/prod), passes job-local test DB credentials/URL through `TEST_DATABASE_URL`, waits for PostgreSQL readiness, and runs server-feature tests against that disposable service; it never targets a shared, dev or production database. The test harness creates an isolated ephemeral database/schema per test or test module using the production D1 migration runner, so PostgreSQL-specific behavior (generated columns, triggers, unique indexes, advisory/row locks, transactions) is exercised and tests can run deterministically; the service is discarded when the job ends. The CI DB job must fail (not silently pass) if DB tests are skipped because `TEST_DATABASE_URL` is missing or the harness did not execute any DB test.
-  - **Job rollout:** Phase 0 adds the reusable service-container job skeleton/wiring to the MR + default test stage with `TEST_DATABASE_URL` gating; actual DB integration tests land in Phase 3 and later phases and run in that job. Local DB testing uses an explicit `TEST_DATABASE_URL` (for example the dev Postgres or a local container), while pure unit tests remain service-free.
+  - **Job rollout:** Phase 0 adds a `TEST_DATABASE_URL`-gated `SELECT 1` SeaORM connectivity smoke test (plain connection, no D1 runner), plus the reusable service-container job skeleton/wiring to the MR + default test stage with `TEST_DATABASE_URL` gating; feature DB integration tests run under `TEST_DATABASE_URL` as their code lands (Phase 1 bootstrap failure, Phase 2 D4/D5, Phase 3 D1/D6/concurrency). The D1 migration runner isolation described above applies once D1 lands; pre-3a DB tests use isolated databases/schemas. Local DB testing uses an explicit `TEST_DATABASE_URL` (for example the dev Postgres or a local container), while pure unit tests remain service-free.
   - **Formatting baseline:** before logic changes in Phase 0, land exactly one mechanical `cargo fmt --all` commit containing formatting only (no behavior/dependency changes), record its full commit hash in `.git-blame-ignore-revs` (committed once the hash exists so `git blame`/reviewers can ignore the noise), and enable `cargo fmt --all -- --check` in CI and the local verification checklist. After that baseline, all Rust code is expected to be rustfmt-clean; the old touched-files-only convention ends and `AGENTS.md` formatting guidance is updated accordingly.
   - **Implications / rollback:** the formatting commit is isolated and revertible/ignorable via `.git-blame-ignore-revs`; formatting diffs stay out of later logic commits and CI rejects unformatted code. DB CI adds job time but no persistent infrastructure and forces tests to stay isolated and repeatable; future schema changes must keep DB tests and migrations compatible with the service container. `TEST_DATABASE_URL` remains optional for unit-only work outside CI, while CI always supplies it so the DB lane cannot rot.
 
@@ -178,7 +177,7 @@
 
 ## 4. Phased Execution Roadmap
 
-**Sequencing rule:** each phase lands as small commits with all checks green; do not mix mechanical formatting with logic. Each phase should be independently revertible.
+**Sequencing rule:** each phase lands as small commits with all checks green; do not mix mechanical formatting with logic. Each phase should be independently revertible. Each phase updates the `AGENTS.md`/`README.md` lines its changes invalidate in the same phase commit; 6b does final sync.
 
 | Phase | Focus | Risk | Rollback |
 |---|---|---|---|
@@ -204,10 +203,10 @@
 - all tracked `*.rs` files only in the isolated mechanical formatting commit
 
 **Checklist:**
-- [P0] Add an MR + default-branch `test` stage before `build-and-push` running `cargo check --all-targets`, wasm check, `cargo clippy --all-targets`, server tests, `cargo fmt --all -- --check`, and `dx check --web`. Current CI only builds/pushes on the default branch (`.gitlab-ci.yml:8-29`). Install the pinned Dioxus CLI `0.7.10` matching `Dockerfile:13`.
-- [P0] Implement the locked D8 formatting baseline first, before any behavior change: land one isolated mechanical `cargo fmt --all` commit (formatting only, no logic/dependency edits), record its full commit hash in `.git-blame-ignore-revs`, then enable the `cargo fmt --all -- --check` gate in CI and verification from the following commits onward; update `AGENTS.md` to state that `cargo fmt --all` is clean and enforced (replacing the touched-files-only note).
+- [P0] Implement the locked D8 formatting baseline first, before any behavior change: land one isolated mechanical `cargo fmt --all` commit (formatting only, no logic/dependency edits), record its full commit hash in `.git-blame-ignore-revs`, then enable the `cargo fmt --all -- --check` gate in CI and verification from the following commits onward; update `AGENTS.md` to state that `cargo fmt --all` is clean and enforced (replacing the touched-files-only note) and update `AGENTS.md:66` to reflect that CI now has a test stage.
+- [P0] Add an MR + default-branch `test` stage before `build-and-push` running `cargo check --all-targets`, wasm check, `cargo clippy --all-targets`, server tests, `cargo fmt --all -- --check`, and `dx check --web`. Current CI only builds/pushes on the default branch (`.gitlab-ci.yml:8-29`). The `test` job uses a CI `image` with C build tools/linker (`build-essential`) and `pkg-config` (e.g. non-slim `rust` image or project base image), installs the `wasm32-unknown-unknown` target and the pinned Dioxus CLI `0.7.10` matching `Dockerfile:13` (cached), and runs on a service-container-capable runner (verified by the Phase 0 smoke test below before requiring the job).
 - [P0] Characterization tests: `verify_game` all branches (`src/server/elo.rs:62-94`), `escape_like` (`src/server/db.rs:538-543`), cookie parsing (`src/server/auth.rs:78-87`), `sanitize_username` (`src/api/moderation.rs:119-149`), and edge cases for rounding/placement/MoV without changing math (`src/server/elo.rs:97-326`). Preserve the existing 13 Elo + 2 Argon2 tests (`src/server/elo.rs:328-486`, `src/server/auth.rs:652-686`).
-- [P1] Implement the locked D8 DB test job: add a GitLab CI service-container job using ephemeral `postgres:17-alpine` (the runner supports service containers), ready-wait before tests, and job-local `TEST_DATABASE_URL` credentials; keep DB tests gated by `TEST_DATABASE_URL` locally, make the CI DB job set it and fail if no DB tests execute, and never target a shared/dev/prod database. Add the reusable job skeleton/wiring now; actual DB integration and concurrency tests start in Phase 3.
+- [P1] Implement the locked D8 DB test job: add a GitLab CI service-container job with explicit `services: - name: postgres:17-alpine; alias: postgres` and job variables `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` matching `TEST_DATABASE_URL=postgres://user:pass@postgres:5432/db` (job-local credentials, never shared/dev/prod), wait for PostgreSQL with a `pg_isready`/TCP readiness loop before tests, and add a `TEST_DATABASE_URL`-gated `SELECT 1` SeaORM connectivity smoke test (plain connection, no D1 runner) so the CI non-skip guard passes from Phase 0 while local `cargo test` skips cleanly when unset. Make the CI DB job set `TEST_DATABASE_URL` and fail if zero DB tests execute. Phase 0 lands DB smoke test + service job; feature DB integration tests run under `TEST_DATABASE_URL` as their code lands (Phase 1 bootstrap failure, Phase 2 D4/D5, Phase 3 D1/D6/concurrency).
 - [P1] Ensure CI job caching is sensible and checks run on merge requests, not only after merge.
 
 **Risk / rollback:** Low. Revert CI/test commits; the formatting commit is isolated and mechanical and its hash is recorded in `.git-blame-ignore-revs` so history/blame can ignore it.
@@ -222,7 +221,7 @@ dx check --web
 cargo fmt --all -- --check   # D8 formatting gate (enforced after baseline commit)
 ```
 
-**Done when:** MR/default pipeline blocks on checks, including the D8 formatting gate and the ephemeral `postgres:17-alpine` DB test job wiring; the isolated formatting commit is landed and its hash recorded in `.git-blame-ignore-revs`; baseline is green; test count increases beyond 15; DB tests are gated by `TEST_DATABASE_URL` locally and CI supplies it through the service container with a non-skip guard; no runtime behavior changed.
+**Done when:** MR/default pipeline blocks on checks, including the D8 formatting gate, the ephemeral `postgres:17-alpine` DB test job wiring, and the `TEST_DATABASE_URL`-gated `SELECT 1` SeaORM connectivity smoke test; the isolated formatting commit is landed and its hash recorded in `.git-blame-ignore-revs`; baseline is green; test count increases beyond 15; DB tests are gated by `TEST_DATABASE_URL` locally (skipping cleanly when unset) and CI supplies it through the service container with a non-skip guard; no runtime behavior changed.
 
 ---
 
@@ -235,6 +234,7 @@ cargo fmt --all -- --check   # D8 formatting gate (enforced after baseline commi
 - `src/server/helloasso.rs`, `src/server/db.rs`, `src/server/auth.rs`, `src/server/access.rs`, `src/server/audit.rs`, `src/server/moderation.rs`, `src/server/utils.rs`
 - `src/api/auth.rs`, `src/main.rs`
 - `docker-compose.yml`, `compose-infra.yaml`, `.env.example` (new)
+- `AGENTS.md`
 
 **Checklist:**
 - [P0] Replace Helloasso env `unwrap()` with fallible config (`src/server/helloasso.rs:25-32`); validate `DATABASE_URL` is required and remove the hardcoded local fallback (`src/server/db.rs:48-50`). Locked policy: missing/invalid Helloasso env vars do NOT block startup; log a clear startup warning (no secret values) and fail cleanly with a user-safe `ServiceUnavailable` / login error only when unknown-email login is attempted (never panic). `DATABASE_URL` remains strict eager fail-fast.
@@ -252,6 +252,11 @@ cargo check --all-targets
 cargo check --target wasm32-unknown-unknown --no-default-features --features web
 cargo clippy --all-targets
 cargo test --no-default-features --features server
+cargo fmt --all -- --check
+# DB-backed tests (D8): Phase 1 bootstrap-failure DB test; pre-3a DB tests use isolated databases/schemas:
+TEST_DATABASE_URL=postgres://leaderboule:leaderboule@127.0.0.1:5432/leaderboule_test \
+  cargo test --no-default-features --features server
+dx check --web
 docker compose config
 ```
 Plus manual smoke: start with missing `DATABASE_URL` and DB down; confirm eager startup logs a clear error and exits non-zero before serving (not a panic, no lazy first-request init). Separately verify missing/invalid Helloasso vars do not block startup (clear warning without secret values), unknown-email login fails cleanly with a user-safe `ServiceUnavailable` / login error and never panics; start dev compose and confirm first unknown-email login works when slugs are configured and fails cleanly without panic when they are missing.
@@ -272,6 +277,7 @@ Plus manual smoke: start with missing `DATABASE_URL` and DB down; confirm eager 
 - `src/main.rs`
 - `compose-infra.yaml`, `.env.example`, `docker-compose.yml` (wire `PUBLIC_ORIGIN` for D7 Origin/Host enforcement: production `https://${HOST}`, dev `http://localhost:8080`)
 - `src/client/login.rs`, `src/client/account.rs`, `src/client/logout.rs`, `src/client/moderation.rs` (AppError call-site migration; login and moderation also cover the D4 forced-change prompt and one-time temporary-password display; moderation role controls reflect D5 env override)
+- `AGENTS.md`
 
 **Checklist:**
 
@@ -283,7 +289,7 @@ Plus manual smoke: start with missing `DATABASE_URL` and DB down; confirm eager 
   - **No limiter:** do not add app-level or edge rate limiting, `src/server/rate_limit.rs`, per-IP/per-account counters, lockouts, or rate-limit env/config; no endpoint returns `AppError::RateLimited` (the variant remains only for generic framework/upstream 429 mapping per D3). Document the accepted residual unthrottled login/password/Helloasso risk and single-instance Traefik topology.
   - **Origin/Host validation:** parse/validate `PUBLIC_ORIGIN` (optional comma-separated allowed origins; production `https://${HOST}`, dev default `http://localhost:8080`) in `src/server/config.rs` at startup; in `src/server/auth.rs` middleware reject state-changing `/api/*` requests (`POST`/`PUT`/`PATCH`/`DELETE`) with 403 when `Origin` is missing/mismatched or `Host` does not match, before handlers run (`src/server/auth.rs:221-284`). Keep `SameSite=Lax` (`src/server/auth.rs:176`), add no CORS headers, and ignore `X-Forwarded-*` headers for security decisions (single instance behind Traefik preserves public Host/Origin).
   - **Password max length:** add a maximum password length (e.g. 128 characters) checked before Argon2 on create/change and D4 temporary-password rotation (`src/server/auth.rs:579-584`), returning a validation error without hashing; keep min 8 until Phase 4 centralizes validators.
-  - **Deploy wiring (same phase):** add `PUBLIC_ORIGIN=https://${HOST}` to `compose-infra.yaml` (and `PUBLIC_ORIGIN=http://localhost:8080` to `.env.example` / dev `docker-compose.yml` as needed) in the same phase that enables Origin/Host enforcement so deployments between Phases 2 and 6 cannot break login/mutations; verify with `docker compose config`.
+  - **Deploy wiring (same phase):** add `PUBLIC_ORIGIN=https://${HOST}` to `compose-infra.yaml` (and `PUBLIC_ORIGIN=http://localhost:8080` to `.env.example` / dev `docker-compose.yml` as needed) in the same phase that enables Origin/Host enforcement so deployments between Phases 2 and 6 cannot break login/mutations; verify with `docker compose -f compose-infra.yaml config` (prod; required env vars set) and `docker compose config` (dev).
 - [P1] Enforce username validation server-side on both self-service and moderation paths (`src/api/moderation.rs:119-149`, `src/server/auth.rs:443-518`, `src/server/moderation.rs:343-363`); enforce generated username length against `src/init.sql:35` (`src/server/auth.rs:395-405`).
 - [P1] Bound pagination and search inputs (`src/server/db.rs:211,455`, `src/server/moderation.rs:136,688,1043`) to prevent negative-offset cast errors and oversized queries.
 
@@ -309,11 +315,18 @@ cargo check --all-targets
 cargo check --target wasm32-unknown-unknown --no-default-features --features web
 cargo clippy --all-targets
 cargo test --no-default-features --features server
+cargo fmt --all -- --check
+# DB-backed tests (D8): D4/D5 tests; pre-3a DB tests use isolated databases/schemas:
+TEST_DATABASE_URL=postgres://leaderboule:leaderboule@127.0.0.1:5432/leaderboule_test \
+  cargo test --no-default-features --features server
+dx check --web
 docker compose config
+docker compose -f compose-infra.yaml config   # with required env vars set
+! docker compose -f compose-infra.yaml config # expected failure when a required env var is unset/empty
 ```
-Plus tests/manual checks: `docker compose config` confirms `PUBLIC_ORIGIN` is wired (`https://${HOST}` in `compose-infra.yaml`; `http://localhost:8080` in `.env.example` / dev `docker-compose.yml`); 2a `AppError` serde/status/`From<ServerFnError>` tests pass (including the pinned `dioxus = 0.7.10` typed-error round-trip test) and migrated auth/moderation endpoints return no raw internals; token/PII and temporary passwords absent from logs/audit rows; password change invalidates old sessions; D4 admin reset generates a random temporary password shown once to the admin, replaces/inserts `user_creds` with `must_change_password = true`, and revokes sessions; login with a temporary password creates no session and enters the forced new-password prompt; completing rotation validates policy (including password max length before Argon2), rejects the temporary password as the new one, atomically replaces the hash, clears the flag, creates the normal session, and invalidates the temporary password; passwordless/old-reset accounts cannot claim themselves and require admin reset; self-reset path and no-email-verification flow work; D5 env parsing/effective admin override works with no DB role writes at startup/login/new-user creation; removing an env-only admin revokes admin, removing a persisted admin does not rewrite `role` but lifts env protection so demotion works, and persisted admin rows stay until manual demotion; `ADMIN_EMAILS` removal behavior matches D5; D7 has no rate limiter/counter/lockout state and no `RateLimited` emission, valid same-origin state-changing `/api/*` passes, missing/mismatched Origin or mismatched Host is rejected 403, GET/static requests are unaffected, X-Forwarded headers are ignored, and oversized passwords are rejected before hashing; oversized page/search rejected; username sanitizer enforced server-side.
+Plus tests/manual checks: `docker compose -f compose-infra.yaml config` (with required env vars set) confirms `PUBLIC_ORIGIN` is wired (`https://${HOST}` in `compose-infra.yaml`) and `! docker compose -f compose-infra.yaml config` fails when required vars are unset/empty, while `docker compose config` confirms dev wiring (`http://localhost:8080` in `.env.example` / dev `docker-compose.yml`); 2a `AppError` serde/status/`From<ServerFnError>` tests pass (including the pinned `dioxus = 0.7.10` typed-error round-trip test) and migrated auth/moderation endpoints return no raw internals; token/PII and temporary passwords absent from logs/audit rows; password change invalidates old sessions; D4 admin reset generates a random temporary password shown once to the admin, replaces/inserts `user_creds` with `must_change_password = true`, and revokes sessions; login with a temporary password creates no session and enters the forced new-password prompt; completing rotation validates policy (including password max length before Argon2), rejects the temporary password as the new one, atomically replaces the hash, clears the flag, creates the normal session, and invalidates the temporary password; passwordless/old-reset accounts cannot claim themselves and require admin reset; self-reset path and no-email-verification flow work; D5 env parsing/effective admin override works with no DB role writes at startup/login/new-user creation; removing an env-only admin revokes admin, removing a persisted admin does not rewrite `role` but lifts env protection so demotion works, and persisted admin rows stay until manual demotion; `ADMIN_EMAILS` removal behavior matches D5; D7 has no rate limiter/counter/lockout state and no `RateLimited` emission, valid same-origin state-changing `/api/*` passes, missing/mismatched Origin or mismatched Host is rejected 403, GET/static requests are unaffected, X-Forwarded headers are ignored, and oversized passwords are rejected before hashing; oversized page/search rejected; username sanitizer enforced server-side.
 
-**Done when:** all listed P1 findings in 2a and 2b are fixed (including locked D4 temporary-password reset/forced rotation, locked D5 env override semantics, and locked D7 no-rate-limit + Origin/Host + password max-length behavior; residual first-login Helloasso email-trust and unthrottled-auth risks explicitly documented); `PUBLIC_ORIGIN` is wired for production and dev in the same phase that enables Origin/Host enforcement and confirmed by `docker compose config`; the `AppError` foundation compiles for server and wasm and migrated auth/moderation endpoints return no raw internals; no sensitive logs; tests cover session revocation, D4 reset/rotation flow, D5 env-admin semantics (effective override, non-persistence, removal/protection), D7 Origin/Host/password-bound behavior (with no rate limiter), validation bounds, and error mapping; checks green.
+**Done when:** all listed P1 findings in 2a and 2b are fixed (including locked D4 temporary-password reset/forced rotation, locked D5 env override semantics, and locked D7 no-rate-limit + Origin/Host + password max-length behavior; residual first-login Helloasso email-trust and unthrottled-auth risks explicitly documented); `PUBLIC_ORIGIN` is wired for production and dev in the same phase that enables Origin/Host enforcement and confirmed by `docker compose -f compose-infra.yaml config` (prod) and `docker compose config` (dev); the `AppError` foundation compiles for server and wasm and migrated auth/moderation endpoints return no raw internals; no sensitive logs; tests cover session revocation, D4 reset/rotation flow, D5 env-admin semantics (effective override, non-persistence, removal/protection), D7 Origin/Host/password-bound behavior (with no rate limiter), validation bounds, and error mapping; checks green.
 
 ---
 
@@ -330,6 +343,7 @@ Plus tests/manual checks: `docker compose config` confirms `PUBLIC_ORIGIN` is wi
 - `src/init.sql` (removed; schema content moves to `migrations/0001_baseline.sql`; no direct runtime execution)
 - `src/server/test_support.rs` (new, `cfg(test)`)
 - `src/server/entities/*` only if a later migration adds/changes columns (the D4 `user_creds.must_change_password` column is already added in Phase 2 and captured in `0001_baseline.sql`)
+- `AGENTS.md`, `README.md`
 
 **Checklist:**
 
@@ -371,14 +385,16 @@ cargo check --all-targets
 cargo check --target wasm32-unknown-unknown --no-default-features --features web
 cargo clippy --all-targets
 cargo test --no-default-features --features server
+cargo fmt --all -- --check
+dx check --web
 # DB-backed tests (D8): local run against an explicit throwaway test DB;
 # CI supplies TEST_DATABASE_URL from the ephemeral postgres:17-alpine service:
 TEST_DATABASE_URL=postgres://leaderboule:leaderboule@127.0.0.1:5432/leaderboule_test \
   cargo test --no-default-features --features server
 ```
-Add DB tests for: fresh DB applying `0001_baseline`; existing production-like schema being verified and baseline-marked without DDL replay (including the D4 `user_creds.must_change_password` column); failed baseline verification aborting; a migration failure causing eager startup to exit non-zero before serving (D2); checksum drift and concurrent migration attempts; D6 `0002` normalizing legacy mixed-case emails in place with IDs/relations preserved, defensive duplicate guard aborting without merge/delete, unique `lower(email)` index rejecting case variants, canonical login with mixed-case/whitespace input, Helloasso comparison casing, and env-admin matching; D4 temporary-password reset/forced-rotation transaction/concurrency and redaction; concurrent `register_game` cooldown/Elo; concurrent update/delete of same game; `update_stats` vs `register_game`; and `list_games` out-of-range total. All these DB-backed tests run in the locked D8 CI service-container job against an ephemeral database isolated per test/test module via the D1 migration runner. Use `EXPLAIN` on hot queries.
+Add DB tests for: fresh DB applying `0001_baseline`; existing production-like schema being verified and baseline-marked without DDL replay (including the D4 `user_creds.must_change_password` column); failed baseline verification aborting; a migration failure causing eager startup to exit non-zero before serving (D2); checksum drift and concurrent migration attempts; D6 `0002` normalizing legacy mixed-case emails in place with IDs/relations preserved, defensive duplicate guard aborting without merge/delete, unique `lower(email)` index rejecting case variants, canonical login with mixed-case/whitespace input, Helloasso comparison casing, and env-admin matching; D4 temporary-password reset/forced-rotation concurrency/transaction stress and redaction; concurrent `register_game` cooldown/Elo; concurrent update/delete of same game; `update_stats` vs `register_game`; and `list_games` out-of-range total. All these DB-backed tests run in the locked D8 CI service-container job against an ephemeral database isolated per test/test module via the D1 migration runner. Use `EXPLAIN` on hot queries.
 
-**Done when:** fresh DB applies `0001_baseline` and subsequent migrations; existing production DB is verified, baseline-marked without DDL replay, and receives pending migrations with data preserved (no reset); migration failure exits eager startup non-zero before serving (D2); migration tests cover baseline verification (including D4 column), checksum drift, advisory lock and the D6 normalization/index/duplicate guard; D4 reset/rotation DB tests pass; D6 email normalization is implemented at all boundaries with case-insensitive lookup/Helloasso matching and canonical stored/displayed emails; concurrency tests show no lost updates/double reversal/cooldown bypass; pool timeouts configurable; modules split and compile; no raw SQL/PII in logs; all checks green.
+**Done when:** fresh DB applies `0001_baseline` and subsequent migrations; existing production DB is verified, baseline-marked without DDL replay, and receives pending migrations with data preserved (no reset); migration failure exits eager startup non-zero before serving (D2); migration tests cover baseline verification (including D4 column), checksum drift, advisory lock and the D6 normalization/index/duplicate guard; D4 rotation concurrency/redaction DB tests pass; D6 email normalization is implemented at all boundaries with case-insensitive lookup/Helloasso matching and canonical stored/displayed emails; concurrency tests show no lost updates/double reversal/cooldown bypass; pool timeouts configurable; modules split and compile; no raw SQL/PII in logs; all checks green.
 
 ---
 
@@ -409,6 +425,10 @@ cargo check --all-targets
 cargo check --target wasm32-unknown-unknown --no-default-features --features web
 cargo clippy --all-targets
 cargo test --no-default-features --features server
+cargo fmt --all -- --check
+# DB-backed tests (D8): auth/error boundary tests:
+TEST_DATABASE_URL=postgres://leaderboule:leaderboule@127.0.0.1:5432/leaderboule_test \
+  cargo test --no-default-features --features server
 dx check --web
 ```
 Add unit tests for all shared validators, `AppError` serde/status/`From<ServerFnError>` mapping and server redaction, plus DB-backed tests for auth/error boundaries; verify every moderation endpoint still rejects non-admin and unauthenticated callers with `AppError::Unauthenticated`/`Forbidden` rather than raw errors.
@@ -439,6 +459,7 @@ Add unit tests for all shared validators, `AppError` serde/status/`From<ServerFn
 - [P1] Remove the 20 Hz unbounded 404 animation (`src/client/page_not_found.rs:5-18`); replace with CSS animation or bounded state honoring `prefers-reduced-motion`, and avoid showing it as a side effect of non-admin moderation guard (`src/client/moderation.rs:37`).
 
 #### 5b — Shared UI primitives & deduplication
+*(Gate: run `dx build --web --release`)*
 - [P2] Extract a destructive-action confirmation component with cancel/timeout and add Ban confirmation/hide irrelevant duration (`src/client/moderation.rs:550-556,580-606,862-890,971-994,1280-1301`, duration/kind `src/client/moderation.rs:408-412,527-538`).
 - [P2] **Game card & UI element deduplication — one canonical component per repeated pattern:** the goal is to remove duplicate markup and logic rather than merely moving files, so History, Leaderboard, Account and Moderation share the same visual grammar and behavior. Concrete targets:
   - **Game card & player rows:** extract one shared, domain-neutral `GameCard` into `src/client/components/game_card.rs` unifying `GameCard` (`src/client/history.rs:60-114`) and `GameAdminCard` (`src/client/moderation.rs:961-1052`): score/time/recorded-by header, winning/losing player rows and Elo-change display. Keep moderation mutations/actions (`Modifier`/`Supprimer`, `src/client/moderation.rs:1006-1023`) and delete confirmation/feedback outside the presentational card via action/footer props or slots. Unify the duplicated player + Elo-change rows currently rendered as `players-entry`/`players-elo-change` (`src/client/history.rs:85-109`) versus `moderation-chip`/`chip-elo` (`src/client/moderation.rs:1025-1047`) behind one shared player-row/chip component and one set of CSS classes; remove dead commented `won`/`lost` markup at `src/client/history.rs:88,101`.
@@ -477,6 +498,7 @@ cargo check --all-targets
 cargo check --target wasm32-unknown-unknown --no-default-features --features web
 cargo clippy --all-targets
 cargo test --no-default-features --features server
+cargo fmt --all -- --check
 dx check --web
 dx build --web --release
 ```
@@ -494,8 +516,7 @@ Manual browser checks: keyboard-only player selection and forms, pinch zoom, the
 - `.gitlab-ci.yml`, `Dockerfile`, `.dockerignore`
 - `docker-compose.yml`, `compose-infra.yaml`
 - `Cargo.toml`, `Cargo.lock` (if dependencies change)
-- `README.md`, `AGENTS.md`, `.env.example` (if not added in Phase 1)
-- `rust-toolchain.toml` (new, if pinning toolchain)
+- `README.md`, `AGENTS.md`, `.env.example`
 - `src/main.rs` (security headers, health route), `src/server/mod.rs` (health helper if needed)
 
 **Checklist:**
@@ -503,7 +524,7 @@ Manual browser checks: keyboard-only player selection and forms, pinch zoom, the
 #### 6a — CI, Docker, immutable deploys, headers & readiness
 > **Review gate:** Run `rust-reviewer` + `security-auditor` after this session because it touches container hardening, CSP/security headers, and image pinning.
 
-- [P1] CI finalization: MR + default checks from Phase 0 (including the D8 `cargo fmt --all -- --check` gate and ephemeral `postgres:17-alpine` DB test job) plus dependency/image security audit (`cargo audit` or `cargo deny`, Trivy/Grype/SBOM); build Docker on MR without pushing if runner permits; push only default branch with immutable `$CI_COMMIT_SHORT_SHA` + `latest` alias; keep registry cache and retain deployed/rollback SHA tags (`.gitlab-ci.yml:1-29`).
+- [P1] CI finalization: MR + default checks from Phase 0 (including the D8 `cargo fmt --all -- --check` gate and ephemeral `postgres:17-alpine` DB test job) plus dependency/image security audit (`cargo audit`, Trivy/Grype/SBOM); build Docker on MR without pushing if runner permits; push only default branch with immutable `$CI_COMMIT_SHORT_SHA` + `latest` alias; keep registry cache and retain deployed/rollback SHA tags (`.gitlab-ci.yml:1-29`).
 - [P1] Docker safety: preserve steps 9–12 and final grep assertions (`Dockerfile:48-72`); add runtime assertions for `public/landing.html` and `public/style.css` because missing landing silently returns 200 fallback (`src/main.rs:40-46`); pin base images by digest and pin/verify the `cargo-binstall` installer instead of `curl | bash` from `main` (`Dockerfile:10,24,79`); correct misleading “Debian 13.6” comments; verify whether `libssl-dev`/`libssl3` are still needed (`Dockerfile:18,84`) given `runtime-tokio-rustls` (`Cargo.toml:29`); expand `.dockerignore` to exclude compose/CI/docs copied by `COPY . .` (`Dockerfile:61`, `.dockerignore:1-8`); add `HEALTHCHECK`/compose healthcheck.
 - [P1] Production compose: implement locked D9 immutable SHA pinning — `compose-infra.yaml` uses `registry.gitlab.com/sia-insa-lyon/va/petanque-insa-club:${IMAGE_TAG:?...}` with required-variable syntax, no `:latest` reference, and `pull_policy: always`, while the deployment workflow updates `IMAGE_TAG` to the successful default-branch `$CI_COMMIT_SHORT_SHA` and rolls back by restoring the previous SHA (`compose-infra.yaml:6-7`, `.gitlab-ci.yml:25-26`); reject empty/`latest` values; use required-variable syntax for secrets/DB vars and verify/retain the `PUBLIC_ORIGIN=https://${HOST}` wiring for the D7 Origin/Host check introduced in Phase 2 (`compose-infra.yaml:17-24`, `docker-compose.yml:9-12,31-34`); add healthchecks and container hardening (`read_only`, `cap_drop`, `no-new-privileges`, resource limits) where compatible (`compose-infra.yaml:5-31`); consider binding dev Postgres to `127.0.0.1` or documenting exposure (`docker-compose.yml:12`).
 - [P2] Security headers middleware in `src/main.rs:50-53`: CSP, `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`, frame-ancestors; handle inline theme scripts via hashes or external files (`index.html:16-30`, `public/landing.html:13-27`); HSTS at Traefik if TLS terminates there.
@@ -511,8 +532,7 @@ Manual browser checks: keyboard-only player selection and forms, pinch zoom, the
 
 #### 6b — Dependency hygiene & final documentation sync
 - [P2] Dependency hygiene: move `reqwest` to non-wasm target dependencies (`Cargo.toml:11`; used only in `src/server/helloasso.rs:55`, `src/server/auth.rs:25`); narrow `tokio` from `features = ["full"]` (`Cargo.toml:34`) after checking usage; align duplicate `reqwest`/`gloo-timers`/`tower-http` versions where feasible (`Cargo.lock:1756,1768,3083,3127,4261,4288`). Keep Dioxus pin (`Cargo.toml:10`), Docker CLI pin (`Dockerfile:13`), and `strip = "debuginfo"` (`Cargo.toml:51`).
-- [P2] Documentation: update `AGENTS.md:49` (only dev compose omitted slugs; fixed), `AGENTS.md:12,36` (tests include auth and new DB tests; D8 `TEST_DATABASE_URL` DB test gating, ephemeral `postgres:17-alpine` CI service, rustfmt baseline and `.git-blame-ignore-revs`), document the locked D1 migration module (`migrations/*.sql`, production baseline-marking, checksums/advisory lock, forward-only changes, no `init.sql` runtime bootstrap), eager fail-fast startup (D2: DB init before serving, non-zero exit on failure, no lazy init/retry; `AGENTS.md:42-45`), locked D4 admin password reset (one-time temporary password returned to admin, forced first-login definitive password change, no email verification, accepted residual first-login Helloasso email-trust risk), locked D5 `ADMIN_EMAILS` semantics (runtime admin override read at startup, never persisted into `users.role`, removal revokes override on restart, persisted admin rows stay until manually demoted, env protection lifted on removal, legacy synced rows treated as persisted admins), locked D6 email case normalization (canonical trim/lowercase at boundaries, legacy rows normalized in `0002`, unique `lower(email)` index, legacy data confirmed duplicate-free, case-insensitive lookup/Helloasso matching), and locked D7 semantics (no app/edge rate limiting—accepted unthrottled login/password/Helloasso risk—single instance behind Traefik, Origin/Host validation using `PUBLIC_ORIGIN`, password max length before Argon2, `PUBLIC_ORIGIN` env in deployment docs), CI stages (`AGENTS.md:66`), production env (`README.md:12-25` omits `HOST`, `POSTGRES_HOST`, `TZ`, `PUBLIC_ORIGIN` required by `compose-infra.yaml`), D9 image-tag workflow (`IMAGE_TAG` required variable set to `$CI_COMMIT_SHORT_SHA` by the deployment workflow, `latest` alias only, no fallback to `latest`, deterministic rollback by restoring previous SHA, SHA tag retention), and `.env.example`; optionally correct `ELO_SYSTEM.md:387` complexity note.
-- [P3] Add Docker cache mounts if desired; keep comments accurate (`Dockerfile:3`).
+- [P2] Documentation: update `AGENTS.md:48-49` (remove the persisted DB role-sync statement and the Helloasso `unwrap()` panic/slugs warning; dev compose now forwards all four vars), `AGENTS.md:12,36` (tests include auth and new DB tests; D8 `TEST_DATABASE_URL` DB test gating, ephemeral `postgres:17-alpine` CI service, rustfmt baseline and `.git-blame-ignore-revs`), `README.md:27-33` (migrations/eager startup and D5 runtime override), document the locked D1 migration module (`migrations/*.sql`, production baseline-marking, checksums/advisory lock, forward-only changes, no `init.sql` runtime bootstrap), eager fail-fast startup (D2: DB init before serving, non-zero exit on failure, no lazy init/retry; `AGENTS.md:42-45`), locked D4 admin password reset (one-time temporary password returned to admin, forced first-login definitive password change, no email verification, accepted residual first-login Helloasso email-trust risk), locked D5 `ADMIN_EMAILS` semantics (runtime admin override read at startup, never persisted into `users.role`, removal revokes override on restart, persisted admin rows stay until manually demoted, env protection lifted on removal, legacy synced rows treated as persisted admins), locked D6 email case normalization (canonical trim/lowercase at boundaries, legacy rows normalized in `0002`, unique `lower(email)` index, legacy data confirmed duplicate-free, case-insensitive lookup/Helloasso matching), and locked D7 semantics (no app/edge rate limiting—accepted unthrottled login/password/Helloasso risk—single instance behind Traefik, Origin/Host validation using `PUBLIC_ORIGIN`, password max length before Argon2, `PUBLIC_ORIGIN` env in deployment docs), CI stages (`AGENTS.md:66`), production env (`README.md:12-25` omits `HOST`, `POSTGRES_HOST` and `PUBLIC_ORIGIN` (plus `POSTGRES_USER`/`POSTGRES_PASSWORD`/`POSTGRES_DB` already listed); note `TZ` is fixed to `Europe/Paris` in `compose-infra.yaml`), D9 image-tag workflow (`IMAGE_TAG` required variable set to `$CI_COMMIT_SHORT_SHA` by the deployment workflow, `latest` alias only, no fallback to `latest`, deterministic rollback by restoring previous SHA, SHA tag retention), and `.env.example`.
 
 **Risk / rollback:** Low–Medium. Config/docs revert easily; immutable D9 SHA tags pinned through `IMAGE_TAG` give deterministic deployment rollback by restoring the previous variable value.
 
@@ -522,14 +542,15 @@ cargo check --all-targets
 cargo check --target wasm32-unknown-unknown --no-default-features --features web
 cargo clippy --all-targets
 cargo test --no-default-features --features server
+cargo fmt --all -- --check
+dx check --web
 dx build --web --release
-docker compose config
+docker compose -f compose-infra.yaml config   # with required env vars set
+! docker compose -f compose-infra.yaml config # expected failure when a required env var is unset/empty
 # CI / local image build:
 docker buildx build --platform linux/amd64 .
-# if adopted:
 cargo audit
-cargo deny check
 ```
-Staging smoke: verify `compose-infra.yaml` fails when `IMAGE_TAG` is unset/`latest` and references no `:latest` image, deploy a pinned `$CI_COMMIT_SHORT_SHA` via the deployment workflow's `IMAGE_TAG` variable, verify `docker compose config` confirms the `PUBLIC_ORIGIN` wiring introduced in Phase 2, verify startup exits non-zero before serving when DB is unavailable (D2), verify healthcheck/readiness after eager initialization, security headers, landing asset present, login/moderation flows, and rollback by restoring the previous SHA `IMAGE_TAG` variable value and recreating the container.
+Staging smoke: verify `docker compose -f compose-infra.yaml config` succeeds with required env vars set and fails (`! docker compose -f compose-infra.yaml config`) when `IMAGE_TAG` is unset/empty while referencing no `:latest` image, deploy a pinned `$CI_COMMIT_SHORT_SHA` via the deployment workflow's `IMAGE_TAG` variable, verify `docker compose -f compose-infra.yaml config` confirms the `PUBLIC_ORIGIN` wiring introduced in Phase 2, verify startup exits non-zero before serving when DB is unavailable (D2), verify healthcheck/readiness after eager initialization, security headers, landing asset present, login/moderation flows, and rollback by restoring the previous SHA `IMAGE_TAG` variable value and recreating the container.
 
-**Done when:** all 6a/6b items are complete; MR and default pipelines run all checks (including `cargo fmt --all -- --check` and D8 ephemeral Postgres service DB tests) and security audits; image build is reproducible with pinned bases/installer and preserved dummy-cleanup/grep safety; production compose requires an explicit immutable SHA `IMAGE_TAG` updated by the deployment workflow with no `:latest` fallback, retains the `PUBLIC_ORIGIN` wiring from Phase 2, and rollback via restoring the previous SHA is verified; healthchecks and headers present; docs match actual commands/env; `AGENTS.md` updated; all checks green.
+**Done when:** all 6a/6b items are complete; MR and default pipelines run all checks (including `cargo fmt --all -- --check` and D8 ephemeral Postgres service DB tests) and the `cargo audit` security audit; image build is reproducible with pinned bases/installer and preserved dummy-cleanup/grep safety; production compose requires an explicit immutable SHA `IMAGE_TAG` updated by the deployment workflow with no `:latest` fallback, retains the `PUBLIC_ORIGIN` wiring from Phase 2, and rollback via restoring the previous SHA is verified; healthchecks and headers present; docs match actual commands/env; `AGENTS.md` updated; all checks green.
