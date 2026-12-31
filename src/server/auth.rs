@@ -433,12 +433,12 @@ pub mod middleware {
         forbidden_json("Origine ou hôte de la requête non autorisé")
     }
 
-    fn forbidden_json(message: &'static str) -> Response {
+    pub(super) fn forbidden_json(message: &'static str) -> Response {
         Response::builder()
             .status(axum::http::StatusCode::FORBIDDEN)
             .header(axum::http::header::CONTENT_TYPE, "application/json")
             .body(axum::body::Body::from(format!(
-                r#"{{"error":"{message}"}}"#
+                r#"{{"message":"{message}","code":403}}"#
             )))
             .unwrap_or_else(|_| Response::new(axum::body::Body::empty()))
     }
@@ -546,9 +546,9 @@ pub mod account {
                 }
 
                 let user_id = create_user_record_in_db(payer).await?;
-                credentials::create(user_id, password)
-                    .await?
-                    .map_err(ServerFnError::new)?;
+                if let Err(error) = credentials::create(user_id, password).await? {
+                    return Ok(Err(error));
+                }
 
                 Ok(Ok(user_id))
             }
@@ -621,20 +621,20 @@ pub mod account {
             Err(error) => return Ok(Err(error)),
         };
 
-        user::ActiveModel {
+        let updated = user::ActiveModel {
             id: Set(user_id),
             username: Set(username.clone()),
             ..Default::default()
         }
         .update(db::get().await?)
-        .await
-        .map_err(|error| {
+        .await;
+
+        if let Err(error) = updated {
             if error.to_string().contains("users_username_unique") {
-                ServerFnError::new("Ce nom d'utilisateur est déjà utilisé")
-            } else {
-                db::db_err(error)
+                return Ok(Err("Ce nom d'utilisateur est déjà utilisé".to_string()));
             }
-        })?;
+            return Err(db::db_err(error));
+        }
 
         debug!("AUTH : nom d'utilisateur modifié pour l'utilisateur {user_id}");
 
@@ -714,6 +714,8 @@ pub mod account {
 pub mod credentials {
     use super::*;
 
+    const MAX_PASSWORD_CHARS: usize = 128;
+
     /// Crée un hash à partir d'un mot de passe.
     ///
     /// Argon2 est volontairement exécuté sur un thread bloquant pour ne pas
@@ -745,6 +747,10 @@ pub mod credentials {
         user_id: Uuid,
         password: &str,
     ) -> Result<UserAuthTry, ServerFnError> {
+        if password.chars().count() > MAX_PASSWORD_CHARS {
+            return Ok(UserAuthTry::WrongPassword);
+        }
+
         let user_cred_record = user_cred::Entity::find()
             .filter(user_cred::Column::UserId.eq(user_id))
             .one(conn)
@@ -783,7 +789,7 @@ pub mod credentials {
         if length < 8 {
             return Err("Mot de passe trop court".to_string());
         }
-        if length > 128 {
+        if length > MAX_PASSWORD_CHARS {
             return Err("Mot de passe trop long".to_string());
         }
         Ok(())
@@ -899,7 +905,7 @@ mod tests {
     use super::{
         account::{generate_username, validate_and_sanitize_username},
         credentials,
-        middleware::{check_origin_host, is_api_path, OriginCheckError},
+        middleware::{check_origin_host, forbidden_json, is_api_path, OriginCheckError},
         session, Argon2, PasswordHash, PasswordVerifier, SessionToken,
     };
 
@@ -1071,6 +1077,40 @@ mod tests {
         assert!(credentials::verify_password_validity(&"a".repeat(129)).is_err());
         assert!(credentials::verify_password_validity(&"é".repeat(128)).is_ok());
         assert!(credentials::verify_password_validity(&"é".repeat(129)).is_err());
+    }
+
+    #[tokio::test]
+    async fn verify_with_conn_rejects_passwords_longer_than_max_before_argon2() {
+        let Some(database) = setup_database().await else {
+            return;
+        };
+
+        let boundary_password = "a".repeat(128);
+        let oversized_password = "a".repeat(129);
+
+        // Hash direct d'un mot de passe hors limite : sans plafond préalable,
+        // Argon2 l'accepterait ; la vérification doit le refuser avant le hachage.
+        let oversized_user = seed_user(&database, "oversized-password", &oversized_password).await;
+        assert!(matches!(
+            credentials::verify_with_conn(
+                &database.connection,
+                oversized_user,
+                &oversized_password
+            )
+            .await
+            .expect("vérification impossible"),
+            super::UserAuthTry::WrongPassword
+        ));
+
+        let boundary_user = seed_user(&database, "boundary-password", &boundary_password).await;
+        assert!(matches!(
+            credentials::verify_with_conn(&database.connection, boundary_user, &boundary_password)
+                .await
+                .expect("vérification impossible"),
+            super::UserAuthTry::Success(_)
+        ));
+
+        database.cleanup().await;
     }
 
     #[test]
@@ -1251,6 +1291,34 @@ mod tests {
         assert!(!is_api_path("/"));
         assert!(!is_api_path("/assets/main.css"));
         assert!(!is_api_path("/moderation"));
+    }
+
+    #[tokio::test]
+    async fn forbidden_json_uses_dioxus_error_payload_shape() {
+        use crate::api::error::AppError;
+        use dioxus::fullstack::encoding::{Encoding, JsonEncoding};
+        use dioxus::fullstack::ErrorPayload;
+        use dioxus::server::axum::body::to_bytes;
+
+        for message in [
+            "Accès réservé aux administrateurs",
+            "Origine ou hôte de la requête non autorisé",
+        ] {
+            let response = forbidden_json(message);
+            assert_eq!(
+                response.status(),
+                dioxus::server::axum::http::StatusCode::FORBIDDEN
+            );
+            let body = to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("lecture du corps impossible");
+            let payload: ErrorPayload<AppError> =
+                JsonEncoding::decode(body).expect("ErrorPayload Dioxus attendu");
+            let json = serde_json::to_value(payload).expect("sérialisation ErrorPayload");
+            assert_eq!(json["code"].as_u64(), Some(403));
+            assert_eq!(json["message"].as_str(), Some(message));
+            assert!(json.get("data").is_none());
+        }
     }
 
     #[tokio::test]

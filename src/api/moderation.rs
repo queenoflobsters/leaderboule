@@ -3,7 +3,10 @@
 use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::api::types::{SanctionKind, UserRole, UserStatus};
+use crate::api::{
+    error::AppError,
+    types::{SanctionKind, UserRole, UserStatus},
+};
 
 /// Résumé d'un utilisateur dans la liste de modération.
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq)]
@@ -154,18 +157,26 @@ pub async fn moderation_list_users(
     search: String,
     status: Option<UserStatus>,
     page: u64,
-) -> Result<ModerationUserPage, ServerFnError> {
-    use crate::server::{access, moderation};
-    let actor = access::require_admin().await?;
-    moderation::list_users(&actor, search, status, page).await
+) -> Result<ModerationUserPage, AppError> {
+    use crate::server::{access, error as server_error, moderation};
+    let actor = access::require_admin()
+        .await
+        .map_err(|error| server_error::sanitize_server_fn_error("moderation::list_users", error))?;
+    moderation::list_users(&actor, search, status, page)
+        .await
+        .map_err(|error| server_error::sanitize_server_fn_error("moderation::list_users", error))
 }
 
 /// Détail d'un utilisateur et de son activité.
 #[server]
-pub async fn moderation_get_user(user_id: String) -> Result<ModerationUserDetail, ServerFnError> {
-    use crate::server::{access, moderation};
-    let actor = access::require_admin().await?;
-    moderation::get_user_detail(&actor, user_id).await
+pub async fn moderation_get_user(user_id: String) -> Result<ModerationUserDetail, AppError> {
+    use crate::server::{access, error as server_error, moderation};
+    let actor = access::require_admin()
+        .await
+        .map_err(|error| server_error::sanitize_server_fn_error("moderation::get_user", error))?;
+    moderation::get_user_detail(&actor, user_id)
+        .await
+        .map_err(|error| server_error::sanitize_server_fn_error("moderation::get_user", error))
 }
 
 /// Modifie l'Elo et les compteurs d'un utilisateur.
@@ -173,10 +184,17 @@ pub async fn moderation_get_user(user_id: String) -> Result<ModerationUserDetail
 pub async fn moderation_update_stats(
     user_id: String,
     update: UserStatsUpdate,
-) -> Result<Result<(), String>, ServerFnError> {
-    use crate::server::{access, moderation};
-    let actor = access::require_admin().await?;
-    moderation::update_stats(&actor, user_id, update).await
+) -> Result<(), AppError> {
+    use crate::server::{access, error as server_error, moderation};
+    let actor = access::require_admin().await.map_err(|error| {
+        server_error::sanitize_server_fn_error("moderation::update_stats", error)
+    })?;
+    let result = moderation::update_stats(&actor, user_id, update)
+        .await
+        .map_err(|error| {
+            server_error::sanitize_server_fn_error("moderation::update_stats", error)
+        })?;
+    result.map_err(map_moderation_error)
 }
 
 /// Force le changement du nom d'utilisateur.
@@ -184,31 +202,45 @@ pub async fn moderation_update_stats(
 pub async fn moderation_change_username(
     user_id: String,
     new_username: String,
-) -> Result<Result<String, String>, ServerFnError> {
-    use crate::server::{access, moderation};
-    let actor = access::require_admin().await?;
-    moderation::change_username(&actor, user_id, new_username).await
+) -> Result<String, AppError> {
+    use crate::server::{access, error as server_error, moderation};
+    let actor = access::require_admin().await.map_err(|error| {
+        server_error::sanitize_server_fn_error("moderation::change_username", error)
+    })?;
+    let result = moderation::change_username(&actor, user_id, new_username)
+        .await
+        .map_err(|error| {
+            server_error::sanitize_server_fn_error("moderation::change_username", error)
+        })?;
+    result.map_err(map_moderation_error)
 }
 
 /// Réinitialise le mot de passe d'un utilisateur.
 #[server]
-pub async fn moderation_reset_password(
-    user_id: String,
-) -> Result<Result<(), String>, ServerFnError> {
-    use crate::server::{access, moderation};
-    let actor = access::require_admin().await?;
-    moderation::reset_password(&actor, user_id).await
+pub async fn moderation_reset_password(user_id: String) -> Result<(), AppError> {
+    use crate::server::{access, error as server_error, moderation};
+    let actor = access::require_admin().await.map_err(|error| {
+        server_error::sanitize_server_fn_error("moderation::reset_password", error)
+    })?;
+    let result = moderation::reset_password(&actor, user_id)
+        .await
+        .map_err(|error| {
+            server_error::sanitize_server_fn_error("moderation::reset_password", error)
+        })?;
+    result.map_err(map_moderation_error)
 }
 
 /// Promeut ou rétrograde un utilisateur.
 #[server]
-pub async fn moderation_set_role(
-    user_id: String,
-    role: UserRole,
-) -> Result<Result<(), String>, ServerFnError> {
-    use crate::server::{access, moderation};
-    let actor = access::require_admin().await?;
-    moderation::set_role(&actor, user_id, role).await
+pub async fn moderation_set_role(user_id: String, role: UserRole) -> Result<(), AppError> {
+    use crate::server::{access, error as server_error, moderation};
+    let actor = access::require_admin()
+        .await
+        .map_err(|error| server_error::sanitize_server_fn_error("moderation::set_role", error))?;
+    let result = moderation::set_role(&actor, user_id, role)
+        .await
+        .map_err(|error| server_error::sanitize_server_fn_error("moderation::set_role", error))?;
+    result.map_err(map_moderation_error)
 }
 
 /// Applique une suspension ou un bannissement.
@@ -216,20 +248,32 @@ pub async fn moderation_set_role(
 pub async fn moderation_apply_sanction(
     user_id: String,
     sanction: SanctionInput,
-) -> Result<Result<(), String>, ServerFnError> {
-    use crate::server::{access, moderation};
-    let actor = access::require_admin().await?;
-    moderation::apply_sanction(&actor, user_id, sanction).await
+) -> Result<(), AppError> {
+    use crate::server::{access, error as server_error, moderation};
+    let actor = access::require_admin().await.map_err(|error| {
+        server_error::sanitize_server_fn_error("moderation::apply_sanction", error)
+    })?;
+    let result = moderation::apply_sanction(&actor, user_id, sanction)
+        .await
+        .map_err(|error| {
+            server_error::sanitize_server_fn_error("moderation::apply_sanction", error)
+        })?;
+    result.map_err(map_moderation_error)
 }
 
 /// Lève une sanction.
 #[server]
-pub async fn moderation_lift_sanction(
-    user_id: String,
-) -> Result<Result<(), String>, ServerFnError> {
-    use crate::server::{access, moderation};
-    let actor = access::require_admin().await?;
-    moderation::lift_sanction(&actor, user_id).await
+pub async fn moderation_lift_sanction(user_id: String) -> Result<(), AppError> {
+    use crate::server::{access, error as server_error, moderation};
+    let actor = access::require_admin().await.map_err(|error| {
+        server_error::sanitize_server_fn_error("moderation::lift_sanction", error)
+    })?;
+    let result = moderation::lift_sanction(&actor, user_id)
+        .await
+        .map_err(|error| {
+            server_error::sanitize_server_fn_error("moderation::lift_sanction", error)
+        })?;
+    result.map_err(map_moderation_error)
 }
 
 /// Liste paginée des parties.
@@ -237,49 +281,100 @@ pub async fn moderation_lift_sanction(
 pub async fn moderation_list_games(
     search: String,
     page: u64,
-) -> Result<ModerationGamePage, ServerFnError> {
-    use crate::server::{access, moderation};
-    let actor = access::require_admin().await?;
-    moderation::list_games(&actor, search, page).await
+) -> Result<ModerationGamePage, AppError> {
+    use crate::server::{access, error as server_error, moderation};
+    let actor = access::require_admin()
+        .await
+        .map_err(|error| server_error::sanitize_server_fn_error("moderation::list_games", error))?;
+    moderation::list_games(&actor, search, page)
+        .await
+        .map_err(|error| server_error::sanitize_server_fn_error("moderation::list_games", error))
 }
 
 /// Détail d'une partie.
 #[server]
-pub async fn moderation_get_game(game_id: String) -> Result<ModerationGameSummary, ServerFnError> {
-    use crate::server::{access, moderation};
-    let actor = access::require_admin().await?;
-    moderation::get_game(&actor, game_id).await
+pub async fn moderation_get_game(game_id: String) -> Result<ModerationGameSummary, AppError> {
+    use crate::server::{access, error as server_error, moderation};
+    let actor = access::require_admin()
+        .await
+        .map_err(|error| server_error::sanitize_server_fn_error("moderation::get_game", error))?;
+    moderation::get_game(&actor, game_id)
+        .await
+        .map_err(|error| server_error::sanitize_server_fn_error("moderation::get_game", error))
 }
 
 /// Modifie le score et les participants d'une partie.
 #[server]
-pub async fn moderation_update_game(
-    input: GameEditInput,
-) -> Result<Result<(), String>, ServerFnError> {
-    use crate::server::{access, moderation};
-    let actor = access::require_admin().await?;
-    moderation::update_game(&actor, input).await
+pub async fn moderation_update_game(input: GameEditInput) -> Result<(), AppError> {
+    use crate::server::{access, error as server_error, moderation};
+    let actor = access::require_admin().await.map_err(|error| {
+        server_error::sanitize_server_fn_error("moderation::update_game", error)
+    })?;
+    let result = moderation::update_game(&actor, input)
+        .await
+        .map_err(|error| {
+            server_error::sanitize_server_fn_error("moderation::update_game", error)
+        })?;
+    result.map_err(map_moderation_error)
 }
 
 /// Supprime une partie et annule ses effets.
 #[server]
-pub async fn moderation_delete_game(game_id: String) -> Result<Result<(), String>, ServerFnError> {
-    use crate::server::{access, moderation};
-    let actor = access::require_admin().await?;
-    moderation::delete_game(&actor, game_id).await
+pub async fn moderation_delete_game(game_id: String) -> Result<(), AppError> {
+    use crate::server::{access, error as server_error, moderation};
+    let actor = access::require_admin().await.map_err(|error| {
+        server_error::sanitize_server_fn_error("moderation::delete_game", error)
+    })?;
+    let result = moderation::delete_game(&actor, game_id)
+        .await
+        .map_err(|error| {
+            server_error::sanitize_server_fn_error("moderation::delete_game", error)
+        })?;
+    result.map_err(map_moderation_error)
 }
 
 /// Dernières actions de modération.
 #[server]
-pub async fn moderation_recent_audit(page: u64) -> Result<Vec<AuditEntry>, ServerFnError> {
-    use crate::server::{access, moderation};
-    let actor = access::require_admin().await?;
-    moderation::recent_audit(&actor, page).await
+pub async fn moderation_recent_audit(page: u64) -> Result<Vec<AuditEntry>, AppError> {
+    use crate::server::{access, error as server_error, moderation};
+    let actor = access::require_admin().await.map_err(|error| {
+        server_error::sanitize_server_fn_error("moderation::recent_audit", error)
+    })?;
+    moderation::recent_audit(&actor, page)
+        .await
+        .map_err(|error| server_error::sanitize_server_fn_error("moderation::recent_audit", error))
+}
+
+#[cfg(feature = "server")]
+fn map_moderation_error(message: String) -> AppError {
+    match message.as_str() {
+        "Utilisateur introuvable"
+        | "Partie introuvable"
+        | "Un ou plusieurs joueurs n'existent plus dans la base de données"
+        | "Un ou plusieurs joueurs n'existent pas dans la base de données" => {
+            AppError::NotFound { message }
+        }
+        "Ce nom d'utilisateur est déjà utilisé" => AppError::Conflict { message },
+        "Vous ne pouvez pas retirer votre propre rôle administrateur"
+        | "Cet utilisateur est administrateur via ADMIN_EMAILS et ne peut pas être rétrogradé"
+        | "Vous ne pouvez pas vous sanctionner vous-même"
+        | "Retirez d'abord le rôle administrateur avant de sanctionner ce compte" => {
+            AppError::Forbidden { message }
+        }
+        _ => AppError::Validation {
+            field: None,
+            message,
+        },
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "server")]
+    use super::map_moderation_error;
     use super::sanitize_username;
+    #[cfg(feature = "server")]
+    use crate::api::error::AppError;
 
     #[test]
     fn sanitize_username_trims_and_collapses_spaces() {
@@ -320,5 +415,45 @@ mod tests {
         assert_eq!(sanitize_username(""), "");
         assert_eq!(sanitize_username("   \n\t  "), "");
         assert_eq!(sanitize_username("!!!@@@###"), "");
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn moderation_error_maps_not_found_conflict_forbidden_and_validation() {
+        for message in [
+            "Utilisateur introuvable",
+            "Partie introuvable",
+            "Un ou plusieurs joueurs n'existent plus dans la base de données",
+            "Un ou plusieurs joueurs n'existent pas dans la base de données",
+        ] {
+            assert_eq!(
+                map_moderation_error(message.to_string()),
+                AppError::NotFound {
+                    message: message.to_string(),
+                }
+            );
+        }
+
+        assert_eq!(
+            map_moderation_error("Ce nom d'utilisateur est déjà utilisé".to_string()),
+            AppError::Conflict {
+                message: "Ce nom d'utilisateur est déjà utilisé".to_string(),
+            }
+        );
+        assert_eq!(
+            map_moderation_error(
+                "Vous ne pouvez pas retirer votre propre rôle administrateur".to_string()
+            ),
+            AppError::Forbidden {
+                message: "Vous ne pouvez pas retirer votre propre rôle administrateur".to_string(),
+            }
+        );
+        assert_eq!(
+            map_moderation_error("Le motif est trop long".to_string()),
+            AppError::Validation {
+                field: None,
+                message: "Le motif est trop long".to_string(),
+            }
+        );
     }
 }

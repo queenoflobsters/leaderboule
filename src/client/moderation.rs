@@ -413,7 +413,7 @@ async fn apply_sanction_request(
     };
 
     match moderation::moderation_apply_sanction(user_id, sanction).await {
-        Ok(Ok(())) => {
+        Ok(()) => {
             reason_signal.set(String::new());
             feedback.set(Some((
                 true,
@@ -421,7 +421,6 @@ async fn apply_sanction_request(
             )));
             refresh += 1;
         }
-        Ok(Err(error)) => feedback.set(Some((false, error))),
         Err(error) => feedback.set(Some((false, error.to_string()))),
     }
     loading.set(false);
@@ -489,11 +488,10 @@ fn SanctionPanel(user: ModerationUserSummary, refresh: Signal<u64>) -> Element {
             feedback.set(None);
             spawn(async move {
                 match moderation::moderation_lift_sanction(user_id).await {
-                    Ok(Ok(())) => {
+                    Ok(()) => {
                         feedback.set(Some((true, "Sanction levée.".to_string())));
                         refresh += 1;
                     }
-                    Ok(Err(error)) => feedback.set(Some((false, error))),
                     Err(error) => feedback.set(Some((false, error.to_string()))),
                 }
                 loading.set(false);
@@ -593,12 +591,11 @@ fn RolePanel(user: ModerationUserSummary, refresh: Signal<u64>) -> Element {
         feedback.set(None);
         spawn(async move {
             match moderation::moderation_set_role(user_id, new_role).await {
-                Ok(Ok(())) => {
+                Ok(()) => {
                     feedback.set(Some((true, "Rôle mis à jour.".to_string())));
                     confirm.set(false);
                     refresh += 1;
                 }
-                Ok(Err(error)) => feedback.set(Some((false, error))),
                 Err(error) => feedback.set(Some((false, error.to_string()))),
             }
             loading.set(false);
@@ -699,11 +696,10 @@ fn StatsEditor(user: ModerationUserSummary, refresh: Signal<u64>) -> Element {
         feedback.set(None);
         spawn(async move {
             match moderation::moderation_update_stats(user_id, update).await {
-                Ok(Ok(())) => {
+                Ok(()) => {
                     feedback.set(Some((true, "Statistiques enregistrées.".to_string())));
                     refresh += 1;
                 }
-                Ok(Err(error)) => feedback.set(Some((false, error))),
                 Err(error) => feedback.set(Some((false, error.to_string()))),
             }
             loading.set(false);
@@ -795,12 +791,11 @@ fn UsernameEditor(user: ModerationUserSummary, refresh: Signal<u64>) -> Element 
         feedback.set(None);
         spawn(async move {
             match moderation::moderation_change_username(user_id, new_username).await {
-                Ok(Ok(applied)) => {
+                Ok(applied) => {
                     value.set(applied);
                     feedback.set(Some((true, "Nom d'utilisateur mis à jour.".to_string())));
                     refresh += 1;
                 }
-                Ok(Err(error)) => feedback.set(Some((false, error))),
                 Err(error) => feedback.set(Some((false, error.to_string()))),
             }
             loading.set(false);
@@ -870,7 +865,7 @@ fn PasswordResetPanel(
         feedback.set(None);
         spawn(async move {
             match moderation::moderation_reset_password(user_id).await {
-                Ok(Ok(())) => {
+                Ok(()) => {
                     if is_self {
                         nav.push(Route::Login);
                     } else {
@@ -881,7 +876,6 @@ fn PasswordResetPanel(
                         refresh += 1;
                     }
                 }
-                Ok(Err(error)) => feedback.set(Some((false, error))),
                 Err(error) => feedback.set(Some((false, error.to_string()))),
             }
             loading.set(false);
@@ -978,14 +972,13 @@ fn GameAdminCard(game: ModerationGameSummary, refresh: Signal<u64>) -> Element {
         feedback.set(None);
         spawn(async move {
             match moderation::moderation_delete_game(game_id).await {
-                Ok(Ok(())) => {
+                Ok(()) => {
                     feedback.set(Some((
                         true,
                         "Partie supprimée et effets annulés.".to_string(),
                     )));
                     refresh += 1;
                 }
-                Ok(Err(error)) => feedback.set(Some((false, error))),
                 Err(error) => feedback.set(Some((false, error.to_string()))),
             }
             loading.set(false);
@@ -1266,10 +1259,9 @@ fn GameEditorForm(game: ModerationGameSummary) -> Element {
             feedback.set(None);
             spawn(async move {
                 match moderation::moderation_update_game(input).await {
-                    Ok(Ok(())) => {
+                    Ok(()) => {
                         nav.push(Route::ModerationGames);
                     }
-                    Ok(Err(error)) => feedback.set(Some((false, error))),
                     Err(error) => feedback.set(Some((false, error.to_string()))),
                 }
                 loading.set(false);
@@ -1289,10 +1281,9 @@ fn GameEditorForm(game: ModerationGameSummary) -> Element {
             feedback.set(None);
             spawn(async move {
                 match moderation::moderation_delete_game(game_id).await {
-                    Ok(Ok(())) => {
+                    Ok(()) => {
                         nav.push(Route::ModerationGames);
                     }
-                    Ok(Err(error)) => feedback.set(Some((false, error))),
                     Err(error) => feedback.set(Some((false, error.to_string()))),
                 }
                 loading.set(false);

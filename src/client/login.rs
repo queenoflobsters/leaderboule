@@ -21,14 +21,11 @@ pub fn Login() -> Element {
             error_msg.set(None);
 
             match auth::login(user_email, user_password).await {
-                Ok(Ok(())) => {
+                Ok(()) => {
                     nav.push(Route::Leaderboard);
                 }
-                Ok(Err(err)) => {
-                    error_msg.set(Some(err));
-                }
                 Err(err) => {
-                    error_msg.set(Some(format!("SERVER ERROR > {}", err)));
+                    error_msg.set(Some(err.to_string()));
                 }
             }
             is_loading.set(false);

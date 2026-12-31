@@ -35,6 +35,8 @@ tokio = {version = "1.55.1", features = ["full"]}
 dotenvy = "0.15.7"
 argon2 = "0.6"
 
+[dev-dependencies]
+serde_json = "1.0.157"
 
 [features]
 default = ["web", "server"]

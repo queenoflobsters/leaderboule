@@ -209,15 +209,11 @@ fn UsernameChanger() -> Element {
         loading.set(true);
         spawn(async move {
             match auth::change_username(value.to_string(), password.to_string()).await {
-                Ok(Ok(())) => {
+                Ok(()) => {
                     password.set(String::new());
                     value.set(String::new());
                     loading.set(false);
                     hard_reload();
-                }
-                Ok(Err(e)) => {
-                    form_error.set(Some(e));
-                    loading.set(false);
                 }
                 Err(e) => {
                     form_error.set(Some(e.to_string()));
@@ -290,15 +286,11 @@ fn PasswordChanger() -> Element {
         loading.set(true);
         spawn(async move {
             match auth::change_password(password_old.to_string(), password_new.to_string()).await {
-                Ok(Ok(())) => {
+                Ok(()) => {
                     password_new.set(String::new());
                     password_old.set(String::new());
                     loading.set(false);
                     hard_reload();
-                }
-                Ok(Err(e)) => {
-                    form_error.set(Some(e));
-                    loading.set(false);
                 }
                 Err(e) => {
                     form_error.set(Some(e.to_string()));

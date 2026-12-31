@@ -13,6 +13,9 @@ pub mod config;
 /// Sous-système de communication avec la base de donnée
 pub mod db;
 
+/// Conversions d'erreurs serveur vers `AppError`
+pub mod error;
+
 /// Logique métier de la modération
 pub mod moderation;
 

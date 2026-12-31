@@ -4,6 +4,9 @@ pub mod auth;
 /// Interface pour la database
 pub mod db;
 
+/// Erreur applicative partagée client/serveur
+pub mod error;
+
 /// Interface de modération
 pub mod moderation;
 
