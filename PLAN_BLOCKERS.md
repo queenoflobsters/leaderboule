@@ -203,7 +203,7 @@ This table records the audit baseline. Live progress is tracked only by the `**S
 - **Original ID:** `M11` (edit introduced forward dependency)
 - **Severity:** High
 - **Step:** Step 3
-- **Status:** OPEN
+- **Status:** RESOLVED — Removed the D6 `aggregate_payers` casing test clauses from D7 and Phase 2 verification; grep now matches only D6 and Phase 3.
 - **Exact locations:**
   - D7 `L140`: contains `add pure unit tests on aggregate_payers/HelloassoResponse for D6 casing with zero network/Helloasso calls;` (with backticks)
   - Phase 2 `Verification` `L336`: contains `and Helloasso casing has pure unit tests on aggregate_payers/HelloassoResponse with zero network calls;`
@@ -222,7 +222,7 @@ This table records the audit baseline. Live progress is tracked only by the `**S
 - **Original ID:** `B5` (Medium residual)
 - **Severity:** Medium
 - **Step:** Step 3
-- **Status:** OPEN
+- **Status:** RESOLVED — 2b now converts/sanitizes those errors at the API boundaries while `db_err` and unmigrated helpers keep returning `ServerFnError` until Phase 4.
 - **Exact location:** Phase 2 `2b` `L299`.
 - **Current contradictory text inside `L299`:**
   - Earlier sentence: `"keep db::db_err returning ServerFnError in 2b ... Change db_err and remaining db.rs/api/db.rs signatures in Phase 4"` (backticks around identifiers in file).
