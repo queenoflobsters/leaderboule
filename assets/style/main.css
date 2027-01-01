@@ -728,6 +728,12 @@ input:focus {
   background-color: var(--color-primary-hover);
 }
 
+.sort-menu-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: calc(var(--z-popover) - 1);
+}
+
 .sort-menu {
   position: absolute;
   top: calc(100% + var(--space-2));
@@ -741,6 +747,10 @@ input:focus {
   border-radius: var(--radius-md);
   background-color: var(--color-bg-elevated);
   box-shadow: var(--shadow-lg);
+}
+
+.sort-menu[hidden] {
+  display: none;
 }
 
 .sort-menu-item {

@@ -1,5 +1,8 @@
 use crate::{
-    api::db::{self, global::GameSendItem},
+    api::{
+        db::{self, global::GameSendItem},
+        validation::verify_game,
+    },
     client::{
         components::{
             feedback::{Feedback, FeedbackMessage},
@@ -23,19 +26,26 @@ pub fn NewGame() -> Element {
     };
     let left_team_members = use_signal(Vec::new);
     let right_team_members = use_signal(Vec::new);
-    let mut error_msg = use_signal(String::new);
+    let mut error_msg = use_signal(|| Option::<FeedbackMessage>::None);
     let mut submit_button_msg = use_signal(|| "Valider".to_string());
     let mut submit_loading = use_signal(|| false);
 
     let submit_game = move |_| {
-        error_msg.set(String::new());
-        submit_loading.set(true);
-        submit_button_msg.set("Chargement...".to_string());
+        if *submit_loading.peek() {
+            return;
+        }
+        error_msg.set(None);
         let game = {
             let left_members = left_team_members.read();
             let right_members = right_team_members.read();
             GameSendItem::construct(left_score(), right_score(), &left_members, &right_members)
         };
+        if let Err(error) = verify_game(&game) {
+            error_msg.set(Some(error.into()));
+            return;
+        }
+        submit_loading.set(true);
+        submit_button_msg.set("Chargement...".to_string());
         spawn(async move {
             match db::global::register_game(game).await {
                 Ok(()) => {
@@ -48,7 +58,7 @@ pub fn NewGame() -> Element {
                 }
                 Err(error) => {
                     submit_button_msg.set("Valider".to_string());
-                    error_msg.set(error.to_string());
+                    error_msg.set(Some(error.into()));
                 }
             }
             submit_loading.set(false)
@@ -71,9 +81,7 @@ pub fn NewGame() -> Element {
                     other_members: Some(left_team_members),
                 }
             }
-            if !error_msg().is_empty() {
-                Feedback { message: Some(FeedbackMessage::error(error_msg())) }
-            }
+            Feedback { message: error_msg() }
             button {
                 class: "validate-button",
                 disabled: submit_loading(),

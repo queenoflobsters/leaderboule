@@ -6,7 +6,10 @@
 use dioxus::prelude::*;
 
 use crate::{
-    api::db::global::{self, UserSearchItem},
+    api::{
+        db::global::{self, UserSearchItem},
+        validation::{MAX_GAME_SCORE, MAX_TEAM_SIZE},
+    },
     client::{
         components::{
             feedback::{Feedback, FeedbackMessage},
@@ -19,7 +22,7 @@ use crate::{
 };
 
 /// Score maximal d'une partie de pétanque.
-const MAX_SCORE: u64 = 13;
+const MAX_SCORE: u64 = MAX_GAME_SCORE;
 
 /// Saisie complète d'une équipe (titre, score, joueurs).
 ///
@@ -89,6 +92,10 @@ fn ScoreInput(score: Signal<u64>) -> Element {
     }
 }
 
+fn can_add_team_member(current_count: usize) -> bool {
+    current_count < MAX_TEAM_SIZE
+}
+
 #[component]
 fn PlayerSelector(
     members: Signal<Vec<UserSearchItem>>,
@@ -120,6 +127,12 @@ fn PlayerSelector(
                 "{} ne peut pas apparaître deux fois dans une partie",
                 item.username
             )));
+            return;
+        }
+        if !can_add_team_member(members.read().len()) {
+            error.set(Some(
+                "La taille maximum d'une équipe est de six personnes".to_string(),
+            ));
             return;
         }
         members.write().push(item);
@@ -262,5 +275,18 @@ fn SelectedPlayersBox(members: Signal<Vec<UserSearchItem>>) -> Element {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{can_add_team_member, MAX_TEAM_SIZE};
+
+    #[test]
+    fn team_size_guard_allows_up_to_max_team_size() {
+        assert!(can_add_team_member(0));
+        assert!(can_add_team_member(MAX_TEAM_SIZE - 1));
+        assert!(!can_add_team_member(MAX_TEAM_SIZE));
+        assert!(!can_add_team_member(MAX_TEAM_SIZE + 1));
     }
 }

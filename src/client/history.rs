@@ -1,7 +1,7 @@
 use dioxus::prelude::*;
 
 use crate::{
-    api::db::current_user,
+    api::db::current_user::{self, GAME_HISTORY_PAGE_SIZE},
     client::{
         components::{
             feedback::{Feedback, FeedbackMessage},
@@ -20,29 +20,30 @@ pub fn History() -> Element {
         div { class: "history-container route-container",
             h1 { "Historique" }
 
-            SuspenseBoundary {
-                fallback: |_| rsx! {
-                    Feedback { message: Some(FeedbackMessage::loading("Patience...")) }
-                },
-                GameList { current_page }
-
-            }
-
-            PageSwitcher {
-                current_page: *current_page.read(),
-                current_page_change: move |val| current_page.set(val)
+            GameList {
+                current_page,
+                on_page_change: move |value| current_page.set(value),
             }
         }
     }
 }
 
 #[component]
-fn GameList(current_page: ReadSignal<u64>) -> Element {
+fn GameList(current_page: ReadSignal<u64>, on_page_change: EventHandler<u64>) -> Element {
     let nav = use_navigator();
-    let cards_resource = use_server_future(move || {
+    let mut refresh = use_signal(|| 0u64);
+    let mut retrying = use_signal(|| false);
+    let cards_resource = use_resource(move || {
         let p = current_page();
+        let _ = refresh();
         async move { current_user::get_game_history(p).await }
-    })?;
+    });
+    let cards_state = cards_resource.state();
+    use_effect(move || {
+        if cards_state() != UseResourceState::Pending {
+            retrying.set(false);
+        }
+    });
     use_effect(move || {
         if let Some(Err(error)) = cards_resource() {
             if error.requires_login() {
@@ -51,37 +52,57 @@ fn GameList(current_page: ReadSignal<u64>) -> Element {
         }
     });
     match cards_resource() {
-        Some(Ok(page)) if page.items.is_empty() => rsx! {
-            Feedback { message: Some(FeedbackMessage::info("Aucune partie jouée")) }
-        },
         Some(Ok(page)) => rsx! {
-            for game in &page.items {{
-                let winning_players = game
-                    .won_players
-                    .iter()
-                    .map(|player| GameCardPlayer::new(player.username.clone(), player.elo_change))
-                    .collect::<Vec<_>>();
-                let losing_players = game
-                    .lost_players
-                    .iter()
-                    .map(|player| GameCardPlayer::new(player.username.clone(), player.elo_change))
-                    .collect::<Vec<_>>();
-                rsx! {
-                    GameCard {
-                        key: "{game.played_at}",
-                        won_score: game.won_score,
-                        lost_score: game.lost_score,
-                        played_at: game.played_at,
-                        winning_players,
-                        losing_players,
-                        own_elo_change: Some(game.elo_change),
-                        variant: GameCardVariant::History,
+            if page.items.is_empty() {
+                Feedback { message: Some(FeedbackMessage::info("Aucune partie jouée")) }
+            } else {
+                for game in &page.items {{
+                    let winning_players = game
+                        .won_players
+                        .iter()
+                        .map(|player| GameCardPlayer::new(player.username.clone(), player.elo_change))
+                        .collect::<Vec<_>>();
+                    let losing_players = game
+                        .lost_players
+                        .iter()
+                        .map(|player| GameCardPlayer::new(player.username.clone(), player.elo_change))
+                        .collect::<Vec<_>>();
+                    rsx! {
+                        GameCard {
+                            key: "{game.played_at}",
+                            won_score: game.won_score,
+                            lost_score: game.lost_score,
+                            played_at: game.played_at,
+                            winning_players,
+                            losing_players,
+                            own_elo_change: Some(game.elo_change),
+                            variant: GameCardVariant::History,
+                        }
                     }
-                }
-            }}
+                }}
+            }
+            PageSwitcher {
+                current_page: current_page(),
+                total: page.total,
+                page_size: GAME_HISTORY_PAGE_SIZE,
+                current_page_change: move |value| on_page_change.call(value),
+            }
         },
         Some(Err(error)) => rsx! {
             Feedback { message: Some(error.into()) }
+            button {
+                class: "important-button",
+                r#type: "button",
+                disabled: retrying(),
+                onclick: move |_| {
+                    if *retrying.peek() {
+                        return;
+                    }
+                    retrying.set(true);
+                    refresh += 1;
+                },
+                if retrying() { "Chargement..." } else { "Réessayer" }
+            }
         },
         None => rsx! {
             Feedback { message: Some(FeedbackMessage::loading("Patience...")) }

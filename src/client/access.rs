@@ -21,6 +21,7 @@ use crate::{
 pub struct AccessContext {
     state: Signal<Option<Result<AccessInfo, AppError>>>,
     refresh_signal: Signal<u64>,
+    refresh_error: Signal<Option<AppError>>,
 }
 
 impl AccessContext {
@@ -29,8 +30,14 @@ impl AccessContext {
         (self.state)()
     }
 
+    /// Dernière erreur transitoire rencontrée lors d'un rafraîchissement.
+    pub fn refresh_error(&self) -> Option<AppError> {
+        (self.refresh_error)()
+    }
+
     /// Demande un rechargement des informations d'accès sans suspendre la mise en page.
     pub fn refresh(&mut self) {
+        self.refresh_error.set(None);
         self.refresh_signal += 1;
     }
 }
@@ -46,9 +53,11 @@ pub fn use_access_context() -> Result<AccessContext, RenderError> {
     let initial_value = initial_access();
     let state = use_signal(move || initial_value);
     let refresh_signal = use_signal(|| 0u64);
+    let refresh_error = use_signal(|| Option::<AppError>::None);
     let context = use_context_provider(|| AccessContext {
         state,
         refresh_signal,
+        refresh_error,
     });
     let refresh_task = use_hook(|| Rc::new(RefCell::new(Option::<Task>::None)));
 
@@ -61,11 +70,18 @@ pub fn use_access_context() -> Result<AccessContext, RenderError> {
             task.cancel();
         }
         let mut state = context.state;
+        let mut refresh_error = context.refresh_error;
         let task = spawn(async move {
             match current_user::get_access().await {
-                Ok(info) => state.set(Some(Ok(info))),
-                Err(error) if error.requires_login() => state.set(Some(Err(error))),
-                Err(_) => {}
+                Ok(info) => {
+                    state.set(Some(Ok(info)));
+                    refresh_error.set(None);
+                }
+                Err(error) if error.requires_login() => {
+                    state.set(Some(Err(error)));
+                    refresh_error.set(None);
+                }
+                Err(error) => refresh_error.set(Some(error)),
             }
         });
         *refresh_task.borrow_mut() = Some(task);

@@ -40,6 +40,7 @@ pub fn Account() -> Element {
 #[component]
 fn AccountContent() -> Element {
     let nav = use_navigator();
+    let access = use_context::<AccessContext>();
     let initial_profile = use_server_future(current_user::get_profile)?;
     let initial_value = initial_profile();
     let profile = use_signal(move || initial_value);
@@ -97,6 +98,9 @@ fn AccountContent() -> Element {
 
                 if !error_msg().is_empty() {
                     Feedback { message: Some(FeedbackMessage::error(error_msg())) }
+                }
+                if let Some(error) = access.refresh_error() {
+                    Feedback { message: Some(error.into()) }
                 }
 
                 Management { error_msg, email: profile.email.clone(), refresh }
@@ -281,9 +285,13 @@ fn DisconnectButton(error_msg: Signal<String>) -> Element {
     let mut logout_button_message = use_signal(|| "Déconnexion");
     let mut logout_button_loading = use_signal(|| false);
     let logout_fn = move |_evt| {
+        if *logout_button_loading.peek() {
+            return;
+        }
+        error_msg.set(String::new());
+        logout_button_message.set("Chargement...");
+        logout_button_loading.set(true);
         spawn(async move {
-            logout_button_message.set("Chargement...");
-            logout_button_loading.set(true);
             match auth::logout().await {
                 Ok(()) => _ = nav.push(Route::Login),
                 Err(e) => {
@@ -305,6 +313,88 @@ fn DisconnectButton(error_msg: Signal<String>) -> Element {
 }
 
 #[component]
+fn AccountFormField(
+    id: String,
+    label: String,
+    input_type: String,
+    placeholder: String,
+    autocomplete: String,
+    #[props(default)] required: bool,
+    value: Signal<String>,
+    on_edit: EventHandler<()>,
+) -> Element {
+    let mut value = value;
+    rsx! {
+        label { class: "important-label", r#for: "{id}", "{label}" }
+        input {
+            id: "{id}",
+            class: "important-input",
+            r#type: "{input_type}",
+            placeholder: "{placeholder}",
+            autocomplete: "{autocomplete}",
+            required,
+            value: "{value}",
+            oninput: move |e| {
+                on_edit.call(());
+                value.set(e.value());
+            },
+        }
+    }
+}
+
+#[component]
+fn AccountForm(
+    trigger_label: String,
+    submit_label: String,
+    show: Signal<bool>,
+    loading: Signal<bool>,
+    error: Signal<Option<String>>,
+    success: Signal<Option<String>>,
+    on_submit: EventHandler<()>,
+    children: Element,
+) -> Element {
+    let mut show = show;
+    let mut error = error;
+    let mut success = success;
+
+    if show() {
+        rsx! {
+            form {
+                class: "profile-container important-container",
+                onsubmit: move |evt| {
+                    evt.prevent_default();
+                    on_submit.call(());
+                },
+                {children}
+                if let Some(message) = error() {
+                    Feedback { message: Some(FeedbackMessage::error(message)) }
+                }
+                button { class: "important-button",
+                    r#type: "submit",
+                    disabled: loading(),
+                    "{submit_label}"
+                }
+            }
+        }
+    } else {
+        rsx! {
+            if let Some(message) = success() {
+                Feedback { message: Some(FeedbackMessage::success(message)) }
+            }
+            button { class: "important-button",
+                r#type: "button",
+                onclick: move |_| {
+                    error.set(None);
+                    success.set(None);
+                    show.set(true);
+                },
+                "{trigger_label}"
+            }
+        }
+    }
+}
+
+#[component]
 fn UsernameChanger(refresh: Signal<u64>) -> Element {
     let mut access = use_context::<AccessContext>();
     let mut refresh = refresh;
@@ -315,7 +405,10 @@ fn UsernameChanger(refresh: Signal<u64>) -> Element {
     let mut show = use_signal(|| false);
     let mut loading = use_signal(|| false);
 
-    let change_username_fn = move |_evt| {
+    let change_username_fn = move |_| {
+        if *loading.peek() {
+            return;
+        }
         form_error.set(None);
         form_success.set(None);
         loading.set(true);
@@ -338,63 +431,39 @@ fn UsernameChanger(refresh: Signal<u64>) -> Element {
         });
     };
 
-    if show() {
-        rsx! {
-            div { class: "profile-container important-container",
-                label { class: "important-label", r#for: "account-new-username",
-                    "Nouveau nom d'utilisateur"
-                }
-                input {
-                    id: "account-new-username",
-                    class: "important-input",
-                    r#type: "text",
-                    placeholder: "Nom d'utilisateur",
-                    value: "{value}",
-                    oninput: move |e| {
-                        form_error.set(None);
-                        form_success.set(None);
-                        value.set(e.value());
-                    },
-                }
-                label { class: "important-label", r#for: "account-username-password",
-                    "Mot de passe"
-                }
-                input {
-                    id: "account-username-password",
-                    class: "important-input",
-                    r#type: "password",
-                    placeholder: "Mot de passe",
-                    value: "{password}",
-                    oninput: move |e| {
-                        form_error.set(None);
-                        form_success.set(None);
-                        password.set(e.value());
-                    },
-                }
-                if let Some(error) = form_error() {
-                    Feedback { message: Some(FeedbackMessage::error(error)) }
-                }
-                button { class: "important-button",
-                    r#type: "button",
-                    disabled: loading(),
-                    onclick: change_username_fn,
-                    "Changer le nom d'utilisateur"
-                }
+    let clear_feedback = move |_| {
+        form_error.set(None);
+        form_success.set(None);
+    };
+
+    rsx! {
+        AccountForm {
+            trigger_label: "Changer le nom d'utilisateur".to_string(),
+            submit_label: "Changer le nom d'utilisateur".to_string(),
+            show,
+            loading,
+            error: form_error,
+            success: form_success,
+            on_submit: change_username_fn,
+            AccountFormField {
+                id: "account-new-username".to_string(),
+                label: "Nouveau nom d'utilisateur".to_string(),
+                input_type: "text".to_string(),
+                placeholder: "Nom d'utilisateur".to_string(),
+                autocomplete: "username".to_string(),
+                required: true,
+                value,
+                on_edit: clear_feedback,
             }
-        }
-    } else {
-        rsx! {
-            if let Some(success) = form_success() {
-                Feedback { message: Some(FeedbackMessage::success(success)) }
-            }
-            button { class: "important-button",
-                r#type: "button",
-                onclick: move |_| {
-                    form_error.set(None);
-                    form_success.set(None);
-                    show.set(true);
-                },
-                "Changer le nom d'utilisateur"
+            AccountFormField {
+                id: "account-username-password".to_string(),
+                label: "Mot de passe".to_string(),
+                input_type: "password".to_string(),
+                placeholder: "Mot de passe".to_string(),
+                autocomplete: "current-password".to_string(),
+                required: true,
+                value: password,
+                on_edit: clear_feedback,
             }
         }
     }
@@ -409,7 +478,10 @@ fn PasswordChanger() -> Element {
     let mut show = use_signal(|| false);
     let mut loading = use_signal(|| false);
 
-    let change_password_fn = move |_evt| {
+    let change_password_fn = move |_| {
+        if *loading.peek() {
+            return;
+        }
         form_error.set(None);
         form_success.set(None);
         loading.set(true);
@@ -430,63 +502,39 @@ fn PasswordChanger() -> Element {
         });
     };
 
-    if show() {
-        rsx! {
-            div { class: "profile-container important-container",
-                label { class: "important-label", r#for: "account-old-password",
-                    "Mot de passe actuel"
-                }
-                input {
-                    id: "account-old-password",
-                    class: "important-input",
-                    r#type: "password",
-                    placeholder: "Mot de passe actuel",
-                    value: "{password_old}",
-                    oninput: move |e| {
-                        form_error.set(None);
-                        form_success.set(None);
-                        password_old.set(e.value());
-                    },
-                }
-                label { class: "important-label", r#for: "account-new-password",
-                    "Nouveau mot de passe"
-                }
-                input {
-                    id: "account-new-password",
-                    class: "important-input",
-                    r#type: "password",
-                    placeholder: "Nouveau mot de passe",
-                    value: "{password_new}",
-                    oninput: move |e| {
-                        form_error.set(None);
-                        form_success.set(None);
-                        password_new.set(e.value());
-                    },
-                }
-                if let Some(error) = form_error() {
-                    Feedback { message: Some(FeedbackMessage::error(error)) }
-                }
-                button { class: "important-button",
-                    r#type: "button",
-                    disabled: loading(),
-                    onclick: change_password_fn,
-                    "Changer le mot de passe"
-                }
+    let clear_feedback = move |_| {
+        form_error.set(None);
+        form_success.set(None);
+    };
+
+    rsx! {
+        AccountForm {
+            trigger_label: "Changer le mot de passe".to_string(),
+            submit_label: "Changer le mot de passe".to_string(),
+            show,
+            loading,
+            error: form_error,
+            success: form_success,
+            on_submit: change_password_fn,
+            AccountFormField {
+                id: "account-old-password".to_string(),
+                label: "Mot de passe actuel".to_string(),
+                input_type: "password".to_string(),
+                placeholder: "Mot de passe actuel".to_string(),
+                autocomplete: "current-password".to_string(),
+                required: true,
+                value: password_old,
+                on_edit: clear_feedback,
             }
-        }
-    } else {
-        rsx! {
-            if let Some(success) = form_success() {
-                Feedback { message: Some(FeedbackMessage::success(success)) }
-            }
-            button { class: "important-button",
-                r#type: "button",
-                onclick: move |_| {
-                    form_error.set(None);
-                    form_success.set(None);
-                    show.set(true);
-                },
-                "Changer le mot de passe"
+            AccountFormField {
+                id: "account-new-password".to_string(),
+                label: "Nouveau mot de passe".to_string(),
+                input_type: "password".to_string(),
+                placeholder: "Nouveau mot de passe".to_string(),
+                autocomplete: "new-password".to_string(),
+                required: true,
+                value: password_new,
+                on_edit: clear_feedback,
             }
         }
     }

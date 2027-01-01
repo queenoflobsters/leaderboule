@@ -12,7 +12,7 @@ use crate::{
 pub fn Logout() -> Element {
     let nav = navigator();
     let mut loading = use_signal(|| false);
-    let mut error = use_signal(|| Option::<String>::None);
+    let mut error = use_signal(|| Option::<FeedbackMessage>::None);
 
     let logout = move |_| {
         if loading() {
@@ -26,7 +26,7 @@ pub fn Logout() -> Element {
                     nav.replace(Route::Login {});
                 }
                 Err(err) => {
-                    error.set(Some(err.to_string()));
+                    error.set(Some(err.into()));
                     loading.set(false);
                 }
             }
@@ -36,9 +36,7 @@ pub fn Logout() -> Element {
     rsx! {
         div { class: "abnormal-state-message",
             p { "Voulez-vous vraiment vous déconnecter ?" }
-            if let Some(err) = error() {
-                Feedback { message: Some(FeedbackMessage::error(err)) }
-            }
+            Feedback { message: error() }
             button {
                 class: "important-button",
                 r#type: "button",

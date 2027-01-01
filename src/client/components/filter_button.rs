@@ -8,6 +8,7 @@ pub fn FilterButton(label: String, active: bool, onclick: EventHandler<()>) -> E
         button {
             class: if active { "filter-button active" } else { "filter-button" },
             r#type: "button",
+            aria_pressed: active,
             onclick: move |_| onclick.call(()),
             "{label}"
         }

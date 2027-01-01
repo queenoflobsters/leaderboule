@@ -1,5 +1,5 @@
 use crate::{
-    api::db::global::{self, LeaderboardSortMethod, LeaderboardUserCard},
+    api::db::global::{self, LeaderboardSortMethod, LeaderboardUserCard, LEADERBOARD_PAGE_SIZE},
     client::{
         components::{
             feedback::{Feedback, FeedbackMessage},
@@ -39,17 +39,13 @@ pub fn Leaderboard() -> Element {
             }
 
             div { class: "cards",
-                SuspenseBoundary {
-                    fallback: |_| rsx! {
-                        Feedback { message: Some(FeedbackMessage::loading("Patience...")) }
-                    },
-                    UserCardsList { search_query, sort_method, current_page, refresh_count,  }
+                UserCardsList {
+                    search_query,
+                    sort_method,
+                    current_page,
+                    refresh_count,
+                    on_page_change: move |value| current_page.set(value),
                 }
-            }
-
-            PageSwitcher {
-                current_page: current_page(),
-                current_page_change: move |val| current_page.set(val)
             }
         }
     }
@@ -61,15 +57,16 @@ fn UserCardsList(
     current_page: ReadSignal<u64>,
     sort_method: ReadSignal<LeaderboardSortMethod>,
     refresh_count: ReadSignal<u64>,
+    on_page_change: EventHandler<u64>,
 ) -> Element {
     let nav = use_navigator();
-    let cards_resource = use_server_future(move || {
+    let cards_resource = use_resource(move || {
         let _ = refresh_count();
         let q = search_query();
         let s = sort_method();
         let p = current_page();
         async move { global::get_leaderboard_cards(q, s, p).await }
-    })?;
+    });
     use_effect(move || {
         if let Some(Err(error)) = cards_resource() {
             if error.requires_login() {
@@ -79,14 +76,21 @@ fn UserCardsList(
     });
     let do_podium = search_query().is_empty() && current_page() == 0;
     match cards_resource() {
-        Some(Ok(page)) if page.items.is_empty() => rsx! {
-            Feedback { message: Some(FeedbackMessage::info("Aucun joueur trouvé")) }
-        },
         Some(Ok(page)) => rsx! {
-            for (i, user) in page.items.iter().enumerate() {{
-                let use_index = if do_podium { Some(i) } else { None };
-                rsx! {UserCard { key: "{user.username}", use_index, user: user.clone() }}
-            }}
+            if page.items.is_empty() {
+                Feedback { message: Some(FeedbackMessage::info("Aucun joueur trouvé")) }
+            } else {
+                for (i, user) in page.items.iter().enumerate() {{
+                    let use_index = if do_podium { Some(i) } else { None };
+                    rsx! {UserCard { key: "{user.username}", use_index, user: user.clone() }}
+                }}
+            }
+            PageSwitcher {
+                current_page: current_page(),
+                total: page.total,
+                page_size: LEADERBOARD_PAGE_SIZE,
+                current_page_change: move |value| on_page_change.call(value),
+            }
         },
         Some(Err(error)) => rsx! {
             Feedback { message: Some(error.into()) }

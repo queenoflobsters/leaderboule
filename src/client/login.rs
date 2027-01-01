@@ -1,6 +1,5 @@
 use crate::api::{
     auth::{self, LoginOutcome},
-    error::AppError,
     validation::normalize_email,
 };
 use crate::client::{
@@ -9,23 +8,11 @@ use crate::client::{
 };
 use dioxus::prelude::*;
 
-fn login_error_message(error: AppError) -> String {
-    match error {
-        AppError::InvalidCredentials { message }
-        | AppError::Validation { message, .. }
-        | AppError::Forbidden { message }
-        | AppError::NotFound { message }
-        | AppError::Conflict { message }
-        | AppError::ServiceUnavailable { message } => message,
-        other => other.to_string(),
-    }
-}
-
 #[component]
 pub fn Login() -> Element {
     let mut email = use_signal(String::new);
     let mut password = use_signal(String::new);
-    let mut error_msg = use_signal(|| Option::<String>::None);
+    let mut error_msg = use_signal(|| Option::<FeedbackMessage>::None);
     let mut is_loading = use_signal(|| false);
     let mut show_forgot_popup = use_signal(|| false);
     let mut requiring_change = use_signal(|| false);
@@ -37,13 +24,16 @@ pub fn Login() -> Element {
 
     let on_submit = move |evt: FormEvent| {
         evt.prevent_default();
+        if *is_loading.peek() {
+            return;
+        }
+        is_loading.set(true);
         // Miroir UX de la normalisation serveur (D6) ; le serveur reste autoritaire.
         let user_email = normalize_email(&email());
         let user_password = password();
         let submitted_email = user_email.clone();
 
         spawn(async move {
-            is_loading.set(true);
             error_msg.set(None);
 
             match auth::login(user_email, user_password.clone()).await {
@@ -60,7 +50,7 @@ pub fn Login() -> Element {
                     requiring_change.set(true);
                 }
                 Err(error) => {
-                    error_msg.set(Some(login_error_message(error)));
+                    error_msg.set(Some(error.into()));
                 }
             }
             is_loading.set(false);
@@ -69,20 +59,23 @@ pub fn Login() -> Element {
 
     let on_complete_password_change = move |evt: FormEvent| {
         evt.prevent_default();
+        if *is_loading.peek() {
+            return;
+        }
         let user_email = rotation_email();
         let temporary_password = rotation_temporary_password();
         let chosen_password = new_password();
         let confirmation = confirm_password();
 
         if chosen_password != confirmation {
-            error_msg.set(Some(
-                "Les deux mots de passe ne correspondent pas.".to_string(),
-            ));
+            error_msg.set(Some(FeedbackMessage::error(
+                "Les deux mots de passe ne correspondent pas.",
+            )));
             return;
         }
+        is_loading.set(true);
 
         spawn(async move {
-            is_loading.set(true);
             error_msg.set(None);
 
             match auth::complete_password_change(user_email, temporary_password, chosen_password)
@@ -95,7 +88,7 @@ pub fn Login() -> Element {
                     nav.push(Route::Leaderboard);
                 }
                 Err(error) => {
-                    error_msg.set(Some(login_error_message(error)));
+                    error_msg.set(Some(error.into()));
                 }
             }
             is_loading.set(false);
@@ -163,9 +156,7 @@ pub fn Login() -> Element {
                         }
                     }
 
-                    if let Some(err) = error_msg() {
-                        Feedback { message: Some(FeedbackMessage::error(err)) }
-                    }
+                    Feedback { message: error_msg() }
 
                     button { class: "forgot-password-button",
                         r#type: "button",
@@ -220,9 +211,7 @@ pub fn Login() -> Element {
                         }
                     }
 
-                    if let Some(err) = error_msg() {
-                        Feedback { message: Some(FeedbackMessage::error(err)) }
-                    }
+                    Feedback { message: error_msg() }
 
                     button { class: "forgot-password-button",
                         r#type: "button",
