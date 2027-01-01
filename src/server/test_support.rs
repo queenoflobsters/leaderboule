@@ -10,6 +10,8 @@ use std::time::Duration;
 use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection};
 use uuid::Uuid;
 
+use crate::server::{config::PoolConfig, migrations};
+
 fn connect_options(url: String, schema: Option<&str>) -> ConnectOptions {
     let mut options = ConnectOptions::new(url);
     options
@@ -43,8 +45,9 @@ pub fn test_database_url() -> Option<String> {
 /// Base PostgreSQL de test isolée dans un schéma éphémère.
 ///
 /// Chaque test module crée ainsi son propre schéma et sa connexion ; il ne
-/// touche jamais la `OnceCell` globale `DB`. Avant la phase 3a (migrations),
-/// l'isolation passe par ce schéma SQL et non par le runner de migrations.
+/// touche jamais la `OnceCell` globale `DB`. `create()` fournit un schéma vide
+/// (utile pour simuler un schéma historique avant migration) et `create_migrated()`
+/// provisionne le schéma via le runner D1 de production (`0001` puis `0002`).
 pub struct TestDatabase {
     pub connection: DatabaseConnection,
     base_url: String,
@@ -52,13 +55,16 @@ pub struct TestDatabase {
     cleaned_up: bool,
 }
 
-async fn drop_schema(base_url: String, schema: String) {
-    if let Ok(admin) = Database::connect(connect_options(base_url, None)).await {
-        let _ = admin
-            .execute_unprepared(&format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#))
-            .await;
-        let _ = admin.close().await;
-    }
+async fn drop_schema(base_url: String, schema: String) -> Result<(), String> {
+    let admin = Database::connect(connect_options(base_url, None))
+        .await
+        .map_err(|error| format!("connexion administrateur impossible : {error}"))?;
+    let result = admin
+        .execute_unprepared(&format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#))
+        .await
+        .map_err(|error| format!("DROP SCHEMA impossible : {error}"));
+    let _ = admin.close().await;
+    result.map(|_| ())
 }
 
 impl TestDatabase {
@@ -80,7 +86,9 @@ impl TestDatabase {
             match Database::connect(connect_options(base_url.clone(), Some(&schema))).await {
                 Ok(connection) => connection,
                 Err(error) => {
-                    drop_schema(base_url, schema).await;
+                    if let Err(cleanup_error) = drop_schema(base_url, schema).await {
+                        eprintln!("Nettoyage du schéma de test échoué : {cleanup_error}");
+                    }
                     panic!("connexion PostgreSQL au schéma de test impossible: {error}");
                 }
             };
@@ -95,11 +103,49 @@ impl TestDatabase {
         })
     }
 
+    /// Crée un schéma isolé et applique toutes les migrations D1 du binaire dessus.
+    pub async fn create_migrated() -> Option<Self> {
+        let database = Self::create().await?;
+        database
+            .run_migrations()
+            .await
+            .expect("application initiale des migrations D1 impossible");
+        Some(database)
+    }
+
+    /// URL de la base PostgreSQL de base (connexion admin du harness).
+    pub fn database_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Nom du schéma isolé (pour passer au runner D1 ou à un second pool).
+    pub fn schema_name(&self) -> &str {
+        &self.schema
+    }
+
+    /// Exécute le runner D1 sur le schéma isolé de ce `TestDatabase`.
+    ///
+    /// Le runner ouvre sa propre connexion dédiée (`max_connections(1)`) avec
+    /// `search_path` pointant sur ce schéma : la base publique et la `OnceCell`
+    /// globale `DB` ne sont jamais touchées.
+    pub async fn run_migrations(&self) -> Result<(), String> {
+        migrations::run(&self.base_url, &PoolConfig::default(), Some(&self.schema))
+            .await
+            .map_err(|error| error.to_string())
+    }
+
     /// Supprime le schéma isolé et ferme la connexion de test.
     pub async fn cleanup(mut self) {
         let _ = self.connection.close_by_ref().await;
-        drop_schema(self.base_url.clone(), self.schema.clone()).await;
-        self.cleaned_up = true;
+        match drop_schema(self.base_url.clone(), self.schema.clone()).await {
+            Ok(()) => self.cleaned_up = true,
+            Err(error) => {
+                eprintln!(
+                    "Nettoyage du schéma de test {} échoué : {error}",
+                    self.schema
+                );
+            }
+        }
     }
 }
 
@@ -111,16 +157,22 @@ impl Drop for TestDatabase {
 
         let base_url = self.base_url.clone();
         let schema = self.schema.clone();
-        let _ = std::thread::spawn(move || {
-            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        let log_schema = schema.clone();
+        let outcome = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-            else {
-                return;
-            };
-            runtime.block_on(drop_schema(base_url, schema));
+                .map_err(|_| "runtime temporaire impossible".to_string())?;
+            runtime.block_on(drop_schema(base_url, schema))
         })
         .join();
+        match outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                eprintln!("Nettoyage du schéma de test {log_schema} échoué : {error}");
+            }
+            Err(_) => eprintln!("Nettoyage du schéma de test {log_schema} interrompu"),
+        }
     }
 }
 

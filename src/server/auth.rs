@@ -2,6 +2,7 @@ use crate::{
     api::{
         moderation::sanitize_username,
         types::{UserRole, UserStatus},
+        validation::normalize_email,
     },
     client::route::Route,
     server::{
@@ -633,7 +634,8 @@ pub mod account {
         password: &str,
     ) -> Result<Result<(Uuid, String), String>, ServerFnError> {
         debug!("AUTH : vérification de l'adhésion auprès de Helloasso");
-        let helloasso_payer = helloasso::get_adherent(email).await?;
+        let email = normalize_email(email);
+        let helloasso_payer = helloasso::get_adherent(&email).await?;
 
         match helloasso_payer {
             None => {
@@ -674,6 +676,7 @@ pub mod account {
         let email = payer
             .email
             .ok_or_else(|| ServerFnError::new("Empty E-Mail field in helloasso answer"))?;
+        let email = normalize_email(&email);
         let name_id: String = Uuid::new_v4()
             .simple()
             .to_string()
@@ -1063,10 +1066,12 @@ pub mod credentials {
             return Ok(Err(CompletePasswordChangeError::InvalidTemporaryPassword));
         }
 
+        let email = normalize_email(email);
+
         // Les lectures et les deux opérations Argon2 restent hors transaction
         // et hors verrou de ligne.
         let Some(user) = user::Entity::find()
-            .filter(user::Column::Email.eq(email))
+            .filter(user::Column::Email.eq(email.as_str()))
             .one(db)
             .await
             .map_err(db::db_err)?
@@ -1109,7 +1114,7 @@ pub mod credentials {
         let transaction = db.begin().await.map_err(db::db_err)?;
         let outcome = complete_password_change_in_tx(
             &transaction,
-            email,
+            &email,
             &verified_password_hash,
             &new_password_hash,
         )
@@ -1405,13 +1410,7 @@ mod tests {
     }
 
     async fn setup_database() -> Option<TestDatabase> {
-        let database = TestDatabase::create().await?;
-        database
-            .connection
-            .execute_unprepared(include_str!("../init.sql"))
-            .await
-            .expect("création du schéma de test impossible");
-        Some(database)
+        TestDatabase::create_migrated().await
     }
 
     async fn seed_user_account(
@@ -2948,8 +2947,69 @@ mod tests {
             .expect("lecture utilisateur impossible")
             .expect("utilisateur introuvable");
         assert_eq!(created.role, UserRole::User);
+        assert_eq!(created.email, "new-env-admin@example.com");
         assert!(access::is_admin_with_env_admins(&created, Some(&listed)));
         assert!(access::is_env_admin_with(Some(&listed), &created.email));
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn login_and_password_rotation_accept_mixed_case_and_padded_email() {
+        let Some(database) = setup_database().await else {
+            return;
+        };
+        let conn = &database.connection;
+
+        let normal_password = "motdepasse-normal-123";
+        let (normal_id, normal_email) =
+            seed_user_account(&database, "d6-login-normal", normal_password, false).await;
+        for input in [
+            normal_email.clone(),
+            normal_email.to_uppercase(),
+            format!("  {}\t", normal_email.to_uppercase()),
+        ] {
+            let result = account::check_login_with_conn(conn, &input, normal_password)
+                .await
+                .expect("vérification de connexion impossible");
+            assert!(
+                matches!(result, account::LoginCheck::Success { user_id, .. } if user_id == normal_id),
+                "connexion attendue pour une variante de casse/espaces"
+            );
+        }
+
+        let temp_password = "7".repeat(64);
+        let new_password = "nouveau-mdp-definitif-456";
+        let (temp_id, temp_email) =
+            seed_user_account(&database, "d6-login-temp", &temp_password, true).await;
+        let padded_temp_email = format!(" \t{} ", temp_email.to_uppercase());
+
+        let check = account::check_login_with_conn(conn, &padded_temp_email, &temp_password)
+            .await
+            .expect("vérification temporaire impossible");
+        assert!(matches!(
+            check,
+            account::LoginCheck::PasswordChangeRequired(user_id) if user_id == temp_id
+        ));
+
+        // La rotation utilise email en entrée non normalisée hors transaction et dans la tx.
+        let completed = credentials::complete_password_change_with_db(
+            &database.connection,
+            &padded_temp_email,
+            &temp_password,
+            new_password,
+        )
+        .await
+        .expect("rotation impossible");
+        assert!(completed.is_ok(), "rotation réussie attendue");
+
+        let after = account::check_login_with_conn(conn, &temp_email.to_uppercase(), new_password)
+            .await
+            .expect("connexion après rotation impossible");
+        assert!(matches!(
+            after,
+            account::LoginCheck::Success { user_id, .. } if user_id == temp_id
+        ));
 
         database.cleanup().await;
     }

@@ -15,6 +15,7 @@ pub enum LoginOutcome {
 #[server]
 pub async fn login(email: String, password: String) -> Result<LoginOutcome, AppError> {
     use crate::server::{access, audit, auth, error as server_error};
+    let email = crate::api::validation::normalize_email(&email);
     if !email.contains('@') || !email.contains('.') {
         return Err(AppError::Validation {
             field: Some("email".to_string()),
@@ -114,6 +115,7 @@ pub async fn complete_password_change(
 ) -> Result<(), AppError> {
     use crate::server::{auth, error as server_error};
 
+    let email = crate::api::validation::normalize_email(&email);
     if !email.contains('@') || !email.contains('.') {
         return Err(AppError::Validation {
             field: Some("email".to_string()),

@@ -15,3 +15,6 @@ pub mod types;
 
 /// Utilitaires
 pub mod utils;
+
+/// Validation et normalisation partagées
+pub mod validation;

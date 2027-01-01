@@ -86,6 +86,13 @@ fn server_command(cwd: &Path, port: u16) -> Command {
         .env_remove("HELLOASSO_CLIENT_SECRET")
         .env_remove("HELLOASSO_SLUG")
         .env_remove("HELLOASSO_FORM_SLUG")
+        .env_remove("DB_MAX_CONNECTIONS")
+        .env_remove("DB_MIN_CONNECTIONS")
+        .env_remove("DB_CONNECT_TIMEOUT_SECS")
+        .env_remove("DB_ACQUIRE_TIMEOUT_SECS")
+        .env_remove("DB_IDLE_TIMEOUT_SECS")
+        .env_remove("DB_MAX_LIFETIME_SECS")
+        .env_remove("DB_STATEMENT_TIMEOUT_SECS")
         .env_remove("DIOXUS_PUBLIC_PATH")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -381,6 +388,21 @@ async fn startup_initializes_database_and_serves() {
     assert!(
         initialized,
         "le schéma doit être créé au démarrage avant de servir"
+    );
+    let versions = db
+        .query_all_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT version FROM schema_migrations ORDER BY version ASC",
+        ))
+        .await
+        .expect("lecture de schema_migrations impossible")
+        .into_iter()
+        .map(|row| row.try_get::<String>("", "version").expect("version texte"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        versions,
+        vec!["0001".to_string(), "0002".to_string()],
+        "une base neuve applique 0001 puis 0002 avant de servir"
     );
     let _ = db.close().await;
 
@@ -930,6 +952,128 @@ async fn startup_fails_on_conflicting_schema() {
             .is_err(),
         "le serveur ne doit pas rester à l'écoute après un échec de démarrage"
     );
+
+    let check = Database::connect(connect_options(&ephemeral.url))
+        .await
+        .expect("connexion de vérification impossible");
+    let row = check
+        .query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT to_regclass('public.schema_migrations') IS NULL AS absent",
+        ))
+        .await
+        .expect("vérification schema_migrations impossible")
+        .expect("ligne attendue");
+    assert!(
+        row.try_get::<bool>("", "absent").expect("booléen attendu"),
+        "une baseline refusée ne doit pas créer ni remplir schema_migrations"
+    );
+    let _ = check.close().await;
+
+    ephemeral
+        .cleanup()
+        .await
+        .expect("nettoyage de la base de test impossible");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_fails_on_0002_duplicate_email_guard_without_touching_data() {
+    let Some(ephemeral) = EphemeralDatabase::create().await else {
+        return;
+    };
+
+    let db = Database::connect(connect_options(&ephemeral.url))
+        .await
+        .expect("connexion à la base de test impossible");
+    // Base existante post-phase 2 (schéma 0001) avec deux emails qui collisionnent
+    // une fois normalisés : 0001 est baseline-markée puis 0002 doit abort avant de servir.
+    db.execute_unprepared(include_str!("../migrations/0001_baseline.sql"))
+        .await
+        .expect("création du schéma baseline de test impossible");
+    let first_user_id = Uuid::now_v7();
+    let second_user_id = Uuid::now_v7();
+    for (id, email, username) in [
+        (first_user_id, "Collision@Example.com", "collision-un"),
+        (second_user_id, "collision@example.com", "collision-deux"),
+    ] {
+        db.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "INSERT INTO users (id, email, username, member_since) VALUES ($1, $2, $3, 123)",
+            [
+                id.into(),
+                email.to_string().into(),
+                username.to_string().into(),
+            ],
+        ))
+        .await
+        .expect("insertion utilisateur en doublon canonique impossible");
+    }
+    let _ = db.close().await;
+
+    let temp = TempDir::new();
+    let port = free_loopback_port();
+    let mut command = server_command(temp.path(), port);
+    command.env("DATABASE_URL", &ephemeral.url).env(
+        "DIOXUS_PUBLIC_PATH",
+        concat!(env!("CARGO_MANIFEST_DIR"), "/public"),
+    );
+
+    let output = wait_for_output(command, STARTUP_TIMEOUT).await;
+    assert_clean_failure(&output, "0002");
+    let text = combined_output(&output);
+    assert!(
+        !text.contains("Collision@Example.com") && !text.contains("collision@example.com"),
+        "les adresses email en collision ne doivent pas être journalisées : {text}"
+    );
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err(),
+        "le serveur ne doit pas servir quand 0002 échoue"
+    );
+
+    let check = Database::connect(connect_options(&ephemeral.url))
+        .await
+        .expect("connexion de vérification impossible");
+    for (id, expected_email) in [
+        (first_user_id, "Collision@Example.com"),
+        (second_user_id, "collision@example.com"),
+    ] {
+        let row = check
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT email FROM users WHERE id = $1",
+                [id.into()],
+            ))
+            .await
+            .expect("lecture de l'utilisateur impossible")
+            .expect("aucun compte ne doit être supprimé");
+        assert_eq!(
+            row.try_get::<String>("", "email").expect("email texte"),
+            expected_email,
+            "aucune fusion ni normalisation partielle sur 0002 échouée"
+        );
+    }
+
+    let applied = check
+        .query_all_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT version FROM schema_migrations ORDER BY version ASC",
+        ))
+        .await
+        .expect("lecture de schema_migrations impossible");
+    assert_eq!(
+        applied.len(),
+        1,
+        "seul 0001 (baseline-mark) doit être enregistré ; 0002 a rollback"
+    );
+    assert_eq!(
+        applied[0]
+            .try_get::<String>("", "version")
+            .expect("version texte"),
+        "0001"
+    );
+    let _ = check.close().await;
 
     ephemeral
         .cleanup()

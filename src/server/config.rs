@@ -1,6 +1,8 @@
 //! Chargement et validation de la configuration serveur.
 
-use std::{collections::HashSet, fmt, sync::OnceLock};
+use std::{collections::HashSet, fmt, sync::OnceLock, time::Duration};
+
+use crate::api::validation::normalize_email;
 
 const DATABASE_URL_ENV: &str = "DATABASE_URL";
 const PUBLIC_ORIGIN_ENV: &str = "PUBLIC_ORIGIN";
@@ -10,6 +12,13 @@ const HELLOASSO_CLIENT_ID_ENV: &str = "HELLOASSO_CLIENT_ID";
 const HELLOASSO_CLIENT_SECRET_ENV: &str = "HELLOASSO_CLIENT_SECRET";
 const HELLOASSO_SLUG_ENV: &str = "HELLOASSO_SLUG";
 const HELLOASSO_FORM_SLUG_ENV: &str = "HELLOASSO_FORM_SLUG";
+const DB_MAX_CONNECTIONS_ENV: &str = "DB_MAX_CONNECTIONS";
+const DB_MIN_CONNECTIONS_ENV: &str = "DB_MIN_CONNECTIONS";
+const DB_CONNECT_TIMEOUT_SECS_ENV: &str = "DB_CONNECT_TIMEOUT_SECS";
+const DB_ACQUIRE_TIMEOUT_SECS_ENV: &str = "DB_ACQUIRE_TIMEOUT_SECS";
+const DB_IDLE_TIMEOUT_SECS_ENV: &str = "DB_IDLE_TIMEOUT_SECS";
+const DB_MAX_LIFETIME_SECS_ENV: &str = "DB_MAX_LIFETIME_SECS";
+const DB_STATEMENT_TIMEOUT_SECS_ENV: &str = "DB_STATEMENT_TIMEOUT_SECS";
 
 /// Configuration Helloasso chargée au démarrage.
 #[derive(Clone, PartialEq, Eq)]
@@ -220,11 +229,10 @@ impl AdminEmailsConfig {
 
         let mut emails = HashSet::new();
         for entry in raw.split(',') {
-            let entry = entry.trim();
-            if entry.is_empty() {
+            let normalized = normalize_email(entry);
+            if normalized.is_empty() {
                 continue;
             }
-            let normalized = entry.to_lowercase();
             if !is_valid_admin_email(&normalized) {
                 return Err(ConfigError::InvalidAdminEmails);
             }
@@ -236,9 +244,104 @@ impl AdminEmailsConfig {
 
     /// Vrai si l'email appartient à la liste (comparaison insensible à la casse).
     pub fn is_admin_email(&self, email: &str) -> bool {
-        let normalized = email.trim().to_lowercase();
-        self.emails.contains(&normalized)
+        self.emails.contains(&normalize_email(email))
     }
+}
+
+/// Paramètres du pool de connexions PostgreSQL, validés au démarrage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolConfig {
+    pub max_connections: u32,
+    pub min_connections: u32,
+    pub connect_timeout: Duration,
+    pub acquire_timeout: Duration,
+    pub idle_timeout: Duration,
+    pub max_lifetime: Duration,
+    pub statement_timeout: Duration,
+}
+
+impl Default for PoolConfig {
+    fn default() -> Self {
+        Self {
+            max_connections: 10,
+            min_connections: 1,
+            connect_timeout: Duration::from_secs(10),
+            acquire_timeout: Duration::from_secs(10),
+            idle_timeout: Duration::from_secs(300),
+            max_lifetime: Duration::from_secs(1_800),
+            statement_timeout: Duration::from_secs(30),
+        }
+    }
+}
+
+impl PoolConfig {
+    /// Lit et valide les variables `DB_*`. Absente ou vide = valeur par défaut ;
+    /// une valeur présente mais invalide bloque le démarrage (sans journaliser la valeur).
+    pub fn from_env(get_env: &impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+        let mut config = Self::default();
+
+        config.max_connections = parse_pool_u32(
+            get_env,
+            DB_MAX_CONNECTIONS_ENV,
+            config.max_connections,
+            false,
+        )?;
+        config.min_connections = parse_pool_u32(
+            get_env,
+            DB_MIN_CONNECTIONS_ENV,
+            config.min_connections,
+            true,
+        )?;
+        if config.min_connections > config.max_connections {
+            return Err(ConfigError::InvalidPoolConfig(DB_MIN_CONNECTIONS_ENV));
+        }
+
+        config.connect_timeout =
+            parse_pool_timeout(get_env, DB_CONNECT_TIMEOUT_SECS_ENV, config.connect_timeout)?;
+        config.acquire_timeout =
+            parse_pool_timeout(get_env, DB_ACQUIRE_TIMEOUT_SECS_ENV, config.acquire_timeout)?;
+        config.idle_timeout =
+            parse_pool_timeout(get_env, DB_IDLE_TIMEOUT_SECS_ENV, config.idle_timeout)?;
+        config.max_lifetime =
+            parse_pool_timeout(get_env, DB_MAX_LIFETIME_SECS_ENV, config.max_lifetime)?;
+        config.statement_timeout = parse_pool_timeout(
+            get_env,
+            DB_STATEMENT_TIMEOUT_SECS_ENV,
+            config.statement_timeout,
+        )?;
+
+        Ok(config)
+    }
+}
+
+fn parse_pool_u32(
+    get_env: &impl Fn(&str) -> Option<String>,
+    name: &'static str,
+    default: u32,
+    allow_zero: bool,
+) -> Result<u32, ConfigError> {
+    let Some(raw) = read_env_value(get_env, name) else {
+        return Ok(default);
+    };
+    if !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(ConfigError::InvalidPoolConfig(name));
+    }
+    let value = raw
+        .parse::<u32>()
+        .map_err(|_| ConfigError::InvalidPoolConfig(name))?;
+    if !allow_zero && value == 0 {
+        return Err(ConfigError::InvalidPoolConfig(name));
+    }
+    Ok(value)
+}
+
+fn parse_pool_timeout(
+    get_env: &impl Fn(&str) -> Option<String>,
+    name: &'static str,
+    default: Duration,
+) -> Result<Duration, ConfigError> {
+    let secs = parse_pool_u32(get_env, name, default.as_secs() as u32, false)?;
+    Ok(Duration::from_secs(u64::from(secs)))
 }
 
 fn is_valid_admin_email(email: &str) -> bool {
@@ -275,6 +378,7 @@ pub enum ConfigError {
     MissingPublicOriginForDevPort,
     InvalidPublicOrigin,
     InvalidAdminEmails,
+    InvalidPoolConfig(&'static str),
     NotInitialized,
 }
 
@@ -302,6 +406,10 @@ impl fmt::Display for ConfigError {
                 f,
                 "ADMIN_EMAILS doit contenir une liste d'adresses email valides séparées par des virgules"
             ),
+            ConfigError::InvalidPoolConfig(name) => write!(
+                f,
+                "variable de pool PostgreSQL invalide : {name} (entier strictement positif attendu, sauf DB_MIN_CONNECTIONS qui accepte zéro, et DB_MIN_CONNECTIONS <= DB_MAX_CONNECTIONS)"
+            ),
             ConfigError::NotInitialized => write!(f, "configuration serveur non initialisée"),
         }
     }
@@ -315,6 +423,7 @@ pub struct Config {
     pub database_url: String,
     pub public_origins: OriginConfig,
     pub admin_emails: AdminEmailsConfig,
+    pub pool: PoolConfig,
     pub helloasso: Option<HelloassoConfig>,
     /// Avertissement sans secret si la configuration Helloasso est incomplète.
     pub helloasso_warning: Option<String>,
@@ -446,6 +555,7 @@ pub fn load_with_debug_flag(
     let database_url = parse_database_url(get_env(DATABASE_URL_ENV).as_deref())?;
     let public_origins = resolve_public_origins(&get_env, is_debug_build)?;
     let admin_emails = resolve_admin_emails(&get_env)?;
+    let pool = PoolConfig::from_env(&get_env)?;
 
     let (helloasso, helloasso_warning) = match parse_helloasso_config(&get_env) {
         Ok(helloasso) => (Some(helloasso), None),
@@ -461,6 +571,7 @@ pub fn load_with_debug_flag(
         database_url,
         public_origins,
         admin_emails,
+        pool,
         helloasso,
         helloasso_warning,
     })
@@ -496,6 +607,11 @@ pub fn public_origins() -> Option<&'static OriginConfig> {
 /// Emails administrateurs définis au démarrage via `ADMIN_EMAILS`.
 pub fn admin_emails() -> Option<&'static AdminEmailsConfig> {
     get().map(|config| &config.admin_emails)
+}
+
+/// Configuration du pool PostgreSQL validée au démarrage.
+pub fn pool_config() -> Option<&'static PoolConfig> {
+    get().map(|config| &config.pool)
 }
 
 /// Configuration Helloasso, si les quatre variables sont présentes.
@@ -896,5 +1012,86 @@ mod tests {
         assert_eq!(error, ConfigError::InvalidAdminEmails);
         assert!(error.to_string().contains(ADMIN_EMAILS_ENV));
         assert!(!error.to_string().contains("valeur-invalide"));
+    }
+
+    #[test]
+    fn pool_config_defaults_apply_when_unset_or_empty() {
+        let default = PoolConfig::default();
+        assert_eq!(
+            PoolConfig::from_env(&env_getter(&HashMap::new())).expect("défauts valides"),
+            default
+        );
+        let mut env = HashMap::new();
+        env.insert(DB_MAX_CONNECTIONS_ENV.to_string(), "   ".to_string());
+        env.insert(DB_STATEMENT_TIMEOUT_SECS_ENV.to_string(), "".to_string());
+        assert_eq!(
+            PoolConfig::from_env(&env_getter(&env)).expect("valeurs vides = défauts"),
+            default
+        );
+    }
+
+    #[test]
+    fn pool_config_parses_explicit_values() {
+        let env = env_of(&[
+            (DB_MAX_CONNECTIONS_ENV, "25"),
+            (DB_MIN_CONNECTIONS_ENV, "0"),
+            (DB_CONNECT_TIMEOUT_SECS_ENV, "5"),
+            (DB_ACQUIRE_TIMEOUT_SECS_ENV, "12"),
+            (DB_IDLE_TIMEOUT_SECS_ENV, "120"),
+            (DB_MAX_LIFETIME_SECS_ENV, "900"),
+            (DB_STATEMENT_TIMEOUT_SECS_ENV, "45"),
+        ]);
+        let pool = PoolConfig::from_env(&env_getter(&env)).expect("pool valide");
+        assert_eq!(
+            pool,
+            PoolConfig {
+                max_connections: 25,
+                min_connections: 0,
+                connect_timeout: Duration::from_secs(5),
+                acquire_timeout: Duration::from_secs(12),
+                idle_timeout: Duration::from_secs(120),
+                max_lifetime: Duration::from_secs(900),
+                statement_timeout: Duration::from_secs(45),
+            }
+        );
+    }
+
+    #[test]
+    fn pool_config_rejects_invalid_values_without_leaking_raw_input() {
+        for (name, bad_value) in [
+            (DB_MAX_CONNECTIONS_ENV, "0"),
+            (DB_MAX_CONNECTIONS_ENV, "-1"),
+            (DB_MAX_CONNECTIONS_ENV, "abc"),
+            (DB_MAX_CONNECTIONS_ENV, "10.5"),
+            (DB_MIN_CONNECTIONS_ENV, "supersafevaleur"),
+            (DB_CONNECT_TIMEOUT_SECS_ENV, "0"),
+            (DB_ACQUIRE_TIMEOUT_SECS_ENV, "-5"),
+            (DB_IDLE_TIMEOUT_SECS_ENV, "nope"),
+            (DB_MAX_LIFETIME_SECS_ENV, "0"),
+            (DB_STATEMENT_TIMEOUT_SECS_ENV, "4294967296"),
+        ] {
+            let mut env = HashMap::new();
+            env.insert(name.to_string(), bad_value.to_string());
+            let error = PoolConfig::from_env(&env_getter(&env)).expect_err("doit échouer");
+            assert_eq!(error, ConfigError::InvalidPoolConfig(name));
+            assert!(error.to_string().contains(name));
+            assert!(!error.to_string().contains(bad_value));
+        }
+
+        let env = env_of(&[(DB_MAX_CONNECTIONS_ENV, "3"), (DB_MIN_CONNECTIONS_ENV, "4")]);
+        assert_eq!(
+            PoolConfig::from_env(&env_getter(&env)).err(),
+            Some(ConfigError::InvalidPoolConfig(DB_MIN_CONNECTIONS_ENV))
+        );
+    }
+
+    #[test]
+    fn load_rejects_invalid_pool_config_at_startup() {
+        let mut env = db_env();
+        env.insert(DB_ACQUIRE_TIMEOUT_SECS_ENV.to_string(), "0".to_string());
+        assert_eq!(
+            load(env_getter(&env)).err(),
+            Some(ConfigError::InvalidPoolConfig(DB_ACQUIRE_TIMEOUT_SECS_ENV))
+        );
     }
 }

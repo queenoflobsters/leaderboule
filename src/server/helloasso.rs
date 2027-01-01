@@ -26,7 +26,10 @@ use tokio::{
     time::Instant,
 };
 
-use crate::server::config::{self, HelloassoConfig};
+use crate::{
+    api::validation::normalize_email,
+    server::config::{self, HelloassoConfig},
+};
 
 const HELLOASSO_OAUTH_TOKEN_URL: &str = "https://api.helloasso.com/oauth2/token";
 const HELLOASSO_API_URL: &str = "https://api.helloasso.com/v5";
@@ -167,6 +170,7 @@ pub async fn get_adherent(email: &str) -> Result<Option<PayerInfo>, ServerFnErro
 
 impl HelloassoClient {
     async fn get_adherent(&self, email: &str) -> Result<Option<PayerInfo>, ServerFnError> {
+        let email = normalize_email(email);
         let access_token = self.get_access_token().await.map_err(|error| {
             tracing::warn!("Helloasso : impossible d'obtenir un jeton d'accès ({error})");
             service_unavailable()
@@ -179,7 +183,7 @@ impl HelloassoClient {
             .get(self.get_api_url())
             .bearer_auth(&access_token)
             .query(&[
-                ("userSearchKey", email),
+                ("userSearchKey", email.as_str()),
                 ("withDetails", "false"),
                 ("itemStates", "Processed"),
             ])
@@ -202,7 +206,7 @@ impl HelloassoClient {
             service_unavailable()
         })?;
 
-        Ok(response.aggregate_payers(email))
+        Ok(response.aggregate_payers(&email))
     }
 
     fn new(config: &HelloassoConfig) -> Result<Self, reqwest::Error> {
@@ -371,17 +375,22 @@ pub struct PayerInfo {
 
 impl HelloassoResponse {
     /// Consomme la réponse et la transforme en information sur le payeur
+    ///
+    /// Compare les emails après normalisation (trim + minuscules, D6) et place
+    /// l'email canonique dans le `PayerInfo` retourné.
     fn aggregate_payers(self, email: &str) -> Option<PayerInfo> {
+        let requested_email = normalize_email(email);
         let mut agg = PayerInfo::default();
 
         for HelloassoResponseDataItem { payer } in self.data {
-            if let Some(payer_email) = &payer.email {
-                if payer_email == email {
-                    agg.email = payer.email;
-                } else {
-                    continue;
-                }
+            let Some(payer_email) = payer.email.as_deref() else {
+                continue;
+            };
+            let canonical_email = normalize_email(payer_email);
+            if canonical_email.is_empty() || canonical_email != requested_email {
+                continue;
             }
+            agg.email = Some(canonical_email);
             agg.first_name = agg.first_name.or(payer.first_name);
             agg.last_name = agg.last_name.or(payer.last_name);
         }
@@ -605,5 +614,105 @@ mod tests {
         let result = client.get_adherent("inconnu@example.com").await;
         assert!(result.is_err());
         assert!(client.tokens.read().await.is_none());
+    }
+
+    #[test]
+    fn aggregate_payers_compares_case_insensitively_and_returns_canonical_email() {
+        let response: HelloassoResponse = serde_json::from_str(
+            r#"{
+                "data": [
+                    { "payer": { "firstName": "Autre", "lastName": "Personne", "email": " other@example.com " } },
+                    { "payer": { "firstName": "Jean", "lastName": null, "email": " Jean.Dupont@Example.COM " } },
+                    { "payer": { "firstName": "Ignoré", "lastName": "Martin", "email": "jean.dupont@example.com" } }
+                ]
+            }"#,
+        )
+        .expect("JSON Helloasso valide");
+
+        let payer = response
+            .aggregate_payers("  JEAN.dupont@EXAMPLE.com\t")
+            .expect("payeur trouvé malgré la casse et les espaces");
+        assert_eq!(payer.email.as_deref(), Some("jean.dupont@example.com"));
+        assert_eq!(payer.first_name.as_deref(), Some("Jean"));
+        assert_eq!(payer.last_name.as_deref(), Some("Martin"));
+    }
+
+    #[test]
+    fn aggregate_payers_ignores_email_less_and_empty_entries() {
+        let response: HelloassoResponse = serde_json::from_str(
+            r#"{
+                "data": [
+                    { "payer": { "firstName": "Intrus", "lastName": "SansEmail", "email": null } },
+                    { "payer": { "firstName": "Vide", "lastName": "Vide", "email": "   " } },
+                    { "payer": { "firstName": null, "lastName": "Dupont", "email": " Cible@Example.COM " } }
+                ]
+            }"#,
+        )
+        .expect("JSON Helloasso valide");
+
+        let payer = response
+            .aggregate_payers("cible@example.com")
+            .expect("payeur correspondant trouvé");
+        assert_eq!(payer.email.as_deref(), Some("cible@example.com"));
+        assert_eq!(payer.first_name, None);
+        assert_eq!(payer.last_name.as_deref(), Some("Dupont"));
+    }
+
+    #[test]
+    fn aggregate_payers_returns_none_without_matching_email() {
+        let response: HelloassoResponse = serde_json::from_str(
+            r#"{
+                "data": [
+                    { "payer": { "firstName": "Sans", "lastName": "Email", "email": null } },
+                    { "payer": { "firstName": "Autre", "lastName": "Email", "email": "autre@example.com" } }
+                ]
+            }"#,
+        )
+        .expect("JSON Helloasso valide");
+
+        assert!(response.aggregate_payers("personne@example.com").is_none());
+        let empty: HelloassoResponse = HelloassoResponse { data: Vec::new() };
+        assert!(empty.aggregate_payers("personne@example.com").is_none());
+    }
+
+    #[tokio::test]
+    async fn get_adherent_sends_normalized_query_and_returns_canonical_email_on_mock_server() {
+        // Serveur mock strictement local (loopback) : aucun appel à l'API Helloasso réelle.
+        let requests = Arc::new(StdMutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        let (base_url, _server) = start_mock_server(move |request| {
+            recorded
+                .lock()
+                .expect("journal des requêtes mock")
+                .push(request.to_string());
+            if request.starts_with("POST /oauth2/token") {
+                (
+                    200,
+                    r#"{"access_token":"token-test","refresh_token":"refresh-test","expires_in":3600}"#,
+                )
+            } else {
+                (
+                    200,
+                    r#"{"data":[{"payer":{"firstName":"Alice","lastName":"Martin","email":" Alice.Martin@Example.COM "}}]}"#,
+                )
+            }
+        })
+        .await;
+        let mut client = HelloassoClient::new(&test_config()).expect("client de test");
+        client.token_url = format!("{base_url}/oauth2/token");
+        client.api_base_url = format!("{base_url}/v5");
+
+        let payer = client
+            .get_adherent("  ALICE.martin@example.com ")
+            .await
+            .expect("appel mock réussi")
+            .expect("adhérent trouvé");
+        assert_eq!(payer.email.as_deref(), Some("alice.martin@example.com"));
+        assert_eq!(payer.first_name.as_deref(), Some("Alice"));
+
+        let requests = requests.lock().expect("journal des requêtes mock");
+        assert!(requests
+            .iter()
+            .any(|request| request.contains("userSearchKey=alice.martin%40example.com")));
     }
 }

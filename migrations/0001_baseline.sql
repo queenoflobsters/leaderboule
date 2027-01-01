@@ -1,4 +1,9 @@
--- Schéma PostgreSQL de Leaderboule.
+-- Schéma PostgreSQL de Leaderboule — baseline 0001 (D1).
+--
+-- Reprend le schéma complet (incluant user_creds.must_change_password de la phase 2).
+-- Appliqué transactionnellement sur une base neuve, ou vérifié puis marqué appliqué
+-- sans rejeu du DDL sur une base existante par src/server/migrations.rs.
+-- Ne jamais modifier ce fichier une fois appliqué : ajouter une nouvelle migration.
 --
 -- Les dates sont stockées en secondes UNIX (BIGINT) pour rester compatibles
 -- avec le reste de l'application, et les anciens champs calculés de SurrealDB

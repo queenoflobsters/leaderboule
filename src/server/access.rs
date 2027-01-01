@@ -201,7 +201,7 @@ pub async fn is_admin_user_id(user_id: Uuid) -> Result<bool, ServerFnError> {
 
 #[cfg(test)]
 mod tests {
-    use sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, Set};
+    use sea_orm::{ActiveModelTrait, EntityTrait, Set};
     use uuid::Uuid;
 
     use crate::{
@@ -268,14 +268,9 @@ mod tests {
 
     #[tokio::test]
     async fn login_check_does_not_persist_env_admin_role_or_reactivate_suspended_user() {
-        let Some(database) = TestDatabase::create().await else {
+        let Some(database) = TestDatabase::create_migrated().await else {
             return;
         };
-        database
-            .connection
-            .execute_unprepared(include_str!("../init.sql"))
-            .await
-            .expect("création du schéma de test impossible");
 
         let listed = admin_emails("env-admin@example.com");
         let user_id = Uuid::now_v7();

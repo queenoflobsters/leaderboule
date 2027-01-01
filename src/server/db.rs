@@ -1,4 +1,4 @@
-use std::{collections::HashMap, fmt, time::Duration};
+use std::{collections::HashMap, fmt};
 
 use dioxus::server::ServerFnError;
 use sea_orm::{
@@ -10,16 +10,20 @@ use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 use crate::{
-    api::db::{
-        current_user::{GameSearchItem, UserProfile},
-        global::{
-            GameSendItem, LeaderboardSortMethod, LeaderboardUserCard, PlayerGameLog, UserSearchItem,
+    api::{
+        db::{
+            current_user::{GameSearchItem, UserProfile},
+            global::{
+                GameSendItem, LeaderboardSortMethod, LeaderboardUserCard, PlayerGameLog,
+                UserSearchItem,
+            },
         },
+        validation::normalize_email,
     },
     server::{
         config, elo,
         entities::{game, game_player, user},
-        utils,
+        migrations, utils,
     },
 };
 
@@ -40,9 +44,6 @@ impl fmt::Display for InitError {
 }
 
 impl std::error::Error for InitError {}
-
-/// Schéma PostgreSQL complet, embarqué dans le binaire.
-const INIT_SQL: &str = include_str!("../init.sql");
 
 /// Référence à la base de données.
 pub static DB: OnceCell<DatabaseConnection> = OnceCell::const_new();
@@ -88,31 +89,58 @@ pub struct UserWithElo {
     pub games_played: u64,
 }
 
-/// Initialise la connexion PostgreSQL, crée le schéma s'il n'existe pas et
-/// remplit la connexion globale. Appelée une fois au démarrage avant de servir.
+/// Options du pool applicatif PostgreSQL construites depuis la configuration validée.
+pub(crate) fn pool_connect_options(
+    database_url: &str,
+    pool_config: &config::PoolConfig,
+) -> ConnectOptions {
+    // SeaORM mappe `connect_timeout` sur l'acquire_timeout sqlx puis l'écrase
+    // avec `acquire_timeout` : les deux variables partagent donc un seul délai
+    // effectif (le plus contraignant) pour que DB_CONNECT_TIMEOUT_SECS ne soit
+    // jamais ignoré.
+    let effective_timeout = pool_config.connect_timeout.min(pool_config.acquire_timeout);
+    let mut options = ConnectOptions::new(database_url.to_string());
+    options
+        .max_connections(pool_config.max_connections)
+        .min_connections(pool_config.min_connections)
+        .connect_timeout(effective_timeout)
+        .acquire_timeout(effective_timeout)
+        .idle_timeout(pool_config.idle_timeout)
+        .max_lifetime(pool_config.max_lifetime)
+        .statement_timeout(pool_config.statement_timeout)
+        .sqlx_logging(false);
+    options
+}
+
+/// Initialise la connexion PostgreSQL, applique les migrations D1 puis remplit
+/// la connexion globale. Appelée une fois au démarrage avant de servir (D1, D2).
 pub async fn init() -> Result<(), InitError> {
     if DB.get().is_some() {
         return Ok(());
     }
 
     let database_url = config::database_url().map_err(|error| InitError::new(error.to_string()))?;
-
-    let mut options = ConnectOptions::new(database_url);
-    options
-        .max_connections(10)
-        .min_connections(1)
-        .connect_timeout(Duration::from_secs(10))
-        .sqlx_logging(false);
+    let pool_config = config::pool_config()
+        .ok_or_else(|| InitError::new("configuration du pool PostgreSQL non initialisée"))?;
 
     // Ne pas inclure l'erreur brute de connexion : elle peut contenir l'URL
-    // complète, donc le mot de passe.
-    let db = Database::connect(options).await.map_err(|_| {
-        InitError::new(
-            "Impossible de se connecter à PostgreSQL ; vérifiez DATABASE_URL et que le serveur est disponible",
-        )
-    })?;
+    // complète, donc le mot de passe. Le résumé passe par la rédaction existante
+    // (SQLSTATE/type d'erreur, jamais l'URL ni de PII).
+    let db = Database::connect(pool_connect_options(database_url, pool_config))
+        .await
+        .map_err(|error| {
+            let cause = migrations::describe_db_failure(&error);
+            InitError::new(format!(
+                "Impossible de se connecter à PostgreSQL ({cause}) ; vérifiez DATABASE_URL et que le serveur est disponible"
+            ))
+        })?;
 
-    ensure_schema(&db).await?;
+    if let Err(error) = migrations::run(database_url, pool_config, None).await {
+        let _ = db.close_by_ref().await;
+        return Err(InitError::new(format!(
+            "Échec des migrations PostgreSQL : {error}"
+        )));
+    }
 
     DB.set(db)
         .map_err(|_| InitError::new("La base de données est déjà initialisée"))?;
@@ -129,77 +157,6 @@ pub async fn get() -> Result<&'static DatabaseConnection, ServerFnError> {
         code: 500,
         details: None,
     })
-}
-
-/// Crée le schéma au premier démarrage.
-///
-/// Il n'y a pas encore de base existante à migrer : `init.sql` est le schéma
-/// de référence et n'est exécuté que si la table `users` est absente. Un
-/// redémarrage normal ne rejoue donc jamais le script, mais la colonne additive
-/// `must_change_password` est ajoutée de manière idempotente à chaque démarrage
-/// pour les bases existantes (en attendant le runner de migrations D1).
-async fn ensure_schema(db: &DatabaseConnection) -> Result<(), InitError> {
-    let statement = Statement::from_string(
-        DbBackend::Postgres,
-        "SELECT to_regclass('users') IS NOT NULL AS initialized",
-    );
-
-    let row = db.query_one_raw(statement).await.map_err(|error| {
-        InitError::new(format!(
-            "Impossible de vérifier le schéma PostgreSQL : {error}"
-        ))
-    })?;
-    let already_initialized = match row {
-        Some(row) => row.try_get::<bool>("", "initialized").map_err(|error| {
-            InitError::new(format!(
-                "Réponse inattendue lors de la vérification du schéma PostgreSQL : {error}"
-            ))
-        })?,
-        None => false,
-    };
-
-    if !already_initialized {
-        // Le DDL PostgreSQL est transactionnel : un échec ne laisse pas un schéma
-        // à moitié créé derrière lui.
-        let transaction = db.begin().await.map_err(|error| {
-            InitError::new(format!(
-                "Impossible de démarrer la création du schéma PostgreSQL : {error}"
-            ))
-        })?;
-        transaction
-            .execute_unprepared(INIT_SQL)
-            .await
-            .map_err(|error| {
-                InitError::new(format!(
-                    "Impossible de créer le schéma PostgreSQL : {error}"
-                ))
-            })?;
-        transaction.commit().await.map_err(|error| {
-            InitError::new(format!(
-                "Impossible de valider la création du schéma PostgreSQL : {error}"
-            ))
-        })?;
-    }
-
-    ensure_user_cred_schema(db).await
-}
-
-/// Ajoute la colonne `must_change_password` aux bases déjà initialisées.
-///
-/// Le DDL est idempotent et exécuté à chaque démarrage, avant de servir les
-/// requêtes. La migration versionnée D1 reprendra cette colonne dans sa base.
-async fn ensure_user_cred_schema(conn: &impl ConnectionTrait) -> Result<(), InitError> {
-    conn.execute_unprepared(
-        "ALTER TABLE user_creds ADD COLUMN IF NOT EXISTS must_change_password BOOLEAN NOT NULL DEFAULT FALSE",
-    )
-    .await
-    .map_err(|error| {
-        InitError::new(format!(
-            "Impossible de mettre à jour le schéma PostgreSQL : {error}"
-        ))
-    })?;
-
-    Ok(())
 }
 
 /// Convertit une erreur SeaORM en erreur de server function.
@@ -229,8 +186,9 @@ pub(crate) async fn get_user_by_email_with_conn(
     conn: &impl ConnectionTrait,
     email: &str,
 ) -> Result<Option<user::Model>, ServerFnError> {
+    let email = normalize_email(email);
     user::Entity::find()
-        .filter(user::Column::Email.eq(email))
+        .filter(user::Column::Email.eq(email.as_str()))
         .one(conn)
         .await
         .map_err(db_err)
@@ -649,97 +607,52 @@ pub(crate) fn escape_like(input: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use sea_orm::{ConnectionTrait, DbBackend, Statement};
-    use uuid::Uuid;
+    use std::time::Duration;
 
-    use super::{ensure_schema, escape_like, validate_page, validate_search_query};
-    use crate::server::test_support::TestDatabase;
+    use super::{
+        config::PoolConfig, escape_like, pool_connect_options, validate_page, validate_search_query,
+    };
 
-    #[tokio::test]
-    async fn legacy_user_creds_schema_gains_must_change_password_idempotently() {
-        let Some(database) = TestDatabase::create().await else {
-            return;
+    #[test]
+    fn pool_connect_options_maps_all_pool_config_fields() {
+        let pool_config = PoolConfig {
+            max_connections: 25,
+            min_connections: 3,
+            connect_timeout: Duration::from_secs(3),
+            acquire_timeout: Duration::from_secs(7),
+            idle_timeout: Duration::from_secs(120),
+            max_lifetime: Duration::from_secs(900),
+            statement_timeout: Duration::from_secs(45),
         };
+        let options = pool_connect_options("postgres://user:pass@127.0.0.1/db", &pool_config);
 
-        database
-            .connection
-            .execute_unprepared(
-                r#"
-                CREATE TABLE users (
-                    id UUID PRIMARY KEY
-                );
-                CREATE TABLE user_creds (
-                    id UUID PRIMARY KEY,
-                    user_id UUID NOT NULL UNIQUE REFERENCES users (id) ON DELETE CASCADE,
-                    password_hash TEXT NOT NULL
-                );
-                "#,
-            )
-            .await
-            .expect("création de l'ancien schéma impossible");
+        assert_eq!(options.get_max_connections(), Some(25));
+        assert_eq!(options.get_min_connections(), Some(3));
+        // Un seul délai effectif (minimum des deux) car sqlx n'a qu'un acquire_timeout.
+        assert_eq!(options.get_connect_timeout(), Some(Duration::from_secs(3)));
+        assert_eq!(options.get_acquire_timeout(), Some(Duration::from_secs(3)));
+        assert_eq!(
+            options.get_idle_timeout(),
+            Some(Some(Duration::from_secs(120)))
+        );
+        assert_eq!(
+            options.get_max_lifetime(),
+            Some(Some(Duration::from_secs(900)))
+        );
+        assert_eq!(
+            options.get_statement_timeout(),
+            Some(Duration::from_secs(45))
+        );
+        assert!(!options.get_sqlx_logging());
 
-        let cred_id = Uuid::now_v7();
-        let user_id = Uuid::now_v7();
-        database
-            .connection
-            .execute_raw(Statement::from_sql_and_values(
-                DbBackend::Postgres,
-                "INSERT INTO users (id) VALUES ($1)",
-                [user_id.into()],
-            ))
-            .await
-            .expect("insertion de l'ancien utilisateur impossible");
-        database
-            .connection
-            .execute_raw(Statement::from_sql_and_values(
-                DbBackend::Postgres,
-                "INSERT INTO user_creds (id, user_id, password_hash) VALUES ($1, $2, $3)",
-                [cred_id.into(), user_id.into(), "$argon2id$legacy".into()],
-            ))
-            .await
-            .expect("insertion de l'ancienne ligne impossible");
-
-        ensure_schema(&database.connection)
-            .await
-            .expect("migration additive impossible");
-        ensure_schema(&database.connection)
-            .await
-            .expect("migration additive non idempotente");
-
-        let row = database
-            .connection
-            .query_one_raw(Statement::from_string(
-                DbBackend::Postgres,
-                "SELECT column_name, is_nullable, column_default FROM information_schema.columns \
-                 WHERE table_schema = current_schema() AND table_name = 'user_creds' \
-                 AND column_name = 'must_change_password'",
-            ))
-            .await
-            .expect("lecture de la colonne impossible")
-            .expect("colonne must_change_password absente");
-        let is_nullable: String = row.try_get("", "is_nullable").expect("is_nullable attendu");
-        assert_eq!(is_nullable, "NO");
-        let column_default: Option<String> = row
-            .try_get("", "column_default")
-            .expect("column_default attendu");
-        assert_eq!(column_default.as_deref(), Some("false"));
-
-        let existing = database
-            .connection
-            .query_one_raw(Statement::from_sql_and_values(
-                DbBackend::Postgres,
-                "SELECT must_change_password FROM user_creds WHERE id = $1",
-                [cred_id.into()],
-            ))
-            .await
-            .expect("lecture de la ligne existante impossible")
-            .expect("ligne existante introuvable");
-        let must_change: bool = existing
-            .try_get("", "must_change_password")
-            .expect("booléen must_change_password attendu");
-        assert!(!must_change);
-
-        database.cleanup().await;
+        let acquire_smaller = PoolConfig {
+            connect_timeout: Duration::from_secs(10),
+            acquire_timeout: Duration::from_secs(5),
+            ..pool_config
+        };
+        let options = pool_connect_options("postgres://user:pass@127.0.0.1/db", &acquire_smaller);
+        assert_eq!(options.get_connect_timeout(), Some(Duration::from_secs(5)));
+        assert_eq!(options.get_acquire_timeout(), Some(Duration::from_secs(5)));
     }
 
     #[test]

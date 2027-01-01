@@ -1,4 +1,7 @@
-use crate::api::auth::{self, LoginOutcome};
+use crate::api::{
+    auth::{self, LoginOutcome},
+    validation::normalize_email,
+};
 use crate::client::route::Route;
 use dioxus::prelude::*;
 
@@ -18,7 +21,8 @@ pub fn Login() -> Element {
 
     let on_submit = move |evt: FormEvent| {
         evt.prevent_default();
-        let user_email = email();
+        // Miroir UX de la normalisation serveur (D6) ; le serveur reste autoritaire.
+        let user_email = normalize_email(&email());
         let user_password = password();
         let submitted_email = user_email.clone();
 

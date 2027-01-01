@@ -25,6 +25,9 @@ pub mod entities;
 /// Sous-système pour communiquer avec l'API Helloasso
 pub mod helloasso;
 
+/// Migrations SQL versionnées du schéma PostgreSQL (D1)
+pub mod migrations;
+
 /// Sous-système de gestion de l'elo
 pub mod elo;
 

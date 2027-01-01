@@ -25,6 +25,14 @@ services:
       HELLOASSO_FORM_SLUG: ${HELLOASSO_FORM_SLUG:-}
       # Emails toujours administrateurs (séparés par des virgules)
       ADMIN_EMAILS: ${ADMIN_EMAILS:-}
+      # Pool PostgreSQL (optionnel ; vide = valeurs par défaut)
+      DB_MAX_CONNECTIONS: ${DB_MAX_CONNECTIONS:-}
+      DB_MIN_CONNECTIONS: ${DB_MIN_CONNECTIONS:-}
+      DB_CONNECT_TIMEOUT_SECS: ${DB_CONNECT_TIMEOUT_SECS:-}
+      DB_ACQUIRE_TIMEOUT_SECS: ${DB_ACQUIRE_TIMEOUT_SECS:-}
+      DB_IDLE_TIMEOUT_SECS: ${DB_IDLE_TIMEOUT_SECS:-}
+      DB_MAX_LIFETIME_SECS: ${DB_MAX_LIFETIME_SECS:-}
+      DB_STATEMENT_TIMEOUT_SECS: ${DB_STATEMENT_TIMEOUT_SECS:-}
       # App runtime settings
       PORT: 8080
       IP: 0.0.0.0 # Exposes

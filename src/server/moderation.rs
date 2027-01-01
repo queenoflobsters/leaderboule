@@ -1340,7 +1340,7 @@ struct AuditRow {
 
 #[cfg(test)]
 mod tests {
-    use sea_orm::{ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, Set};
+    use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
     use uuid::Uuid;
 
     use crate::{
@@ -1364,13 +1364,7 @@ mod tests {
     use crate::server::auth::UserAuthTry;
 
     async fn setup_database() -> Option<TestDatabase> {
-        let database = TestDatabase::create().await?;
-        database
-            .connection
-            .execute_unprepared(include_str!("../init.sql"))
-            .await
-            .expect("création du schéma de test impossible");
-        Some(database)
+        TestDatabase::create_migrated().await
     }
 
     async fn seed_user_with_email(

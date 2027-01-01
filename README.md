@@ -30,14 +30,53 @@ PUBLIC_ORIGIN="https://leaderboule.example.com"
 
 Un modèle complet est disponible dans `.env.example`.
 
-Le schéma est créé automatiquement au démarrage du serveur
-(voir `src/init.sql` et `src/server/db.rs`). Les bases existantes reçoivent au
-même moment la colonne additive `user_creds.must_change_password` si elle leur
-manque. `DATABASE_URL` est obligatoire : si elle manque ou si PostgreSQL est
-injoignable, le serveur s'arrête avec un message clair avant de servir la
-moindre requête. Les variables Helloasso sont optionnelles au démarrage : si
-elles manquent, un avertissement est journalisé et la connexion d'un email
-inconnu échoue proprement (503) sans faire planter le serveur.
+Le schéma est géré par des migrations SQL versionnées dans `migrations/`,
+embarquées dans le binaire par `src/server/migrations.rs` et exécutées au
+démarrage avant toute requête (D1/D2). Elles sont suivies dans la table
+`schema_migrations (version, name, checksum, applied_at)` avec empreintes
+SHA-256, sous un verrou consultatif PostgreSQL de session (`pg_advisory_lock`)
+pour empêcher deux instances de migrer en même temps. Chaque migration est
+appliquée dans sa propre transaction avec son enregistrement dans
+`schema_migrations` ; les checksums des migrations déjà appliquées sont revérifiés
+et toute divergence (ou version inconnue/trou dans la séquence) bloque le démarrage.
+
+- **Base neuve :** `0001_baseline.sql` est appliquée transactionnellement, puis
+  les migrations suivantes (`0002_integrity_and_indexes.sql`, …).
+- **Base existante déjà peuplée (sans `schema_migrations`) :** en une seule
+  transaction, le serveur ajoute de façon idempotente
+  `user_creds.must_change_password` si absente (bases pré-phase 2 comme
+  post-phase 2), vérifie que le schéma baseline est conforme (tables, colonnes,
+  types, colonnes générées `games_lost`/`win_ratio`, défaut de
+  `must_change_password` et déclencheur `users_sync_best_elo`), puis marque
+  `0001_baseline` comme appliquée **sans rejouer son DDL** et sans jamais réinitialiser
+  la base. Les migrations en attente (`0002`, …) sont ensuite appliquées normalement.
+- **`0002_integrity_and_indexes.sql` (D6 et index) :** vérifie d'abord qu'il
+  n'existe aucune collision de `lower(btrim(email))` (sinon exception et rollback
+  complet de `0002` sans fusion ni suppression de compte, à corriger manuellement
+  puis redémarrer), normalise les emails existants en minuscules sans espaces de
+  bord en conservant les identifiants et relations, crée l'index unique
+  `users_email_lower_unique_idx` sur `(lower(email))` (en conservant
+  `users_email_unique`) ainsi que les index d'ordre `users(member_since DESC, username ASC)`
+  et `games(played_at DESC, id DESC)`.
+- **Règles opérateur :** ne jamais modifier un fichier de migration déjà appliqué :
+  ajouter une nouvelle migration `NNNN_description.sql` et l'enregistrer dans
+  `MIGRATIONS` (`src/server/migrations.rs`). Avant le premier déploiement de D1 en
+  production, prendre et vérifier un `pg_dump` de production et répéter le
+  marquage baseline sur un clone du schéma de production. Les migrations D1
+  utilisent une connexion dédiée (`max_connections(1)`, sans `statement_timeout`)
+  refermée à la fin du passage, qui libère le verrou de session même en cas d'erreur.
+
+`DATABASE_URL` est obligatoire : si elle manque, si PostgreSQL est injoignable ou
+si une vérification/migration échoue, le serveur s'arrête avec un code de sortie
+non nul et un message clair avant de servir la moindre requête. Le pool applicatif
+se configure via `DB_MAX_CONNECTIONS` (10), `DB_MIN_CONNECTIONS` (1),
+`DB_CONNECT_TIMEOUT_SECS` (10), `DB_ACQUIRE_TIMEOUT_SECS` (10),
+`DB_IDLE_TIMEOUT_SECS` (300), `DB_MAX_LIFETIME_SECS` (1800) et
+`DB_STATEMENT_TIMEOUT_SECS` (30) — voir `.env.example` ; une valeur invalide bloque
+le démarrage en citant uniquement le nom de la variable. Les variables Helloasso
+sont optionnelles au démarrage : si elles manquent, un avertissement est journalisé
+et la connexion d'un email inconnu échoue proprement (503) sans faire planter le
+serveur.
 
 `ADMIN_EMAILS` est un override d'administration à l'exécution : la liste est
 lue, validée et normalisée une seule fois au démarrage du serveur (un
@@ -109,6 +148,15 @@ redémarrage.
   une preuve de possession de la boîte mail. Ce risque est accepté : aucune
   vérification d'email, aucun jeton de vérification et aucun mailer ne sont
   implémentés ; le parcours de récupération reste médié par un administrateur.
+- **Emails canoniques (D6) :** les emails sont normalisés (`trim` + minuscules via
+  le helper partagé `normalize_email` dans `src/api/validation.rs`) à toutes les
+  frontières serveur (connexion, rotation de mot de passe, lookup `users`, création
+  de compte, requête et comparaison Helloasso, `ADMIN_EMAILS`) et stockés sous cette
+  forme dans `users.email`. La migration `0002` normalise les lignes historiques
+  en place et pose un index unique sur `lower(email)` : la connexion avec des
+  majuscules ou des espaces de bord fonctionne et deux variantes de casse d'une même
+  adresse ne peuvent pas créer deux comptes. Le formulaire de connexion en miroir
+  nettoie aussi l'email côté client pour l'ergonomie (le serveur reste autoritaire).
 
 ### Développement
 
@@ -198,4 +246,4 @@ DATABASE_URL="postgres://leaderboule:leaderboule@127.0.0.1:5433/leaderboule" dx 
 
 Compter le nombre de lignes de code (j'aime bien faire ça)
 
-`wc -l src/client/* src/api/* src/server/* src/server/entities/* assets/style/* src/main.rs src/init.sql`
+`wc -l src/client/* src/api/* src/server/* src/server/entities/* assets/style/* src/main.rs migrations/*.sql`
