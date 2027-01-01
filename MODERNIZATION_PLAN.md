@@ -398,15 +398,19 @@ Plus tests/manual checks: `docker compose --env-file /dev/null -f compose-infra.
 #### 3b — Concurrency, transactions, query fixes & cleanup
 *(All 3b DB functions follow the D8 explicit-connection rule: transactional entry points take `&DatabaseConnection` and call `.begin()` on the caller-provided connection, non-transactional helpers take `conn: &impl ConnectionTrait`, and existing public `db::get()`-using functions stay thin wrappers so `src/api/db.rs` signatures do not change.)*
 
-- [P1] Concurrency fixes:
+- [x] [P1] Concurrency fixes:
   - `register_game`: start transaction before cooldown check/participant read; lock participant user rows in deterministic order; re-check cooldown inside the transaction; compute Elo from locked state (`src/server/db.rs`).
   - `update_game`/`delete_game`: lock the game row `FOR UPDATE` before reading; lock affected users in deterministic ID order (`src/server/moderation.rs`).
   - `update_stats`: lock the target user row before read/write (`src/server/moderation.rs`).
   - Keep `won_score > lost_score` and `won_score >= 3` domain checks in `update_game` (`src/server/moderation.rs`); remove only the checks already covered by `elo::verify_game` (max score > 13 and duplicate players, since `verify_game` is already called at `src/server/moderation.rs` and checks team sizes/emptiness/max ≥ 3 given `won_score > lost_score`; `src/server/elo.rs`). Elo math stays frozen.
   - Fix `list_games` total for empty/out-of-range pages (`src/server/moderation.rs`); add `id` tiebreaker to game history ordering (`src/server/db.rs`).
-- [P1] Transactional account creation: insert user + credentials in one transaction (`src/server/auth.rs`). Replace constraint-name string matching with typed DB error inspection (`src/server/auth.rs`, `src/server/moderation.rs`).
-- [P2] Query performance: remove/isolate `g.id::text ILIKE` from broad game search (`src/server/moderation.rs`); keep the global-rank leaderboard CTE untouched (`src/server/db.rs`). Do not add `pg_trgm` GIN indexes (`src/server/db.rs`, `src/server/moderation.rs`) or benchmark-gated query tuning in Phase 3 (those `ILIKE` sites stay as-is; no `0003` migration).
-- [P2] Add periodic/opportunistic expired-session cleanup: delete expired sessions **not** presented via cookies (`sessions_expires_at_idx`, now in `migrations/0001_baseline.sql`, and `src/server/auth.rs`); spawn one periodic task from DB init in `db.rs` with a fixed interval const, handling `db::get()` `Err` without panic.
+- [x] [P1] Transactional account creation: insert user + credentials in one transaction (`src/server/auth.rs`). Replace constraint-name string matching with typed DB error inspection (`src/server/auth.rs`, `src/server/moderation.rs`).
+- [x] [P2] Query performance: remove/isolate `g.id::text ILIKE` from broad game search (`src/server/moderation.rs`); keep the global-rank leaderboard CTE untouched (`src/server/db.rs`). Do not add `pg_trgm` GIN indexes (`src/server/db.rs`, `src/server/moderation.rs`) or benchmark-gated query tuning in Phase 3 (those `ILIKE` sites stay as-is; no `0003` migration).
+- [x] [P2] Add periodic/opportunistic expired-session cleanup: delete expired sessions **not** presented via cookies (`sessions_expires_at_idx`, now in `migrations/0001_baseline.sql`, and `src/server/auth.rs`); spawn one periodic task from DB init in `db.rs` with a fixed interval const, handling `db::get()` `Err` without panic.
+
+**Follow-ups (Phase 3b):**
+- `list_games` game-identifier search now matches an exact UUID (`g.id = $3`) instead of substring `g.id::text ILIKE`; partial UUID searches no longer match, and any UI copy/placeholder update is left to Phase 5.
+- `register_game`, the internal `src/server/moderation.rs` helpers, and `map_moderation_error` still use the Phase 2 nested `Result<Result<_, String>, ServerFnError>` boundary (the public moderation `#[server]` endpoints already return `Result<T, AppError>`); migrating the remaining internal/register_game boundary to `Result<T, AppError>` remains Phase 4.
 
 #### 3c — Structural split & observability
 *(Pure refactor + logging: zero behavior change)*

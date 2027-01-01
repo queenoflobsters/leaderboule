@@ -5,14 +5,14 @@
 //! et commencent par annuler les effets de l'ancienne partie avant d'appliquer
 //! les nouveaux, afin que l'Elo et les compteurs restent cohérents.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use dioxus::logger::tracing::warn;
 use dioxus::server::ServerFnError;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection,
-    DatabaseTransaction, DbBackend, EntityTrait, FromQueryResult, PaginatorTrait, QueryFilter,
-    QueryOrder, QuerySelect, Set, Statement, TransactionTrait,
+    sea_query::LockType, ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait,
+    DatabaseConnection, DatabaseTransaction, DbBackend, EntityTrait, FromQueryResult,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, Statement, TransactionTrait,
 };
 use uuid::Uuid;
 
@@ -202,7 +202,7 @@ pub async fn get_user_detail(
     let has_password = must_change_password.is_some();
     let must_change_password = must_change_password == Some(true);
 
-    let games = games_for_user(user_id, 25).await?;
+    let games = games_for_user(db, user_id, 25).await?;
     let logs = activity_log::Entity::find()
         .filter(activity_log::Column::UserId.eq(user_id))
         .order_by_desc(activity_log::Column::CreatedAt)
@@ -285,8 +285,42 @@ pub async fn get_user_detail(
     })
 }
 
+/// Finalise une transaction de modération de façon explicite (commit ou rollback).
+async fn finish_transaction<T>(
+    transaction: DatabaseTransaction,
+    outcome: Result<Result<T, String>, ServerFnError>,
+) -> Result<Result<T, String>, ServerFnError> {
+    match outcome {
+        Ok(Ok(value)) => {
+            transaction.commit().await.map_err(db::db_err)?;
+            Ok(Ok(value))
+        }
+        Ok(Err(message)) => {
+            transaction.rollback().await.map_err(db::db_err)?;
+            Ok(Err(message))
+        }
+        Err(error) => {
+            if transaction.rollback().await.is_err() {
+                warn!("Modération : échec du rollback de la transaction");
+            }
+            Err(error)
+        }
+    }
+}
+
 /// Modifie manuellement l'Elo et les compteurs d'un utilisateur.
 pub async fn update_stats(
+    actor: &user::Model,
+    user_id: String,
+    update: UserStatsUpdate,
+) -> Result<Result<(), String>, ServerFnError> {
+    let db = db::get().await?;
+    update_stats_with_db(db, actor, user_id, update).await
+}
+
+/// Variante explicite de `update_stats` sur une connexion fournie.
+pub(crate) async fn update_stats_with_db(
+    db: &DatabaseConnection,
     actor: &user::Model,
     user_id: String,
     update: UserStatsUpdate,
@@ -315,11 +349,23 @@ pub async fn update_stats(
         ));
     }
 
-    let db = db::get().await?;
     let transaction = db.begin().await.map_err(db::db_err)?;
+    let outcome = update_stats_in_tx(&transaction, actor, user_id, update).await;
+    finish_transaction(transaction, outcome).await
+}
 
+async fn update_stats_in_tx(
+    transaction: &DatabaseTransaction,
+    actor: &user::Model,
+    user_id: Uuid,
+    update: UserStatsUpdate,
+) -> Result<Result<(), String>, ServerFnError> {
+    // `FOR NO KEY UPDATE` sérialise les modifications tout en restant
+    // compatible avec le `FOR KEY SHARE` des clés étrangères (`audit_logs`),
+    // évitant un interblocage entre deux mises à jour réciproques.
     let Some(target) = user::Entity::find_by_id(user_id)
-        .one(&transaction)
+        .lock(LockType::NoKeyUpdate)
+        .one(transaction)
         .await
         .map_err(db::db_err)?
     else {
@@ -338,6 +384,8 @@ pub async fn update_stats(
         update.games_won
     );
 
+    // Exception documentée dans AGENTS.md : la modération peut fixer `best_elo`
+    // manuellement ; le trigger `users_sync_best_elo` conserve le maximum.
     user::ActiveModel {
         id: Set(user_id),
         elo: Set(update.elo),
@@ -346,12 +394,12 @@ pub async fn update_stats(
         games_won: Set(update.games_won),
         ..Default::default()
     }
-    .update(&transaction)
+    .update(transaction)
     .await
     .map_err(db::db_err)?;
 
     audit::record_audit(
-        &transaction,
+        transaction,
         actor,
         "update_stats",
         Some(target.id),
@@ -361,7 +409,6 @@ pub async fn update_stats(
     )
     .await?;
 
-    transaction.commit().await.map_err(db::db_err)?;
     Ok(Ok(()))
 }
 
@@ -371,10 +418,22 @@ pub async fn change_username(
     user_id: String,
     new_username: String,
 ) -> Result<Result<String, String>, ServerFnError> {
+    let db = db::get().await?;
+    change_username_with_db(db, actor, user_id, new_username).await
+}
+
+/// Variante explicite de `change_username` sur une connexion fournie.
+pub(crate) async fn change_username_with_db(
+    db: &DatabaseConnection,
+    actor: &user::Model,
+    user_id: String,
+    new_username: String,
+) -> Result<Result<String, String>, ServerFnError> {
     let Ok(user_id) = Uuid::parse_str(&user_id) else {
         return Ok(Err("Identifiant utilisateur invalide".to_string()));
     };
-    let trimmed = match crate::server::auth::account::check_username_validity(
+    let trimmed = match crate::server::auth::account::check_username_validity_with_conn(
+        db,
         &new_username,
         user_id,
     )
@@ -384,11 +443,22 @@ pub async fn change_username(
         Err(error) => return Ok(Err(error)),
     };
 
-    let db = db::get().await?;
     let transaction = db.begin().await.map_err(db::db_err)?;
+    let outcome = change_username_in_tx(&transaction, actor, user_id, trimmed).await;
+    finish_transaction(transaction, outcome).await
+}
 
+async fn change_username_in_tx(
+    transaction: &DatabaseTransaction,
+    actor: &user::Model,
+    user_id: Uuid,
+    trimmed: String,
+) -> Result<Result<String, String>, ServerFnError> {
+    // `FOR NO KEY UPDATE` fige le nom lu pour l'audit et reste compatible avec
+    // les `FOR KEY SHARE` des clés étrangères (`audit_logs`).
     let Some(target) = user::Entity::find_by_id(user_id)
-        .one(&transaction)
+        .lock(LockType::NoKeyUpdate)
+        .one(transaction)
         .await
         .map_err(db::db_err)?
     else {
@@ -401,18 +471,18 @@ pub async fn change_username(
         username: Set(trimmed.clone()),
         ..Default::default()
     }
-    .update(&transaction)
+    .update(transaction)
     .await;
 
     if let Err(error) = updated {
-        if error.to_string().contains("users_username_unique") {
+        if db::is_unique_constraint_violation(&error, "users_username_unique") {
             return Ok(Err("Ce nom d'utilisateur est déjà utilisé".to_string()));
         }
         return Err(db::db_err(error));
     }
 
     audit::record_audit(
-        &transaction,
+        transaction,
         actor,
         "change_username",
         Some(user_id),
@@ -422,7 +492,6 @@ pub async fn change_username(
     )
     .await?;
 
-    transaction.commit().await.map_err(db::db_err)?;
     Ok(Ok(trimmed))
 }
 
@@ -784,9 +853,19 @@ pub async fn lift_sanction(
     Ok(Ok(()))
 }
 
-/// Liste paginée des parties, recherche par joueur ou identifiant.
+/// Liste paginée des parties, recherche par joueur ou identifiant exact.
 pub async fn list_games(
     _actor: &user::Model,
+    search: String,
+    page: u64,
+) -> Result<ModerationGamePage, ServerFnError> {
+    let db = db::get().await?;
+    list_games_with_conn(db, search, page).await
+}
+
+/// Variante explicite de `list_games` sur une connexion fournie.
+pub(crate) async fn list_games_with_conn(
+    conn: &impl ConnectionTrait,
     search: String,
     page: u64,
 ) -> Result<ModerationGamePage, ServerFnError> {
@@ -794,6 +873,7 @@ pub async fn list_games(
     db::validate_search_query(search)?;
     db::validate_page(page)?;
     let pattern = format!("%{}%", db::escape_like(search));
+    let game_id_filter = Uuid::parse_str(search).ok();
     let offset = page.saturating_mul(GAME_PAGE_SIZE) as i64;
 
     let rows = GameListRow::find_by_statement(Statement::from_sql_and_values(
@@ -804,14 +884,13 @@ pub async fn list_games(
             g.won_score,
             g.lost_score,
             g.played_at,
-            u.username AS recorded_by,
-            COUNT(*) OVER() AS total
+            u.username AS recorded_by
         FROM games g
         JOIN users u ON u.id = g.recorded_by
         WHERE (
             $1 = ''
             OR u.username ILIKE $2
-            OR g.id::text ILIKE $2
+            OR g.id = $3
             OR EXISTS (
                 SELECT 1
                 FROM game_players gp
@@ -820,22 +899,53 @@ pub async fn list_games(
             )
         )
         ORDER BY g.played_at DESC, g.id DESC
-        LIMIT $3 OFFSET $4
+        LIMIT $4 OFFSET $5
         "#,
         [
             search.to_string().into(),
-            pattern.into(),
+            pattern.clone().into(),
+            game_id_filter.into(),
             (GAME_PAGE_SIZE as i64).into(),
             offset.into(),
         ],
     ))
-    .all(db::get().await?)
+    .all(conn)
     .await
     .map_err(db::db_err)?;
 
-    let total = rows.first().map(|row| row.total.max(0) as u64).unwrap_or(0);
+    let total_row = conn
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            r#"
+            SELECT COUNT(*) AS total
+            FROM games g
+            JOIN users u ON u.id = g.recorded_by
+            WHERE (
+                $1 = ''
+                OR u.username ILIKE $2
+                OR g.id = $3
+                OR EXISTS (
+                    SELECT 1
+                    FROM game_players gp
+                    JOIN users pu ON pu.id = gp.user_id
+                    WHERE gp.game_id = g.id AND pu.username ILIKE $2
+                )
+            )
+            "#,
+            [
+                search.to_string().into(),
+                pattern.into(),
+                game_id_filter.into(),
+            ],
+        ))
+        .await
+        .map_err(db::db_err)?;
+    let total = match total_row {
+        Some(row) => row.try_get::<i64>("", "total").map_err(db::db_err)?.max(0) as u64,
+        None => 0,
+    };
     let games =
-        assemble_game_summaries(rows.into_iter().map(GameSummaryRow::from).collect()).await?;
+        assemble_game_summaries(conn, rows.into_iter().map(GameSummaryRow::from).collect()).await?;
 
     Ok(ModerationGamePage { games, total, page })
 }
@@ -846,6 +956,7 @@ pub async fn get_game(
     game_id: String,
 ) -> Result<ModerationGameSummary, ServerFnError> {
     let game_id = Uuid::parse_str(&game_id).map_err(|_| invalid_id())?;
+    let db = db::get().await?;
 
     let row = GameSummaryRow::find_by_statement(Statement::from_sql_and_values(
         DbBackend::Postgres,
@@ -857,12 +968,12 @@ pub async fn get_game(
         "#,
         [game_id.into()],
     ))
-    .one(db::get().await?)
+    .one(db)
     .await
     .map_err(db::db_err)?
     .ok_or_else(|| not_found("Partie introuvable"))?;
 
-    assemble_game_summaries(vec![row])
+    assemble_game_summaries(db, vec![row])
         .await?
         .into_iter()
         .next()
@@ -878,13 +989,20 @@ pub async fn update_game(
     actor: &user::Model,
     input: GameEditInput,
 ) -> Result<Result<(), String>, ServerFnError> {
+    let db = db::get().await?;
+    update_game_with_db(db, actor, input).await
+}
+
+/// Variante explicite de `update_game` sur une connexion fournie.
+pub(crate) async fn update_game_with_db(
+    db: &DatabaseConnection,
+    actor: &user::Model,
+    input: GameEditInput,
+) -> Result<Result<(), String>, ServerFnError> {
     let Ok(game_id) = Uuid::parse_str(&input.game_id) else {
         return Ok(Err("Identifiant de partie invalide".to_string()));
     };
 
-    if input.won_score > 13 || input.lost_score > 13 {
-        return Ok(Err("Le score maximum est de 13.".to_string()));
-    }
     if input.won_score <= input.lost_score {
         return Ok(Err(
             "Le score de l'équipe gagnante doit être supérieur à celui de l'équipe perdante"
@@ -893,18 +1011,6 @@ pub async fn update_game(
     }
     if input.won_score < 3 {
         return Ok(Err("Le score minimum pour gagner est de 3".to_string()));
-    }
-
-    let mut seen = HashSet::new();
-    if input
-        .winning_team
-        .iter()
-        .chain(input.losing_team.iter())
-        .any(|username| !seen.insert(username.clone()))
-    {
-        return Ok(Err(
-            "Un joueur ne peut pas apparaître deux fois dans une partie".to_string(),
-        ));
     }
 
     let sent_game = GameSendItem {
@@ -917,17 +1023,20 @@ pub async fn update_game(
         return Ok(Err(e));
     }
 
-    let [winning_users, losing_users] =
-        match db::map_usernames(input.winning_team.clone(), input.losing_team.clone()).await? {
-            Ok(teams) => teams,
-            Err(e) => return Ok(Err(e)),
-        };
-
-    let db = db::get().await?;
     let transaction = db.begin().await.map_err(db::db_err)?;
+    let outcome = update_game_in_tx(&transaction, actor, game_id, input).await;
+    finish_transaction(transaction, outcome).await
+}
 
+async fn update_game_in_tx(
+    transaction: &DatabaseTransaction,
+    actor: &user::Model,
+    game_id: Uuid,
+    input: GameEditInput,
+) -> Result<Result<(), String>, ServerFnError> {
     let Some(old_game) = game::Entity::find_by_id(game_id)
-        .one(&transaction)
+        .lock_exclusive()
+        .one(transaction)
         .await
         .map_err(db::db_err)?
     else {
@@ -936,27 +1045,46 @@ pub async fn update_game(
 
     let old_players = game_player::Entity::find()
         .filter(game_player::Column::GameId.eq(game_id))
-        .all(&transaction)
+        .all(transaction)
         .await
         .map_err(db::db_err)?;
 
+    let [initial_winning_users, initial_losing_users] = match db::map_usernames_with_conn(
+        transaction,
+        input.winning_team.clone(),
+        input.losing_team.clone(),
+    )
+    .await?
+    {
+        Ok(teams) => teams,
+        Err(e) => return Ok(Err(e)),
+    };
+
     let mut affected_ids: Vec<Uuid> = old_players.iter().map(|player| player.user_id).collect();
-    for player in winning_users.iter().chain(losing_users.iter()) {
+    for player in initial_winning_users
+        .iter()
+        .chain(initial_losing_users.iter())
+    {
         if !affected_ids.contains(&player.id) {
             affected_ids.push(player.id);
         }
     }
+    affected_ids.sort();
+    affected_ids.dedup();
 
     if affected_ids.is_empty() {
         return Ok(Err("La partie doit contenir au moins un joueur".to_string()));
     }
 
-    // Verrouille toutes les lignes utilisateurs pour éviter qu'une partie
-    // simultanée ne lise un Elo en cours de modification.
+    // Verrouille les lignes utilisateurs en ordre d'identifiant croissant pour
+    // éviter qu'une partie simultanée ne lise un Elo en cours de modification
+    // ou ne provoque un interblocage. `FOR NO KEY UPDATE` reste compatible avec
+    // les `FOR KEY SHARE` des clés étrangères (`audit_logs`).
     let locked_users = user::Entity::find()
         .filter(user::Column::Id.is_in(affected_ids.clone()))
-        .lock_exclusive()
-        .all(&transaction)
+        .order_by_asc(user::Column::Id)
+        .lock(LockType::NoKeyUpdate)
+        .all(transaction)
         .await
         .map_err(db::db_err)?;
 
@@ -966,15 +1094,27 @@ pub async fn update_game(
         ));
     }
 
+    // Re-résout les pseudonymes sous verrou : un renommage concurrent entre la
+    // première résolution et le verrouillage ne doit pas appliquer la partie au
+    // mauvais utilisateur.
+    let [winning_users, losing_users] = match db::split_teams(
+        input.winning_team.clone(),
+        input.losing_team.clone(),
+        locked_users,
+    ) {
+        Ok(teams) => teams,
+        Err(e) => return Ok(Err(e)),
+    };
+
     // 1. Annuler l'ancienne partie.
     for player in &old_players {
-        reverse_game_effect(&transaction, player.user_id, player.elo_change, player.won).await?;
+        reverse_game_effect(transaction, player.user_id, player.elo_change, player.won).await?;
     }
 
     // 2. Relire les Elo après annulation pour calculer les nouveaux changes.
     let refreshed_users = user::Entity::find()
         .filter(user::Column::Id.is_in(affected_ids))
-        .all(&transaction)
+        .all(transaction)
         .await
         .map_err(db::db_err)?;
     let users_by_id: HashMap<Uuid, db::UserWithElo> = refreshed_users
@@ -1017,7 +1157,7 @@ pub async fn update_game(
     // 3. Remplacer les participants et le score.
     game_player::Entity::delete_many()
         .filter(game_player::Column::GameId.eq(game_id))
-        .exec(&transaction)
+        .exec(transaction)
         .await
         .map_err(db::db_err)?;
 
@@ -1028,7 +1168,7 @@ pub async fn update_game(
         recorded_by: Set(old_game.recorded_by),
         played_at: Set(old_game.played_at),
     }
-    .update(&transaction)
+    .update(transaction)
     .await
     .map_err(db::db_err)?;
 
@@ -1038,17 +1178,17 @@ pub async fn update_game(
         elo_change: Set(update.elo_change),
         won: Set(update.won),
     }))
-    .exec(&transaction)
+    .exec(transaction)
     .await
     .map_err(db::db_err)?;
 
     // 4. Appliquer les nouveaux effets.
     for update in &updates {
-        apply_game_effect(&transaction, update.id, update.elo_change, update.won).await?;
+        apply_game_effect(transaction, update.id, update.elo_change, update.won).await?;
     }
 
     audit::record_audit(
-        &transaction,
+        transaction,
         actor,
         "update_game",
         None,
@@ -1067,7 +1207,6 @@ pub async fn update_game(
     )
     .await?;
 
-    transaction.commit().await.map_err(db::db_err)?;
     Ok(Ok(()))
 }
 
@@ -1076,15 +1215,33 @@ pub async fn delete_game(
     actor: &user::Model,
     game_id: String,
 ) -> Result<Result<(), String>, ServerFnError> {
+    let db = db::get().await?;
+    delete_game_with_db(db, actor, game_id).await
+}
+
+/// Variante explicite de `delete_game` sur une connexion fournie.
+pub(crate) async fn delete_game_with_db(
+    db: &DatabaseConnection,
+    actor: &user::Model,
+    game_id: String,
+) -> Result<Result<(), String>, ServerFnError> {
     let Ok(game_id) = Uuid::parse_str(&game_id) else {
         return Ok(Err("Identifiant de partie invalide".to_string()));
     };
 
-    let db = db::get().await?;
     let transaction = db.begin().await.map_err(db::db_err)?;
+    let outcome = delete_game_in_tx(&transaction, actor, game_id).await;
+    finish_transaction(transaction, outcome).await
+}
 
+async fn delete_game_in_tx(
+    transaction: &DatabaseTransaction,
+    actor: &user::Model,
+    game_id: Uuid,
+) -> Result<Result<(), String>, ServerFnError> {
     let Some(game_record) = game::Entity::find_by_id(game_id)
-        .one(&transaction)
+        .lock_exclusive()
+        .one(transaction)
         .await
         .map_err(db::db_err)?
     else {
@@ -1093,15 +1250,20 @@ pub async fn delete_game(
 
     let players = game_player::Entity::find()
         .filter(game_player::Column::GameId.eq(game_id))
-        .all(&transaction)
+        .all(transaction)
         .await
         .map_err(db::db_err)?;
 
-    let user_ids: Vec<Uuid> = players.iter().map(|player| player.user_id).collect();
+    let mut user_ids: Vec<Uuid> = players.iter().map(|player| player.user_id).collect();
+    user_ids.sort();
+    user_ids.dedup();
+    // `FOR NO KEY UPDATE` sérialise les modifications tout en restant
+    // compatible avec le `FOR KEY SHARE` des clés étrangères (`audit_logs`).
     let locked_users = user::Entity::find()
         .filter(user::Column::Id.is_in(user_ids.clone()))
-        .lock_exclusive()
-        .all(&transaction)
+        .order_by_asc(user::Column::Id)
+        .lock(LockType::NoKeyUpdate)
+        .all(transaction)
         .await
         .map_err(db::db_err)?;
 
@@ -1112,17 +1274,17 @@ pub async fn delete_game(
     }
 
     for player in &players {
-        reverse_game_effect(&transaction, player.user_id, player.elo_change, player.won).await?;
+        reverse_game_effect(transaction, player.user_id, player.elo_change, player.won).await?;
     }
 
     // Les participations sont supprimées en cascade par PostgreSQL.
     game::Entity::delete_by_id(game_id)
-        .exec(&transaction)
+        .exec(transaction)
         .await
         .map_err(db::db_err)?;
 
     audit::record_audit(
-        &transaction,
+        transaction,
         actor,
         "delete_game",
         None,
@@ -1138,7 +1300,6 @@ pub async fn delete_game(
     )
     .await?;
 
-    transaction.commit().await.map_err(db::db_err)?;
     Ok(Ok(()))
 }
 
@@ -1226,6 +1387,7 @@ async fn apply_game_effect(
 
 /// Récupère les parties d'un utilisateur pour l'inspecteur.
 async fn games_for_user(
+    conn: &impl ConnectionTrait,
     user_id: Uuid,
     limit: u64,
 ) -> Result<Vec<ModerationGameSummary>, ServerFnError> {
@@ -1242,15 +1404,16 @@ async fn games_for_user(
         "#,
         [user_id.into(), (limit as i64).into()],
     ))
-    .all(db::get().await?)
+    .all(conn)
     .await
     .map_err(db::db_err)?;
 
-    assemble_game_summaries(rows).await
+    assemble_game_summaries(conn, rows).await
 }
 
 /// Complète les lignes de partie avec la liste de leurs participants.
 async fn assemble_game_summaries(
+    conn: &impl ConnectionTrait,
     rows: Vec<GameSummaryRow>,
 ) -> Result<Vec<ModerationGameSummary>, ServerFnError> {
     if rows.is_empty() {
@@ -1261,7 +1424,7 @@ async fn assemble_game_summaries(
     let participants = game_player::Entity::find()
         .find_also_related(user::Entity)
         .filter(game_player::Column::GameId.is_in(game_ids))
-        .all(db::get().await?)
+        .all(conn)
         .await
         .map_err(db::db_err)?;
 
@@ -1315,7 +1478,6 @@ struct GameListRow {
     lost_score: i64,
     played_at: i64,
     recorded_by: String,
-    total: i64,
 }
 
 impl From<GameListRow> for GameSummaryRow {
@@ -1340,26 +1502,34 @@ struct AuditRow {
 
 #[cfg(test)]
 mod tests {
-    use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+    use sea_orm::{
+        sea_query::LockType, ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait,
+        QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
+    };
+    use std::time::Duration;
     use uuid::Uuid;
 
     use crate::{
         api::{
-            moderation::SanctionInput,
+            db::global::GameSendItem,
+            moderation::{GameEditInput, SanctionInput, UserStatsUpdate},
             types::{SanctionKind, UserRole, UserStatus},
         },
         server::{
             access,
             auth::credentials,
             config::AdminEmailsConfig,
-            entities::{audit_log, session, user, user_cred},
+            db::{self, UserWithElo},
+            elo,
+            entities::{audit_log, game, game_player, session, user, user_cred},
             test_support::TestDatabase,
         },
     };
 
     use super::{
-        apply_sanction_with_db, generate_temporary_password, reset_password_with_db,
-        set_role_with_db, summary_with_env_admins,
+        apply_sanction_with_db, change_username_with_db, delete_game_with_db,
+        generate_temporary_password, list_games_with_conn, reset_password_with_db,
+        set_role_with_db, summary_with_env_admins, update_game_with_db, update_stats_with_db,
     };
     use crate::server::auth::UserAuthTry;
 
@@ -1455,6 +1625,53 @@ mod tests {
         .insert(&database.connection)
         .await
         .expect("insertion session de test impossible");
+    }
+
+    async fn seed_game(
+        database: &TestDatabase,
+        recorder_username: &str,
+        winning_team: &[&str],
+        losing_team: &[&str],
+        won_score: u64,
+        lost_score: u64,
+    ) -> Uuid {
+        let recorder = user::Entity::find()
+            .filter(user::Column::Username.eq(recorder_username))
+            .one(&database.connection)
+            .await
+            .expect("lecture du rapporteur impossible")
+            .expect("rapporteur présent");
+        let result = db::register_game_with_db(
+            &database.connection,
+            recorder.id,
+            GameSendItem {
+                left_score: won_score,
+                right_score: lost_score,
+                left_team: winning_team.iter().map(|name| name.to_string()).collect(),
+                right_team: losing_team.iter().map(|name| name.to_string()).collect(),
+            },
+        )
+        .await
+        .expect("appel register_game impossible");
+        assert_eq!(result, Ok(()), "enregistrement de partie de test attendu");
+
+        game::Entity::find()
+            .order_by_desc(game::Column::PlayedAt)
+            .order_by_desc(game::Column::Id)
+            .one(&database.connection)
+            .await
+            .expect("lecture partie impossible")
+            .expect("partie créée")
+            .id
+    }
+
+    async fn load_actor(database: &TestDatabase, username: &str) -> user::Model {
+        let id = seed_user(database, username, None, UserRole::Admin).await;
+        user::Entity::find_by_id(id)
+            .one(&database.connection)
+            .await
+            .expect("lecture acteur impossible")
+            .expect("acteur présent")
     }
 
     #[test]
@@ -1932,6 +2149,602 @@ mod tests {
             .await
             .expect("lecture de l'audit impossible");
         assert!(audits.is_empty());
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn update_stats_and_register_game_are_serialized() {
+        let Some(database) = setup_database().await else {
+            return;
+        };
+        let actor = load_actor(&database, "stats-actor").await;
+        let target_id = seed_user(&database, "stats-target", None, UserRole::User).await;
+        let opponent_id = seed_user(&database, "stats-opponent", None, UserRole::User).await;
+
+        let update = UserStatsUpdate {
+            elo: 1000,
+            best_elo: 1000,
+            games_played: 10,
+            games_won: 5,
+        };
+        // Verrou témoin sur la cible : les deux opérations doivent l'attendre
+        // avant de lire/écrire les statistiques.
+        let monitor = database
+            .connection
+            .begin()
+            .await
+            .expect("transaction témoin");
+        user::Entity::find_by_id(target_id)
+            .lock_exclusive()
+            .one(&monitor)
+            .await
+            .expect("verrouillage témoin impossible")
+            .expect("cible présente");
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(3));
+
+        let stats_db = database.connection.clone();
+        let stats_actor = actor.clone();
+        let stats_barrier = barrier.clone();
+        let stats_task = tokio::spawn(async move {
+            stats_barrier.wait().await;
+            update_stats_with_db(&stats_db, &stats_actor, target_id.to_string(), update).await
+        });
+        let game_db = database.connection.clone();
+        let game_barrier = barrier.clone();
+        let game_task = tokio::spawn(async move {
+            game_barrier.wait().await;
+            db::register_game_with_db(
+                &game_db,
+                target_id,
+                GameSendItem {
+                    left_score: 13,
+                    right_score: 8,
+                    left_team: vec!["stats-target".to_string()],
+                    right_team: vec!["stats-opponent".to_string()],
+                },
+            )
+            .await
+        });
+        barrier.wait().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        monitor
+            .rollback()
+            .await
+            .expect("libération du verrou témoin");
+        let stats_result = stats_task.await.expect("tâche update_stats");
+        let game_result = game_task.await.expect("tâche register_game");
+        assert_eq!(stats_result.expect("update_stats impossible"), Ok(()));
+        assert_eq!(game_result.expect("register_game impossible"), Ok(()));
+
+        let apply_game = |target: (i64, i64, i64, i64), opponent: (i64, i64, i64, i64)| {
+            let changes = elo::compute_changes(
+                13,
+                8,
+                vec![UserWithElo {
+                    id: target_id,
+                    elo: target.0.max(0) as u64,
+                    games_played: target.2.max(0) as u64,
+                }],
+                vec![UserWithElo {
+                    id: opponent_id,
+                    elo: opponent.0.max(0) as u64,
+                    games_played: opponent.2.max(0) as u64,
+                }],
+            );
+            let mut new_target = target;
+            let mut new_opponent = opponent;
+            for update in changes {
+                let stats = if update.id == target_id {
+                    &mut new_target
+                } else {
+                    &mut new_opponent
+                };
+                stats.0 = (stats.0 + update.elo_change).max(0);
+                stats.1 = stats.1.max(stats.0);
+                stats.2 += 1;
+                if update.won {
+                    stats.3 += 1;
+                }
+            }
+            (new_target, new_opponent)
+        };
+        let initial = (400i64, 400i64, 0i64, 0i64);
+        let after_stats = (1000i64, 1000i64, 10i64, 5i64);
+        let update_then_game = apply_game(after_stats, initial);
+        let (_, game_then_update_opponent) = apply_game(initial, initial);
+        let game_then_update = (after_stats, game_then_update_opponent);
+
+        let stored_target = user::Entity::find_by_id(target_id)
+            .one(&database.connection)
+            .await
+            .expect("lecture cible impossible")
+            .expect("cible présente");
+        let stored_opponent = user::Entity::find_by_id(opponent_id)
+            .one(&database.connection)
+            .await
+            .expect("lecture adversaire impossible")
+            .expect("adversaire présent");
+        let actual = (
+            (
+                stored_target.elo,
+                stored_target.best_elo,
+                stored_target.games_played,
+                stored_target.games_won,
+            ),
+            (
+                stored_opponent.elo,
+                stored_opponent.best_elo,
+                stored_opponent.games_played,
+                stored_opponent.games_won,
+            ),
+        );
+        assert!(
+            actual == update_then_game || actual == game_then_update,
+            "état non sérialisé : {actual:?} ; attendu {update_then_game:?} ou {game_then_update:?}"
+        );
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn update_stats_uses_no_key_update_lock_compatible_with_key_share() {
+        let Some(database) = setup_database().await else {
+            return;
+        };
+        let actor = load_actor(&database, "stats-lock-actor").await;
+        let target_id = seed_user(&database, "stats-lock-target", None, UserRole::User).await;
+
+        // Un `FOR KEY SHARE` (comme celui pris par les clés étrangères
+        // d'audit_logs) ne doit pas bloquer `update_stats`.
+        let monitor = database
+            .connection
+            .begin()
+            .await
+            .expect("transaction témoin");
+        user::Entity::find_by_id(target_id)
+            .lock(LockType::KeyShare)
+            .one(&monitor)
+            .await
+            .expect("verrouillage témoin impossible")
+            .expect("cible présente");
+
+        let update = UserStatsUpdate {
+            elo: 1000,
+            best_elo: 1000,
+            games_played: 10,
+            games_won: 5,
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            update_stats_with_db(&database.connection, &actor, target_id.to_string(), update),
+        )
+        .await;
+        monitor
+            .rollback()
+            .await
+            .expect("libération du verrou témoin");
+        let result = result
+            .expect("update_stats ne doit pas attendre un FOR KEY SHARE")
+            .expect("update_stats impossible");
+        assert_eq!(result, Ok(()));
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_delete_game_reverses_effects_once() {
+        let Some(database) = setup_database().await else {
+            return;
+        };
+        let actor = load_actor(&database, "delete-actor").await;
+        let winner_id = seed_user(&database, "delete-winner", None, UserRole::User).await;
+        let loser_id = seed_user(&database, "delete-loser", None, UserRole::User).await;
+        let game_id = seed_game(
+            &database,
+            "delete-winner",
+            &["delete-winner"],
+            &["delete-loser"],
+            13,
+            8,
+        )
+        .await;
+
+        // Verrou témoin sur la partie : les deux suppressions doivent
+        // l'attendre avant de lire et d'annuler ses effets.
+        let monitor = database
+            .connection
+            .begin()
+            .await
+            .expect("transaction témoin");
+        game::Entity::find_by_id(game_id)
+            .lock_exclusive()
+            .one(&monitor)
+            .await
+            .expect("verrouillage témoin impossible")
+            .expect("partie témoin présente");
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(3));
+
+        let first_db = database.connection.clone();
+        let first_actor = actor.clone();
+        let first_game = game_id.to_string();
+        let first_barrier = barrier.clone();
+        let first = tokio::spawn(async move {
+            first_barrier.wait().await;
+            delete_game_with_db(&first_db, &first_actor, first_game).await
+        });
+        let second_db = database.connection.clone();
+        let second_actor = actor.clone();
+        let second_game = game_id.to_string();
+        let second_barrier = barrier.clone();
+        let second = tokio::spawn(async move {
+            second_barrier.wait().await;
+            delete_game_with_db(&second_db, &second_actor, second_game).await
+        });
+        barrier.wait().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        monitor
+            .rollback()
+            .await
+            .expect("libération du verrou témoin");
+        let first = first.await.expect("tâche 1").expect("appel 1");
+        let second = second.await.expect("tâche 2").expect("appel 2");
+        let results = [first, second];
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| matches!(result, Err(message) if message == "Partie introuvable"))
+                .count(),
+            1
+        );
+
+        assert_eq!(
+            game::Entity::find()
+                .count(&database.connection)
+                .await
+                .expect("comptage parties"),
+            0
+        );
+        assert_eq!(
+            game_player::Entity::find()
+                .count(&database.connection)
+                .await
+                .expect("comptage participations"),
+            0
+        );
+        for user_id in [winner_id, loser_id] {
+            let stored = user::Entity::find_by_id(user_id)
+                .one(&database.connection)
+                .await
+                .expect("lecture utilisateur impossible")
+                .expect("utilisateur présent");
+            assert_eq!(stored.elo, 400);
+            assert_eq!(stored.games_played, 0);
+            assert_eq!(stored.games_won, 0);
+        }
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_update_and_delete_game_never_double_reverses() {
+        let Some(database) = setup_database().await else {
+            return;
+        };
+        let actor = load_actor(&database, "race-actor").await;
+        let winner_id = seed_user(&database, "race-winner", None, UserRole::User).await;
+        let loser_id = seed_user(&database, "race-loser", None, UserRole::User).await;
+        let game_id = seed_game(
+            &database,
+            "race-winner",
+            &["race-winner"],
+            &["race-loser"],
+            13,
+            8,
+        )
+        .await;
+
+        let update_input = GameEditInput {
+            game_id: game_id.to_string(),
+            won_score: 13,
+            lost_score: 0,
+            winning_team: vec!["race-winner".to_string()],
+            losing_team: vec!["race-loser".to_string()],
+        };
+        // Verrou témoin sur la partie : modification et suppression doivent
+        // l'attendre avant de lire l'ancien état.
+        let monitor = database
+            .connection
+            .begin()
+            .await
+            .expect("transaction témoin");
+        game::Entity::find_by_id(game_id)
+            .lock_exclusive()
+            .one(&monitor)
+            .await
+            .expect("verrouillage témoin impossible")
+            .expect("partie témoin présente");
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(3));
+
+        let update_db = database.connection.clone();
+        let update_actor = actor.clone();
+        let update_barrier = barrier.clone();
+        let update = tokio::spawn(async move {
+            update_barrier.wait().await;
+            update_game_with_db(&update_db, &update_actor, update_input).await
+        });
+        let delete_db = database.connection.clone();
+        let delete_actor = actor;
+        let delete_game_id = game_id.to_string();
+        let delete_barrier = barrier.clone();
+        let delete = tokio::spawn(async move {
+            delete_barrier.wait().await;
+            delete_game_with_db(&delete_db, &delete_actor, delete_game_id).await
+        });
+        barrier.wait().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        monitor
+            .rollback()
+            .await
+            .expect("libération du verrou témoin");
+        let update_result = update.await.expect("tâche update").expect("appel update");
+        let delete_result = delete.await.expect("tâche delete").expect("appel delete");
+        assert_eq!(delete_result, Ok(()));
+        assert!(
+            update_result == Ok(()) || update_result == Err("Partie introuvable".to_string()),
+            "résultat update inattendu : {update_result:?}"
+        );
+
+        assert_eq!(
+            game::Entity::find()
+                .count(&database.connection)
+                .await
+                .expect("comptage parties"),
+            0
+        );
+        assert_eq!(
+            game_player::Entity::find()
+                .count(&database.connection)
+                .await
+                .expect("comptage participations"),
+            0
+        );
+        for user_id in [winner_id, loser_id] {
+            let stored = user::Entity::find_by_id(user_id)
+                .one(&database.connection)
+                .await
+                .expect("lecture utilisateur impossible")
+                .expect("utilisateur présent");
+            assert_eq!(stored.elo, 400);
+            assert_eq!(stored.games_played, 0);
+            assert_eq!(stored.games_won, 0);
+        }
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn list_games_total_is_kept_for_out_of_range_pages_and_exact_id_search() {
+        let Some(database) = setup_database().await else {
+            return;
+        };
+        let _a = seed_user(&database, "game-search-a", None, UserRole::User).await;
+        let _b = seed_user(&database, "game-search-b", None, UserRole::User).await;
+        let _c = seed_user(&database, "game-search-c", None, UserRole::User).await;
+        let _d = seed_user(&database, "game-search-d", None, UserRole::User).await;
+        let game_a = seed_game(
+            &database,
+            "game-search-a",
+            &["game-search-a"],
+            &["game-search-b"],
+            13,
+            8,
+        )
+        .await;
+        let _game_b = seed_game(
+            &database,
+            "game-search-c",
+            &["game-search-c"],
+            &["game-search-d"],
+            13,
+            5,
+        )
+        .await;
+
+        let out_of_range = list_games_with_conn(&database.connection, String::new(), 99)
+            .await
+            .expect("liste hors bornes impossible");
+        assert!(out_of_range.games.is_empty());
+        assert_eq!(out_of_range.total, 2);
+        assert_eq!(out_of_range.page, 99);
+
+        let first_page = list_games_with_conn(&database.connection, String::new(), 0)
+            .await
+            .expect("liste page 0 impossible");
+        assert_eq!(first_page.games.len(), 2);
+        assert_eq!(first_page.total, 2);
+
+        let by_player = list_games_with_conn(&database.connection, "search-a".to_string(), 0)
+            .await
+            .expect("recherche joueur impossible");
+        assert_eq!(by_player.total, 1);
+        assert_eq!(by_player.games.len(), 1);
+        assert_eq!(by_player.games[0].id, game_a.to_string());
+
+        let by_id = list_games_with_conn(&database.connection, game_a.to_string(), 0)
+            .await
+            .expect("recherche identifiant impossible");
+        assert_eq!(by_id.total, 1);
+        assert_eq!(by_id.games.len(), 1);
+        assert_eq!(by_id.games[0].id, game_a.to_string());
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn moderation_change_username_reports_duplicate_friendly() {
+        let Some(database) = setup_database().await else {
+            return;
+        };
+        let actor = load_actor(&database, "rename-actor").await;
+        let _first = seed_user(&database, "Jean Dupont", None, UserRole::User).await;
+        let target_id = seed_user(&database, "rename-target", None, UserRole::User).await;
+
+        let result = change_username_with_db(
+            &database.connection,
+            &actor,
+            target_id.to_string(),
+            "  Jean@@Dupont  ".to_string(),
+        )
+        .await
+        .expect("changement de nom impossible");
+        assert_eq!(
+            result,
+            Err("Ce nom d'utilisateur est déjà utilisé".to_string())
+        );
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn moderation_change_username_reports_update_time_unique_conflict() {
+        let Some(database) = setup_database().await else {
+            return;
+        };
+        let actor = load_actor(&database, "rename-update-actor").await;
+        let target_id = seed_user(&database, "rename-update-target", None, UserRole::User).await;
+
+        // Bloque la mise à jour de la cible après le pré-contrôle de disponibilité,
+        // puis insère un concurrent avec le nom demandé.
+        let monitor = database
+            .connection
+            .begin()
+            .await
+            .expect("transaction témoin");
+        user::Entity::find_by_id(target_id)
+            .lock_exclusive()
+            .one(&monitor)
+            .await
+            .expect("verrouillage témoin impossible")
+            .expect("cible présente");
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let change_db = database.connection.clone();
+        let change_actor = actor.clone();
+        let change_barrier = barrier.clone();
+        let change = tokio::spawn(async move {
+            change_barrier.wait().await;
+            change_username_with_db(
+                &change_db,
+                &change_actor,
+                target_id.to_string(),
+                "Course Cible".to_string(),
+            )
+            .await
+        });
+        barrier.wait().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let _competitor = seed_user(&database, "Course Cible", None, UserRole::User).await;
+        monitor
+            .rollback()
+            .await
+            .expect("libération du verrou témoin");
+
+        let result = change.await.expect("tâche").expect("appel impossible");
+        assert_eq!(
+            result,
+            Err("Ce nom d'utilisateur est déjà utilisé".to_string())
+        );
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_change_username_audits_are_serialized() {
+        let Some(database) = setup_database().await else {
+            return;
+        };
+        let actor = load_actor(&database, "rename-chain-actor").await;
+        let target_id = seed_user(&database, "rename-chain-target", None, UserRole::User).await;
+
+        let monitor = database
+            .connection
+            .begin()
+            .await
+            .expect("transaction témoin");
+        user::Entity::find_by_id(target_id)
+            .lock_exclusive()
+            .one(&monitor)
+            .await
+            .expect("verrouillage témoin impossible")
+            .expect("cible présente");
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(3));
+
+        let first_db = database.connection.clone();
+        let first_actor = actor.clone();
+        let first_barrier = barrier.clone();
+        let first = tokio::spawn(async move {
+            first_barrier.wait().await;
+            change_username_with_db(
+                &first_db,
+                &first_actor,
+                target_id.to_string(),
+                "alpha-rename".to_string(),
+            )
+            .await
+        });
+        let second_db = database.connection.clone();
+        let second_actor = actor;
+        let second_barrier = barrier.clone();
+        let second = tokio::spawn(async move {
+            second_barrier.wait().await;
+            change_username_with_db(
+                &second_db,
+                &second_actor,
+                target_id.to_string(),
+                "beta-rename".to_string(),
+            )
+            .await
+        });
+        barrier.wait().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        monitor
+            .rollback()
+            .await
+            .expect("libération du verrou témoin");
+
+        assert_eq!(
+            first.await.expect("tâche 1").expect("appel 1"),
+            Ok("alpha-rename".to_string())
+        );
+        assert_eq!(
+            second.await.expect("tâche 2").expect("appel 2"),
+            Ok("beta-rename".to_string())
+        );
+
+        let mut details: Vec<String> = audit_log::Entity::find()
+            .filter(audit_log::Column::Action.eq("change_username"))
+            .all(&database.connection)
+            .await
+            .expect("lecture de l'audit impossible")
+            .into_iter()
+            .map(|log| log.details)
+            .collect();
+        details.sort();
+        let mut alpha_then_beta = vec![
+            "Nom « rename-chain-target » → « alpha-rename »".to_string(),
+            "Nom « alpha-rename » → « beta-rename »".to_string(),
+        ];
+        alpha_then_beta.sort();
+        let mut beta_then_alpha = vec![
+            "Nom « rename-chain-target » → « beta-rename »".to_string(),
+            "Nom « beta-rename » → « alpha-rename »".to_string(),
+        ];
+        beta_then_alpha.sort();
+        assert!(
+            details == alpha_then_beta || details == beta_then_alpha,
+            "transitions d'audit non sérialisées : {details:?}"
+        );
 
         database.cleanup().await;
     }

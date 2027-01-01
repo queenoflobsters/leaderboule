@@ -1,10 +1,11 @@
-use std::{collections::HashMap, fmt};
+use std::{collections::HashMap, fmt, ops::Deref, time::Duration};
 
-use dioxus::server::ServerFnError;
+use dioxus::{logger::tracing::warn, server::ServerFnError};
 use sea_orm::{
-    ColumnTrait, ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbBackend, DbErr,
-    EntityTrait, FromQueryResult, JoinType, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
-    RelationTrait, Set, Statement, TransactionTrait,
+    sea_query::LockType, ColumnTrait, ConnectOptions, ConnectionTrait, Database,
+    DatabaseConnection, DatabaseTransaction, DbBackend, DbErr, EntityTrait, FromQueryResult,
+    JoinType, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, RelationTrait, RuntimeErr, Set,
+    SqlErr, Statement, TransactionTrait,
 };
 use tokio::sync::OnceCell;
 use uuid::Uuid;
@@ -53,6 +54,8 @@ const GAME_PAGE_SIZE: u64 = 5;
 const GAME_REGISTRY_COOLDOWN: u64 = 15 * 60;
 const MAX_SEARCH_QUERY_CHARS: usize = 100;
 const MAX_PAGE: u64 = 10_000;
+/// Intervalle fixe entre deux purges des sessions expirées.
+const SESSION_CLEANUP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 fn invalid_input(message: &str) -> ServerFnError {
     ServerFnError::ServerError {
@@ -145,7 +148,60 @@ pub async fn init() -> Result<(), InitError> {
     DB.set(db)
         .map_err(|_| InitError::new("La base de données est déjà initialisée"))?;
 
+    spawn_session_cleanup();
     Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SessionCleanupOutcome {
+    Deleted(u64),
+    Failed,
+    Unavailable,
+}
+
+/// Exécute un tick de nettoyage des sessions expirées avec la connexion
+/// fournie (ou son absence), sans jamais paniquer.
+async fn run_session_cleanup_tick(
+    connection: Result<&DatabaseConnection, ServerFnError>,
+) -> SessionCleanupOutcome {
+    match connection {
+        Ok(db) => match crate::server::auth::session::delete_expired_with_conn(db).await {
+            Ok(deleted) => SessionCleanupOutcome::Deleted(deleted),
+            Err(error) => {
+                warn!(
+                    operation = "session_cleanup",
+                    cause = %crate::server::error::describe_db_error(&error),
+                    "Nettoyage périodique des sessions expirées impossible"
+                );
+                SessionCleanupOutcome::Failed
+            }
+        },
+        Err(error) => {
+            warn!(
+                operation = "session_cleanup",
+                cause = %error,
+                "Base indisponible pour le nettoyage des sessions expirées"
+            );
+            SessionCleanupOutcome::Unavailable
+        }
+    }
+}
+
+/// Lance la tâche périodique de suppression des sessions expirées.
+///
+/// Le premier tick est immédiat (nettoyage opportuniste au démarrage), puis
+/// la purge se répète toutes les `SESSION_CLEANUP_INTERVAL`. Une base
+/// momentanément indisponible est signalée sans jamais paniquer la tâche.
+fn spawn_session_cleanup() {
+    tokio::spawn(async {
+        let mut ticker = tokio::time::interval(SESSION_CLEANUP_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let connection = get().await;
+            let _ = run_session_cleanup_tick(connection).await;
+        }
+    });
 }
 
 /// Retourne la connexion globale, déjà initialisée au démarrage.
@@ -162,6 +218,24 @@ pub async fn get() -> Result<&'static DatabaseConnection, ServerFnError> {
 /// Convertit une erreur SeaORM en erreur de server function.
 pub fn db_err(error: DbErr) -> ServerFnError {
     ServerFnError::new(error.to_string())
+}
+
+/// Détecte une violation d'unicité PostgreSQL typée sur la contrainte nommée,
+/// sans inspecter le texte de l'erreur.
+pub(crate) fn is_unique_constraint_violation(error: &DbErr, constraint: &str) -> bool {
+    if !matches!(error.sql_err(), Some(SqlErr::UniqueConstraintViolation(_))) {
+        return false;
+    }
+
+    if let DbErr::Query(RuntimeErr::SqlxError(sqlx_error))
+    | DbErr::Exec(RuntimeErr::SqlxError(sqlx_error)) = error
+    {
+        if let sea_orm::sqlx::Error::Database(database_error) = sqlx_error.deref() {
+            return database_error.constraint() == Some(constraint);
+        }
+    }
+
+    false
 }
 
 /// Récupère un utilisateur par son identifiant.
@@ -355,25 +429,85 @@ pub async fn register_game(
     user_id: Uuid,
     sent_game: GameSendItem,
 ) -> Result<Result<(), String>, ServerFnError> {
-    if let Some(recent_game) = get_recent_game(user_id).await? {
-        let remaining_secs = (recent_game.played_at as u64 + GAME_REGISTRY_COOLDOWN)
-            .saturating_sub(utils::current_time_secs());
-        return Ok(Err(format!(
-            "Tu pourras entrer une nouvelle partie dans {:02}:{:02}",
-            remaining_secs / 60,
-            remaining_secs % 60
-        )));
-    }
+    let db = get().await?;
+    register_game_with_db(db, user_id, sent_game).await
+}
 
+/// Variante explicite de `register_game` sur une connexion fournie.
+///
+/// Le contrôle de cooldown, la lecture verrouillée des participants et le
+/// calcul Elo se font dans la même transaction : deux parties concurrentes du
+/// même joueur ne peuvent pas contourner le cooldown et partagent un état Elo
+/// sérialisé.
+pub(crate) async fn register_game_with_db(
+    db: &DatabaseConnection,
+    user_id: Uuid,
+    sent_game: GameSendItem,
+) -> Result<Result<(), String>, ServerFnError> {
     if let Err(e) = elo::verify_game(&sent_game) {
         return Ok(Err(e));
     }
 
+    let transaction = db.begin().await.map_err(db_err)?;
+    let outcome = register_game_in_tx(&transaction, user_id, sent_game).await;
+
+    match outcome {
+        Ok(Ok(())) => {
+            transaction.commit().await.map_err(db_err)?;
+            Ok(Ok(()))
+        }
+        Ok(Err(message)) => {
+            transaction.rollback().await.map_err(db_err)?;
+            Ok(Err(message))
+        }
+        Err(error) => {
+            if transaction.rollback().await.is_err() {
+                warn!("Partie : échec du rollback de l'enregistrement");
+            }
+            Err(error)
+        }
+    }
+}
+
+async fn register_game_in_tx(
+    transaction: &DatabaseTransaction,
+    user_id: Uuid,
+    sent_game: GameSendItem,
+) -> Result<Result<(), String>, ServerFnError> {
+    if let Some(recent_game) = get_recent_game_with_conn(transaction, user_id).await? {
+        return Ok(Err(cooldown_message(&recent_game)));
+    }
+
+    // Refuse un appelant qui ne joue pas avant de verrouiller des lignes
+    // utilisateurs arbitraires.
+    let caller_is_player = user::Entity::find_by_id(user_id)
+        .one(transaction)
+        .await
+        .map_err(db_err)?
+        .is_some_and(|caller| {
+            sent_game
+                .left_team
+                .iter()
+                .chain(sent_game.right_team.iter())
+                .any(|name| name == &caller.username)
+        });
+    if !caller_is_player {
+        return Ok(Err("L'utilisateur entrant la partie doit jouer".to_string()));
+    }
+
+    let left_score = sent_game.left_score;
+    let right_score = sent_game.right_score;
     let [left_team_users, right_team_users] =
-        match map_usernames(sent_game.left_team, sent_game.right_team).await? {
+        match map_usernames_locked(transaction, sent_game.left_team, sent_game.right_team).await? {
             Ok(teams) => teams,
             Err(e) => return Ok(Err(e)),
         };
+
+    // Re-contrôle après verrouillage des participants : une partie concurrente
+    // du même utilisateur a pu être validée pendant l'attente du verrou.
+    if let Some(recent_game) = get_recent_game_with_conn(transaction, user_id).await? {
+        return Ok(Err(cooldown_message(&recent_game)));
+    }
 
     if !left_team_users.iter().any(|user| user.id == user_id)
         && !right_team_users.iter().any(|user| user.id == user_id)
@@ -381,16 +515,11 @@ pub async fn register_game(
         return Ok(Err("L'utilisateur entrant la partie doit jouer".to_string()));
     }
 
-    let updates = elo::compute_changes(
-        sent_game.left_score,
-        sent_game.right_score,
-        left_team_users,
-        right_team_users,
-    );
+    let updates = elo::compute_changes(left_score, right_score, left_team_users, right_team_users);
 
     let game_id = Uuid::now_v7();
-    let won_score = sent_game.left_score.max(sent_game.right_score);
-    let lost_score = sent_game.left_score.min(sent_game.right_score);
+    let won_score = left_score.max(right_score);
+    let lost_score = left_score.min(right_score);
     let played_at = utils::current_time_secs();
     let game = game::ActiveModel {
         id: Set(game_id),
@@ -400,11 +529,8 @@ pub async fn register_game(
         played_at: Set(played_at as i64),
     };
 
-    let db = get().await?;
-    let transaction = db.begin().await.map_err(db_err)?;
-
     game::Entity::insert(game)
-        .exec(&transaction)
+        .exec(transaction)
         .await
         .map_err(db_err)?;
 
@@ -414,13 +540,11 @@ pub async fn register_game(
         elo_change: Set(update.elo_change),
         won: Set(update.won),
     }))
-    .exec(&transaction)
+    .exec(transaction)
     .await
     .map_err(db_err)?;
 
     for update in &updates {
-        // Les compteurs et l'elo sont mis à jour de façon atomique pour éviter
-        // qu'une partie simultanée n'écrase les statistiques de l'autre.
         transaction
             .execute_raw(Statement::from_sql_and_values(
                 DbBackend::Postgres,
@@ -441,13 +565,24 @@ pub async fn register_game(
             .map_err(db_err)?;
     }
 
-    transaction.commit().await.map_err(db_err)?;
-
     Ok(Ok(()))
 }
 
+fn cooldown_message(recent_game: &game::Model) -> String {
+    let remaining_secs = (recent_game.played_at as u64 + GAME_REGISTRY_COOLDOWN)
+        .saturating_sub(utils::current_time_secs());
+    format!(
+        "Tu pourras entrer une nouvelle partie dans {:02}:{:02}",
+        remaining_secs / 60,
+        remaining_secs % 60
+    )
+}
+
 /// Vérifie si un utilisateur a rentré une partie récemment, pour éviter les spams.
-async fn get_recent_game(user_id: Uuid) -> Result<Option<game::Model>, ServerFnError> {
+async fn get_recent_game_with_conn(
+    conn: &impl ConnectionTrait,
+    user_id: Uuid,
+) -> Result<Option<game::Model>, ServerFnError> {
     let cutoff_time = utils::current_time_secs().saturating_sub(GAME_REGISTRY_COOLDOWN) as i64;
 
     game::Entity::find()
@@ -455,14 +590,25 @@ async fn get_recent_game(user_id: Uuid) -> Result<Option<game::Model>, ServerFnE
         .filter(game_player::Column::UserId.eq(user_id))
         .filter(game::Column::PlayedAt.gte(cutoff_time))
         .order_by_desc(game::Column::PlayedAt)
-        .one(get().await?)
+        .one(conn)
         .await
         .map_err(db_err)
 }
 
 /// Associe à chaque nom d'utilisateur son `user_id` et son `elo`,
 /// pour le calcul d'elo par la suite.
+#[allow(dead_code)]
 pub(crate) async fn map_usernames(
+    left_team: Vec<String>,
+    right_team: Vec<String>,
+) -> Result<Result<[Vec<UserWithElo>; 2], String>, ServerFnError> {
+    let db = get().await?;
+    map_usernames_with_conn(db, left_team, right_team).await
+}
+
+/// Variante explicite de `map_usernames` sur une connexion fournie.
+pub(crate) async fn map_usernames_with_conn(
+    conn: &impl ConnectionTrait,
     left_team: Vec<String>,
     right_team: Vec<String>,
 ) -> Result<Result<[Vec<UserWithElo>; 2], String>, ServerFnError> {
@@ -470,10 +616,41 @@ pub(crate) async fn map_usernames(
 
     let users = user::Entity::find()
         .filter(user::Column::Username.is_in(usernames))
-        .all(get().await?)
+        .all(conn)
         .await
         .map_err(db_err)?;
 
+    Ok(split_teams(left_team, right_team, users))
+}
+
+/// Variante verrouillée de `map_usernames` pour `register_game` : verrouille
+/// les lignes utilisateurs en ordre d'identifiant croissant pour éviter les
+/// interblocages et lit l'Elo depuis l'état verrouillé. `FOR NO KEY UPDATE`
+/// sérialise les modifications tout en restant compatible avec le
+/// `FOR KEY SHARE` des clés étrangères (`audit_logs`).
+async fn map_usernames_locked(
+    transaction: &DatabaseTransaction,
+    left_team: Vec<String>,
+    right_team: Vec<String>,
+) -> Result<Result<[Vec<UserWithElo>; 2], String>, ServerFnError> {
+    let usernames: Vec<String> = left_team.iter().chain(right_team.iter()).cloned().collect();
+
+    let users = user::Entity::find()
+        .filter(user::Column::Username.is_in(usernames))
+        .order_by_asc(user::Column::Id)
+        .lock(LockType::NoKeyUpdate)
+        .all(transaction)
+        .await
+        .map_err(db_err)?;
+
+    Ok(split_teams(left_team, right_team, users))
+}
+
+pub(crate) fn split_teams(
+    left_team: Vec<String>,
+    right_team: Vec<String>,
+    users: Vec<user::Model>,
+) -> Result<[Vec<UserWithElo>; 2], String> {
     let mut users_by_name: HashMap<String, UserWithElo> = users
         .into_iter()
         .map(|user| {
@@ -496,21 +673,27 @@ pub(crate) async fn map_usernames(
     };
 
     let Some(left_team_users) = take_team(left_team, &mut users_by_name) else {
-        return Ok(Err(
-            "Un ou plusieurs joueurs n'existent pas dans la base de données".to_string(),
-        ));
+        return Err("Un ou plusieurs joueurs n'existent pas dans la base de données".to_string());
     };
     let Some(right_team_users) = take_team(right_team, &mut users_by_name) else {
-        return Ok(Err(
-            "Un ou plusieurs joueurs n'existent pas dans la base de données".to_string(),
-        ));
+        return Err("Un ou plusieurs joueurs n'existent pas dans la base de données".to_string());
     };
 
-    Ok(Ok([left_team_users, right_team_users]))
+    Ok([left_team_users, right_team_users])
 }
 
 /// Récupère l'historique des parties d'un utilisateur.
 pub async fn get_game_history(
+    user_id: Uuid,
+    current_page: u64,
+) -> Result<Vec<GameSearchItem>, ServerFnError> {
+    let db = get().await?;
+    get_game_history_with_conn(db, user_id, current_page).await
+}
+
+/// Variante explicite de `get_game_history` sur une connexion fournie.
+pub(crate) async fn get_game_history_with_conn(
+    conn: &impl ConnectionTrait,
     user_id: Uuid,
     current_page: u64,
 ) -> Result<Vec<GameSearchItem>, ServerFnError> {
@@ -524,7 +707,7 @@ pub async fn get_game_history(
         FROM games g
         JOIN game_players gp ON gp.game_id = g.id
         WHERE gp.user_id = $1
-        ORDER BY g.played_at DESC
+        ORDER BY g.played_at DESC, g.id DESC
         LIMIT $2 OFFSET $3
         "#,
         [
@@ -533,7 +716,7 @@ pub async fn get_game_history(
             offset.into(),
         ],
     ))
-    .all(get().await?)
+    .all(conn)
     .await
     .map_err(db_err)?;
 
@@ -545,7 +728,7 @@ pub async fn get_game_history(
     let participants = game_player::Entity::find()
         .find_also_related(user::Entity)
         .filter(game_player::Column::GameId.is_in(game_ids))
-        .all(get().await?)
+        .all(conn)
         .await
         .map_err(db_err)?;
 
@@ -607,11 +790,96 @@ pub(crate) fn escape_like(input: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{collections::HashMap, time::Duration};
+
+    use sea_orm::{
+        ActiveModelTrait, EntityTrait, PaginatorTrait, QuerySelect, Set, TransactionTrait,
+    };
+    use uuid::Uuid;
+
+    use crate::{
+        api::{
+            db::global::GameSendItem,
+            types::{UserRole, UserStatus},
+        },
+        server::{
+            elo,
+            entities::{game, game_player, session as session_entity, user},
+            test_support::TestDatabase,
+        },
+    };
 
     use super::{
         config::PoolConfig, escape_like, pool_connect_options, validate_page, validate_search_query,
     };
+
+    async fn seed_user(database: &TestDatabase, username: &str, elo: i64) -> Uuid {
+        let user_id = Uuid::now_v7();
+        user::ActiveModel {
+            id: Set(user_id),
+            email: Set(format!("{username}@example.com")),
+            username: Set(username.to_string()),
+            member_since: Set(0),
+            elo: Set(elo),
+            games_played: Set(0),
+            games_won: Set(0),
+            role: Set(UserRole::User),
+            status: Set(UserStatus::Active),
+            suspended_until: Set(None),
+            status_reason: Set(None),
+            moderated_at: Set(None),
+            moderated_by: Set(None),
+            ..Default::default()
+        }
+        .insert(&database.connection)
+        .await
+        .expect("insertion utilisateur de test impossible");
+        user_id
+    }
+
+    fn game_request(
+        left_score: u64,
+        right_score: u64,
+        left_team: &[&str],
+        right_team: &[&str],
+    ) -> GameSendItem {
+        GameSendItem {
+            left_score,
+            right_score,
+            left_team: left_team.iter().map(|name| name.to_string()).collect(),
+            right_team: right_team.iter().map(|name| name.to_string()).collect(),
+        }
+    }
+
+    fn simulate_register_order(
+        initial: &[(Uuid, i64)],
+        games: &[(u64, u64, Vec<Uuid>, Vec<Uuid>)],
+    ) -> HashMap<Uuid, (i64, i64)> {
+        let mut state: HashMap<Uuid, (i64, i64)> =
+            initial.iter().map(|(id, elo)| (*id, (*elo, 0))).collect();
+        for (left_score, right_score, winners, losers) in games {
+            let to_players = |ids: &[Uuid], state: &HashMap<Uuid, (i64, i64)>| {
+                ids.iter()
+                    .map(|id| {
+                        let (elo, games_played) = state[id];
+                        super::UserWithElo {
+                            id: *id,
+                            elo: elo.max(0) as u64,
+                            games_played: games_played.max(0) as u64,
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let left = to_players(winners, &state);
+            let right = to_players(losers, &state);
+            for update in elo::compute_changes(*left_score, *right_score, left, right) {
+                let entry = state.get_mut(&update.id).expect("joueur simulé présent");
+                entry.0 = (entry.0 + update.elo_change).max(0);
+                entry.1 += 1;
+            }
+        }
+        state
+    }
 
     #[test]
     fn pool_connect_options_maps_all_pool_config_fields() {
@@ -684,5 +952,372 @@ mod tests {
         assert!(validate_page(10_000).is_ok());
         assert!(validate_page(10_001).is_err());
         assert!(validate_page(u64::MAX).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn register_game_enforces_cooldown_under_concurrency() {
+        let Some(database) = TestDatabase::create_migrated().await else {
+            return;
+        };
+        let recorder = seed_user(&database, "cooldown-recorder", 400).await;
+        let opponent = seed_user(&database, "cooldown-opponent", 400).await;
+
+        // Verrou témoin : les deux appels passent le premier contrôle de
+        // cooldown puis attendent le verrou avant de poursuivre.
+        let monitor = database
+            .connection
+            .begin()
+            .await
+            .expect("transaction témoin");
+        user::Entity::find_by_id(recorder)
+            .lock_exclusive()
+            .one(&monitor)
+            .await
+            .expect("verrouillage témoin impossible")
+            .expect("utilisateur témoin présent");
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(3));
+
+        let first_db = database.connection.clone();
+        let first_barrier = barrier.clone();
+        let first = tokio::spawn(async move {
+            first_barrier.wait().await;
+            super::register_game_with_db(
+                &first_db,
+                recorder,
+                game_request(13, 8, &["cooldown-recorder"], &["cooldown-opponent"]),
+            )
+            .await
+        });
+        let second_db = database.connection.clone();
+        let second_barrier = barrier.clone();
+        let second = tokio::spawn(async move {
+            second_barrier.wait().await;
+            super::register_game_with_db(
+                &second_db,
+                recorder,
+                game_request(13, 8, &["cooldown-recorder"], &["cooldown-opponent"]),
+            )
+            .await
+        });
+        barrier.wait().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        monitor
+            .rollback()
+            .await
+            .expect("libération du verrou témoin");
+        let first = first.await.expect("tâche 1").expect("appel 1");
+        let second = second.await.expect("tâche 2").expect("appel 2");
+        let outcomes = [first, second];
+        assert_eq!(outcomes.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|result| matches!(result, Err(message) if message.contains("Tu pourras entrer une nouvelle partie")))
+                .count(),
+            1
+        );
+
+        assert_eq!(
+            game::Entity::find()
+                .count(&database.connection)
+                .await
+                .expect("comptage parties"),
+            1
+        );
+        assert_eq!(
+            game_player::Entity::find()
+                .count(&database.connection)
+                .await
+                .expect("comptage participations"),
+            2
+        );
+
+        let expected = elo::compute_changes(
+            13,
+            8,
+            vec![super::UserWithElo {
+                id: recorder,
+                elo: 400,
+                games_played: 0,
+            }],
+            vec![super::UserWithElo {
+                id: opponent,
+                elo: 400,
+                games_played: 0,
+            }],
+        );
+        for update in expected {
+            let stored = user::Entity::find_by_id(update.id)
+                .one(&database.connection)
+                .await
+                .expect("lecture utilisateur impossible")
+                .expect("utilisateur présent");
+            assert_eq!(stored.elo, (400 + update.elo_change).max(0));
+            assert_eq!(stored.games_played, 1);
+            assert_eq!(stored.games_won, i64::from(update.won));
+        }
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn register_game_rejects_non_participant_before_locking_users() {
+        let Some(database) = TestDatabase::create_migrated().await else {
+            return;
+        };
+        let caller = seed_user(&database, "non-player-caller", 400).await;
+        let _victim = seed_user(&database, "locked-victim", 400).await;
+        let _other = seed_user(&database, "locked-other", 400).await;
+
+        // Un verrou témoin sur un joueur citer ne doit pas bloquer le refus
+        // d'un appelant qui ne figure dans aucune équipe.
+        let monitor = database
+            .connection
+            .begin()
+            .await
+            .expect("transaction témoin");
+        user::Entity::find_by_id(_victim)
+            .lock_exclusive()
+            .one(&monitor)
+            .await
+            .expect("verrouillage témoin impossible")
+            .expect("utilisateur témoin présent");
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            super::register_game_with_db(
+                &database.connection,
+                caller,
+                game_request(13, 8, &["locked-victim"], &["locked-other"]),
+            ),
+        )
+        .await;
+        monitor
+            .rollback()
+            .await
+            .expect("libération du verrou témoin");
+        let result = result
+            .expect("le refus doit précéder le verrouillage des joueurs")
+            .expect("appel register_game impossible");
+        assert_eq!(
+            result,
+            Err("L'utilisateur entrant la partie doit jouer".to_string())
+        );
+
+        assert_eq!(
+            game::Entity::find()
+                .count(&database.connection)
+                .await
+                .expect("comptage parties"),
+            0
+        );
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn session_cleanup_tick_reports_deleted_and_unavailable() {
+        let Some(database) = TestDatabase::create_migrated().await else {
+            return;
+        };
+        let user_id = seed_user(&database, "cleanup-tick-user", 400).await;
+        session_entity::ActiveModel {
+            id: Set(Uuid::now_v7()),
+            user_id: Set(user_id),
+            expires_at: Set(1),
+        }
+        .insert(&database.connection)
+        .await
+        .expect("insertion session expirée impossible");
+
+        let outcome = super::run_session_cleanup_tick(Ok(&database.connection)).await;
+        assert_eq!(outcome, super::SessionCleanupOutcome::Deleted(1));
+
+        let unavailable =
+            super::run_session_cleanup_tick(Err(dioxus::server::ServerFnError::ServerError {
+                message: "Base de données non initialisée".to_string(),
+                code: 500,
+                details: None,
+            }))
+            .await;
+        assert_eq!(unavailable, super::SessionCleanupOutcome::Unavailable);
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn register_game_computes_elo_from_locked_state_under_concurrency() {
+        let Some(database) = TestDatabase::create_migrated().await else {
+            return;
+        };
+        let u1 = seed_user(&database, "elo-u1", 400).await;
+        let u2 = seed_user(&database, "elo-u2", 1200).await;
+        let u3 = seed_user(&database, "elo-u3", 500).await;
+        let u4 = seed_user(&database, "elo-u4", 400).await;
+
+        // Verrou témoin sur un joueur commun : les deux parties concurrentes
+        // doivent attendre ce verrou avant de lire l'état Elo verrouillé.
+        let monitor = database
+            .connection
+            .begin()
+            .await
+            .expect("transaction témoin");
+        user::Entity::find_by_id(u2)
+            .lock_exclusive()
+            .one(&monitor)
+            .await
+            .expect("verrouillage témoin impossible")
+            .expect("utilisateur témoin présent");
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(3));
+
+        let first_db = database.connection.clone();
+        let first_barrier = barrier.clone();
+        let first = tokio::spawn(async move {
+            first_barrier.wait().await;
+            super::register_game_with_db(
+                &first_db,
+                u1,
+                game_request(13, 0, &["elo-u1", "elo-u2"], &["elo-u3"]),
+            )
+            .await
+        });
+        let second_db = database.connection.clone();
+        let second_barrier = barrier.clone();
+        let second = tokio::spawn(async move {
+            second_barrier.wait().await;
+            super::register_game_with_db(
+                &second_db,
+                u4,
+                game_request(13, 8, &["elo-u4", "elo-u2"], &["elo-u3"]),
+            )
+            .await
+        });
+        barrier.wait().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        monitor
+            .rollback()
+            .await
+            .expect("libération du verrou témoin");
+        let first = first.await.expect("tâche 1").expect("appel 1");
+        let second = second.await.expect("tâche 2").expect("appel 2");
+        assert_eq!(first, Ok(()));
+        assert_eq!(second, Ok(()));
+
+        let initial = [(u1, 400), (u2, 1200), (u3, 500), (u4, 400)];
+        let game1 = (13, 0, vec![u1, u2], vec![u3]);
+        let game2 = (13, 8, vec![u4, u2], vec![u3]);
+        let first_then_second = simulate_register_order(&initial, &[game1.clone(), game2.clone()]);
+        let second_then_first = simulate_register_order(&initial, &[game2, game1]);
+        assert_ne!(
+            first_then_second, second_then_first,
+            "le scénario doit dépendre de l'ordre de sérialisation"
+        );
+
+        let mut actual = HashMap::new();
+        for id in [u1, u2, u3, u4] {
+            let stored = user::Entity::find_by_id(id)
+                .one(&database.connection)
+                .await
+                .expect("lecture utilisateur impossible")
+                .expect("utilisateur présent");
+            actual.insert(id, (stored.elo, stored.games_played));
+        }
+        assert!(
+            actual == first_then_second || actual == second_then_first,
+            "état Elo non sérialisé : {actual:?} ; attendu {first_then_second:?} ou {second_then_first:?}"
+        );
+        assert_eq!(
+            game::Entity::find()
+                .count(&database.connection)
+                .await
+                .expect("comptage parties"),
+            2
+        );
+        assert_eq!(
+            game_player::Entity::find()
+                .count(&database.connection)
+                .await
+                .expect("comptage participations"),
+            6
+        );
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn game_history_orders_same_timestamp_by_id_desc() {
+        let Some(database) = TestDatabase::create_migrated().await else {
+            return;
+        };
+        let user_id = seed_user(&database, "history-tie", 400).await;
+        let first_id = Uuid::from_u128(1);
+        let second_id = Uuid::from_u128(2);
+        for (game_id, won, lost) in [(first_id, 13, 8), (second_id, 13, 2)] {
+            game::ActiveModel {
+                id: Set(game_id),
+                won_score: Set(won),
+                lost_score: Set(lost),
+                recorded_by: Set(user_id),
+                played_at: Set(100),
+            }
+            .insert(&database.connection)
+            .await
+            .expect("insertion partie impossible");
+            game_player::ActiveModel {
+                game_id: Set(game_id),
+                user_id: Set(user_id),
+                elo_change: Set(10),
+                won: Set(true),
+            }
+            .insert(&database.connection)
+            .await
+            .expect("insertion participation impossible");
+        }
+
+        let history = super::get_game_history_with_conn(&database.connection, user_id, 0)
+            .await
+            .expect("historique impossible");
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].lost_score, 2);
+        assert_eq!(history[1].lost_score, 8);
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn unique_constraint_violation_is_detected_through_typed_db_error() {
+        let Some(database) = TestDatabase::create_migrated().await else {
+            return;
+        };
+        let _existing = seed_user(&database, "typed-unique", 400).await;
+        let error = user::ActiveModel {
+            id: Set(Uuid::now_v7()),
+            email: Set("typed-unique-other@example.com".to_string()),
+            username: Set("typed-unique".to_string()),
+            member_since: Set(0),
+            elo: Set(400),
+            games_played: Set(0),
+            games_won: Set(0),
+            role: Set(UserRole::User),
+            status: Set(UserStatus::Active),
+            suspended_until: Set(None),
+            status_reason: Set(None),
+            moderated_at: Set(None),
+            moderated_by: Set(None),
+            ..Default::default()
+        }
+        .insert(&database.connection)
+        .await
+        .expect_err("doublon de nom d'utilisateur attendu");
+        assert!(super::is_unique_constraint_violation(
+            &error,
+            "users_username_unique"
+        ));
+        assert!(!super::is_unique_constraint_violation(
+            &error,
+            "users_email_unique"
+        ));
+
+        database.cleanup().await;
     }
 }

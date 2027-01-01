@@ -132,7 +132,10 @@ redémarrage.
   avant le hachage Argon2 ; le changement de mot de passe révoque les autres
   sessions de l'utilisateur tout en conservant la session courante ; la
   déconnexion efface le cookie même si la suppression de la session en base
-  échoue ou si elle est absente.
+  échoue ou si elle est absente ; les sessions expirées sont supprimées à leur
+  présentation et par une tâche périodique lancée au démarrage (toutes les
+  heures), sans faire échouer le serveur si la base est momentanément
+  indisponible.
 - **Réinitialisation et changement forcé (D4) :** une réinitialisation
   administrateur génère un mot de passe temporaire aléatoire à forte entropie
   (64 caractères hexadécimaux), remplace ou crée les identifiants avec

@@ -64,14 +64,26 @@ pub async fn log_activity<C: ConnectionTrait>(
     Ok(())
 }
 
+/// Variante « best effort » sur une connexion fournie : une panne du journal
+/// ne doit pas bloquer une connexion ou l'enregistrement d'une partie.
+pub async fn log_activity_best_effort_with_conn<C: ConnectionTrait>(
+    conn: &C,
+    user_id: Uuid,
+    kind: &str,
+    description: String,
+) {
+    if let Err(error) = log_activity(conn, user_id, kind, description).await {
+        tracing::warn!("Impossible d'écrire dans le journal d'activité : {error}");
+    }
+}
+
 /// Variante « best effort » : une panne du journal ne doit pas bloquer une
 /// connexion ou l'enregistrement d'une partie.
 pub async fn log_activity_best_effort(user_id: Uuid, kind: &str, description: String) {
-    let result = match db::get().await {
-        Ok(db) => log_activity(db, user_id, kind, description).await,
-        Err(error) => Err(error),
-    };
-    if let Err(error) = result {
-        tracing::warn!("Impossible d'écrire dans le journal d'activité : {error}");
+    match db::get().await {
+        Ok(db) => log_activity_best_effort_with_conn(db, user_id, kind, description).await,
+        Err(error) => {
+            tracing::warn!("Impossible d'écrire dans le journal d'activité : {error}");
+        }
     }
 }

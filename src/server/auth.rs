@@ -35,7 +35,8 @@ use reqwest::{
 };
 use sea_orm::{
     sea_query::LockType, ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect, Set, TransactionTrait,
+    DatabaseTransaction, DbBackend, DbErr, EntityTrait, QueryFilter, QuerySelect, Set, Statement,
+    TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
@@ -117,6 +118,45 @@ pub mod session {
             .map_err(db::db_err)?;
 
         Ok(())
+    }
+
+    /// Taille d'un lot de purge des sessions expirées.
+    const SESSION_CLEANUP_BATCH_SIZE: i64 = 1000;
+    /// Nombre maximal de lots supprimés par tick de nettoyage.
+    const SESSION_CLEANUP_MAX_BATCHES: u64 = 10;
+
+    /// Supprime les sessions expirées par lots bornés (purge périodique ou explicite).
+    pub(crate) async fn delete_expired_with_conn(
+        conn: &impl ConnectionTrait,
+    ) -> Result<u64, DbErr> {
+        let now = utils::current_time_secs() as i64;
+        let mut total = 0u64;
+        for _ in 0..SESSION_CLEANUP_MAX_BATCHES {
+            let result = conn
+                .execute_raw(Statement::from_sql_and_values(
+                    DbBackend::Postgres,
+                    r#"
+                    WITH doomed AS (
+                        SELECT id
+                        FROM sessions
+                        WHERE expires_at <= $1
+                        ORDER BY expires_at
+                        LIMIT $2
+                    )
+                    DELETE FROM sessions s
+                    USING doomed d
+                    WHERE s.id = d.id
+                    "#,
+                    [now.into(), SESSION_CLEANUP_BATCH_SIZE.into()],
+                ))
+                .await?;
+            let deleted = result.rows_affected();
+            total += deleted;
+            if deleted < SESSION_CLEANUP_BATCH_SIZE as u64 {
+                break;
+            }
+        }
+        Ok(total)
     }
 
     /// Récupère la session depuis la base de données.
@@ -650,19 +690,55 @@ pub mod account {
                     return Ok(Err(e));
                 }
 
-                let user_id = create_user_record_in_db(payer).await?;
-                match credentials::create(user_id, password).await? {
-                    Ok(password_hash) => Ok(Ok((user_id, password_hash))),
-                    Err(error) => Ok(Err(error)),
-                }
+                let password_hash = credentials::create_hash(password).await?;
+                let user_id = create_account_in_db(payer, &password_hash).await?;
+                Ok(Ok((user_id, password_hash)))
             }
         }
     }
 
-    /// Crée le `UserRecord` grâce aux données de Helloasso.
-    async fn create_user_record_in_db(payer: helloasso::PayerInfo) -> Result<Uuid, ServerFnError> {
+    /// Crée le compte (utilisateur + identifiants) dans une seule transaction.
+    async fn create_account_in_db(
+        payer: helloasso::PayerInfo,
+        password_hash: &str,
+    ) -> Result<Uuid, ServerFnError> {
         let db = db::get().await?;
-        create_user_record_in_db_with_conn(db, payer).await
+        create_account_with_db(db, payer, password_hash).await
+    }
+
+    /// Variante explicite de `create_account_in_db` sur une connexion fournie.
+    ///
+    /// L'utilisateur et ses identifiants sont insérés atomiquement : un échec
+    /// de l'insertion des identifiants annule aussi la création du compte.
+    pub(crate) async fn create_account_with_db(
+        db: &DatabaseConnection,
+        payer: helloasso::PayerInfo,
+        password_hash: &str,
+    ) -> Result<Uuid, ServerFnError> {
+        let transaction = db.begin().await.map_err(db::db_err)?;
+        let outcome = create_account_in_tx(&transaction, payer, password_hash).await;
+        match outcome {
+            Ok(user_id) => {
+                transaction.commit().await.map_err(db::db_err)?;
+                Ok(user_id)
+            }
+            Err(error) => {
+                if transaction.rollback().await.is_err() {
+                    warn!("AUTH : échec du rollback de la création de compte");
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn create_account_in_tx(
+        transaction: &DatabaseTransaction,
+        payer: helloasso::PayerInfo,
+        password_hash: &str,
+    ) -> Result<Uuid, ServerFnError> {
+        let user_id = create_user_record_in_db_with_conn(transaction, payer).await?;
+        credentials::insert_with_conn(transaction, user_id, password_hash).await?;
+        Ok(user_id)
     }
 
     /// Variante explicite de `create_user_record_in_db`.
@@ -724,11 +800,23 @@ pub mod account {
         new_username: &str,
         password: &str,
     ) -> Result<Result<(), String>, ServerFnError> {
-        let UserAuthTry::Success(_) = credentials::verify(user_id, password).await? else {
+        let db = db::get().await?;
+        change_username_with_db(db, user_id, new_username, password).await
+    }
+
+    /// Variante explicite de `change_username` sur une connexion fournie.
+    pub(crate) async fn change_username_with_db(
+        db: &DatabaseConnection,
+        user_id: Uuid,
+        new_username: &str,
+        password: &str,
+    ) -> Result<Result<(), String>, ServerFnError> {
+        let UserAuthTry::Success(_) = credentials::verify_with_conn(db, user_id, password).await?
+        else {
             return Ok(Err("Mot de passe incorrect".to_string()));
         };
 
-        let username = match check_username_validity(new_username, user_id).await? {
+        let username = match check_username_validity_with_conn(db, new_username, user_id).await? {
             Ok(username) => username,
             Err(error) => return Ok(Err(error)),
         };
@@ -738,11 +826,11 @@ pub mod account {
             username: Set(username.clone()),
             ..Default::default()
         }
-        .update(db::get().await?)
+        .update(db)
         .await;
 
         if let Err(error) = updated {
-            if error.to_string().contains("users_username_unique") {
+            if db::is_unique_constraint_violation(&error, "users_username_unique") {
                 return Ok(Err("Ce nom d'utilisateur est déjà utilisé".to_string()));
             }
             return Err(db::db_err(error));
@@ -750,7 +838,8 @@ pub mod account {
 
         debug!("AUTH : nom d'utilisateur modifié pour l'utilisateur {user_id}");
 
-        audit::log_activity_best_effort(
+        audit::log_activity_best_effort_with_conn(
+            db,
             user_id,
             "username_changed",
             format!("Nom d'utilisateur changé en « {username} »"),
@@ -761,6 +850,7 @@ pub mod account {
     }
 
     /// Valide la syntaxe, assainit le nom d'utilisateur puis vérifie qu'il est libre.
+    #[allow(dead_code)]
     pub(crate) async fn check_username_validity(
         username: &str,
         user_id: Uuid,
@@ -849,6 +939,7 @@ pub mod credentials {
     }
 
     /// Vérifie si le mot de passe est bien celui de l'utilisateur.
+    #[allow(dead_code)]
     pub async fn verify(user_id: Uuid, password: &str) -> Result<UserAuthTry, ServerFnError> {
         let db = db::get().await?;
         verify_with_conn(db, user_id, password).await
@@ -952,31 +1043,24 @@ pub mod credentials {
         Ok(())
     }
 
-    /// Crée un mot de passe et le range dans la base de données.
+    /// Insère les identifiants d'un compte dans une transaction existante.
     ///
-    /// Renvoie le hash Argon2 stocké pour permettre une revérification atomique
-    /// lors de la création de la session.
-    pub async fn create(
+    /// Le mot de passe doit déjà avoir été validé et haché par l'appelant.
+    pub(crate) async fn insert_with_conn(
+        conn: &impl ConnectionTrait,
         user_id: Uuid,
-        password: &str,
-    ) -> Result<Result<String, String>, ServerFnError> {
-        if let Err(e) = verify_password_validity(password) {
-            return Ok(Err(e));
-        }
-
-        let password_hash = create_hash(password).await?;
-
+        password_hash: &str,
+    ) -> Result<(), ServerFnError> {
         user_cred::ActiveModel {
             id: Set(Uuid::now_v7()),
             user_id: Set(user_id),
-            password_hash: Set(password_hash.clone()),
+            password_hash: Set(password_hash.to_string()),
             must_change_password: Set(false),
         }
-        .insert(db::get().await?)
+        .insert(conn)
         .await
         .map_err(db::db_err)?;
-
-        Ok(Ok(password_hash))
+        Ok(())
     }
 
     /// Crée une session de connexion après revérification atomique de
@@ -3010,6 +3094,199 @@ mod tests {
             after,
             account::LoginCheck::Success { user_id, .. } if user_id == temp_id
         ));
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn account_creation_inserts_user_and_credentials_atomically() {
+        let Some(database) = setup_database().await else {
+            return;
+        };
+        let password = "mot-de-passe-solide";
+        let password_hash = credentials::create_hash(password)
+            .await
+            .expect("hachage impossible");
+        let payer = PayerInfo {
+            first_name: Some("Trans".to_string()),
+            last_name: Some("Action".to_string()),
+            email: Some("TRANS-ACTION@Example.com".to_string()),
+        };
+        let user_id = account::create_account_with_db(&database.connection, payer, &password_hash)
+            .await
+            .expect("création de compte impossible");
+        let created = user::Entity::find_by_id(user_id)
+            .one(&database.connection)
+            .await
+            .expect("lecture utilisateur impossible")
+            .expect("utilisateur présent");
+        assert_eq!(created.email, "trans-action@example.com");
+        assert_eq!(created.role, UserRole::User);
+
+        let credential = user_cred::Entity::find()
+            .filter(user_cred::Column::UserId.eq(user_id))
+            .one(&database.connection)
+            .await
+            .expect("lecture identifiants impossible")
+            .expect("identifiants présents");
+        assert_eq!(credential.password_hash, password_hash);
+        assert!(!credential.must_change_password);
+        assert_eq!(
+            credentials::verify_with_conn(&database.connection, user_id, password)
+                .await
+                .expect("vérification impossible"),
+            UserAuthTry::Success(user_id)
+        );
+
+        let failing_payer = PayerInfo {
+            first_name: Some("Rollback".to_string()),
+            last_name: None,
+            email: Some("rollback-account@example.com".to_string()),
+        };
+        let error = account::create_account_with_db(
+            &database.connection,
+            failing_payer,
+            "pas-un-hash-argon2",
+        )
+        .await;
+        assert!(error.is_err(), "un hash invalide doit échouer");
+        let remaining = user::Entity::find()
+            .filter(user::Column::Email.eq("rollback-account@example.com"))
+            .count(&database.connection)
+            .await
+            .expect("comptage impossible");
+        assert_eq!(
+            remaining, 0,
+            "l'échec des identifiants doit annuler l'insertion de l'utilisateur"
+        );
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn expired_session_cleanup_removes_only_expired_sessions() {
+        let Some(database) = setup_database().await else {
+            return;
+        };
+        let user_id = seed_user(&database, "cleanup-user", "motdepasse-test").await;
+        let expired_id = Uuid::now_v7();
+        session_entity::ActiveModel {
+            id: Set(expired_id),
+            user_id: Set(user_id),
+            expires_at: Set(1),
+        }
+        .insert(&database.connection)
+        .await
+        .expect("insertion session expirée impossible");
+        let valid_id = insert_session(&database, user_id).await;
+
+        let deleted = session::delete_expired_with_conn(&database.connection)
+            .await
+            .expect("nettoyage des sessions impossible");
+        assert_eq!(deleted, 1);
+
+        let remaining = session_entity::Entity::find()
+            .filter(session_entity::Column::UserId.eq(user_id))
+            .all(&database.connection)
+            .await
+            .expect("lecture sessions impossible");
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, valid_id);
+        assert_ne!(remaining[0].id, expired_id);
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn self_service_username_change_reports_duplicate_and_sanitizes() {
+        let Some(database) = setup_database().await else {
+            return;
+        };
+        let _first = seed_user(&database, "Jean Dupont", "motdepasse-test").await;
+        let second = seed_user(&database, "second-user", "motdepasse-test").await;
+
+        let duplicate = account::change_username_with_db(
+            &database.connection,
+            second,
+            "  Jean@@Dupont  ",
+            "motdepasse-test",
+        )
+        .await
+        .expect("changement de nom impossible");
+        assert_eq!(
+            duplicate,
+            Err("Ce nom d'utilisateur est déjà utilisé".to_string())
+        );
+
+        let updated = account::change_username_with_db(
+            &database.connection,
+            second,
+            "  Élise@@Dupont ",
+            "motdepasse-test",
+        )
+        .await
+        .expect("changement de nom impossible");
+        assert_eq!(updated, Ok(()));
+        let stored = user::Entity::find_by_id(second)
+            .one(&database.connection)
+            .await
+            .expect("lecture utilisateur impossible")
+            .expect("utilisateur présent");
+        assert_eq!(stored.username, "Élise Dupont");
+
+        let logs = activity_log::Entity::find()
+            .filter(activity_log::Column::UserId.eq(second))
+            .all(&database.connection)
+            .await
+            .expect("lecture du journal d'activité impossible");
+        assert!(logs.iter().any(|log| log.kind == "username_changed"));
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn self_service_username_change_reports_update_time_unique_conflict() {
+        use sea_orm::{QuerySelect, TransactionTrait};
+
+        let Some(database) = setup_database().await else {
+            return;
+        };
+        let target = seed_user(&database, "race-rename-target", "motdepasse-test").await;
+
+        // Bloque la mise à jour de la cible après le pré-contrôle de disponibilité,
+        // puis insère un concurrent avec le nom demandé.
+        let monitor = database
+            .connection
+            .begin()
+            .await
+            .expect("transaction témoin");
+        user::Entity::find_by_id(target)
+            .lock_exclusive()
+            .one(&monitor)
+            .await
+            .expect("verrouillage témoin impossible")
+            .expect("utilisateur témoin présent");
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let change_db = database.connection.clone();
+        let change_barrier = barrier.clone();
+        let change = tokio::spawn(async move {
+            change_barrier.wait().await;
+            account::change_username_with_db(&change_db, target, "Course Cible", "motdepasse-test")
+                .await
+        });
+        barrier.wait().await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let _competitor = seed_user(&database, "Course Cible", "motdepasse-test").await;
+        monitor
+            .rollback()
+            .await
+            .expect("libération du verrou témoin");
+
+        let result = change.await.expect("tâche").expect("appel impossible");
+        assert_eq!(
+            result,
+            Err("Ce nom d'utilisateur est déjà utilisé".to_string())
+        );
 
         database.cleanup().await;
     }

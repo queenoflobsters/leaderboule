@@ -14,8 +14,10 @@ use crate::server::{config::PoolConfig, migrations};
 
 fn connect_options(url: String, schema: Option<&str>) -> ConnectOptions {
     let mut options = ConnectOptions::new(url);
+    // 4 connexions : les tests de concurrence tiennent un verrou témoin tout
+    // en laissant deux opérations concurrentes s'exécuter.
     options
-        .max_connections(2)
+        .max_connections(4)
         .min_connections(1)
         .connect_timeout(Duration::from_secs(10))
         .sqlx_logging(false);

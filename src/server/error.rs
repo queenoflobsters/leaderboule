@@ -126,7 +126,7 @@ fn redact_log_message(message: &str) -> String {
         .join(" ")
 }
 
-fn describe_db_error(error: &DbErr) -> String {
+pub(crate) fn describe_db_error(error: &DbErr) -> String {
     if let DbErr::Query(RuntimeErr::SqlxError(sqlx_error))
     | DbErr::Exec(RuntimeErr::SqlxError(sqlx_error)) = error
     {
