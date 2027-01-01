@@ -29,7 +29,7 @@ use crate::{
     server::{
         access, audit,
         auth::credentials,
-        db, elo,
+        config, db, elo,
         entities::{activity_log, audit_log, game, game_player, session, user, user_cred},
         utils,
     },
@@ -56,15 +56,29 @@ fn not_found(message: &str) -> ServerFnError {
 }
 
 fn summary(user: &user::Model) -> ModerationUserSummary {
+    let (is_admin, is_env_admin) = access::effective_admin_with(user, config::admin_emails());
+    summary_from_effective_roles(user, is_admin, is_env_admin)
+}
+
+#[cfg(test)]
+fn summary_with_env_admins(
+    user: &user::Model,
+    admin_emails: Option<&config::AdminEmailsConfig>,
+) -> ModerationUserSummary {
+    let (is_admin, is_env_admin) = access::effective_admin_with(user, admin_emails);
+    summary_from_effective_roles(user, is_admin, is_env_admin)
+}
+
+fn summary_from_effective_roles(
+    user: &user::Model,
+    is_admin: bool,
+    is_env_admin: bool,
+) -> ModerationUserSummary {
     ModerationUserSummary {
         id: user.id.to_string(),
         username: user.username.clone(),
         email: user.email.clone(),
-        role: if access::is_admin(user) {
-            UserRole::Admin
-        } else {
-            user.role
-        },
+        role: if is_admin { UserRole::Admin } else { user.role },
         status: user.status,
         elo: user.elo,
         best_elo: user.best_elo,
@@ -75,7 +89,7 @@ fn summary(user: &user::Model) -> ModerationUserSummary {
         member_since: user.member_since.max(0) as u64,
         suspended_until: user.suspended_until.map(|until| until.max(0) as u64),
         status_reason: user.status_reason.clone(),
-        is_env_admin: access::is_env_admin(&user.email),
+        is_env_admin,
     }
 }
 
@@ -531,11 +545,21 @@ pub async fn set_role(
     user_id: String,
     role: UserRole,
 ) -> Result<Result<(), String>, ServerFnError> {
+    let db = db::get().await?;
+    set_role_with_db(db, actor, user_id, role, config::admin_emails()).await
+}
+
+pub(crate) async fn set_role_with_db(
+    db: &DatabaseConnection,
+    actor: &user::Model,
+    user_id: String,
+    role: UserRole,
+    admin_emails: Option<&config::AdminEmailsConfig>,
+) -> Result<Result<(), String>, ServerFnError> {
     let Ok(user_id) = Uuid::parse_str(&user_id) else {
         return Ok(Err("Identifiant utilisateur invalide".to_string()));
     };
 
-    let db = db::get().await?;
     let transaction = db.begin().await.map_err(db::db_err)?;
 
     let Some(target) = user::Entity::find_by_id(user_id)
@@ -552,11 +576,15 @@ pub async fn set_role(
         ));
     }
 
-    if access::is_env_admin(&target.email) && role != UserRole::Admin {
-        return Ok(Err(
-            "Cet utilisateur est administrateur via ADMIN_EMAILS et ne peut pas être rétrogradé"
-                .to_string(),
-        ));
+    if access::is_env_admin_with(admin_emails, &target.email) {
+        if role != UserRole::Admin {
+            return Ok(Err(
+                "Cet utilisateur est administrateur via ADMIN_EMAILS et ne peut pas être rétrogradé"
+                    .to_string(),
+            ));
+        }
+        // Ne jamais persister un admin d'environnement dans `users.role`.
+        return Ok(Ok(()));
     }
 
     if target.role == role {
@@ -593,6 +621,17 @@ pub async fn apply_sanction(
     user_id: String,
     sanction: SanctionInput,
 ) -> Result<Result<(), String>, ServerFnError> {
+    let db = db::get().await?;
+    apply_sanction_with_db(db, actor, user_id, sanction, config::admin_emails()).await
+}
+
+pub(crate) async fn apply_sanction_with_db(
+    db: &DatabaseConnection,
+    actor: &user::Model,
+    user_id: String,
+    sanction: SanctionInput,
+    admin_emails: Option<&config::AdminEmailsConfig>,
+) -> Result<Result<(), String>, ServerFnError> {
     let Ok(user_id) = Uuid::parse_str(&user_id) else {
         return Ok(Err("Identifiant utilisateur invalide".to_string()));
     };
@@ -608,7 +647,6 @@ pub async fn apply_sanction(
         return Ok(Err("Le motif est trop long".to_string()));
     }
 
-    let db = db::get().await?;
     let transaction = db.begin().await.map_err(db::db_err)?;
 
     let Some(target) = user::Entity::find_by_id(user_id)
@@ -624,7 +662,7 @@ pub async fn apply_sanction(
             "Vous ne pouvez pas vous sanctionner vous-même".to_string()
         ));
     }
-    if access::is_env_admin(&target.email) || target.role == UserRole::Admin {
+    if access::is_env_admin_with(admin_emails, &target.email) || target.role == UserRole::Admin {
         return Ok(Err(
             "Retirez d'abord le rôle administrateur avant de sanctionner ce compte".to_string(),
         ));
@@ -1306,15 +1344,23 @@ mod tests {
     use uuid::Uuid;
 
     use crate::{
-        api::types::{UserRole, UserStatus},
+        api::{
+            moderation::SanctionInput,
+            types::{SanctionKind, UserRole, UserStatus},
+        },
         server::{
+            access,
             auth::credentials,
+            config::AdminEmailsConfig,
             entities::{audit_log, session, user, user_cred},
             test_support::TestDatabase,
         },
     };
 
-    use super::{generate_temporary_password, reset_password_with_db};
+    use super::{
+        apply_sanction_with_db, generate_temporary_password, reset_password_with_db,
+        set_role_with_db, summary_with_env_admins,
+    };
     use crate::server::auth::UserAuthTry;
 
     async fn setup_database() -> Option<TestDatabase> {
@@ -1327,16 +1373,17 @@ mod tests {
         Some(database)
     }
 
-    async fn seed_user(
+    async fn seed_user_with_email(
         database: &TestDatabase,
         username: &str,
+        email: &str,
         with_credentials: Option<&str>,
         role: UserRole,
     ) -> Uuid {
         let user_id = Uuid::now_v7();
         user::ActiveModel {
             id: Set(user_id),
-            email: Set(format!("test-{}@example.com", user_id.simple())),
+            email: Set(email.to_string()),
             username: Set(username.to_string()),
             member_since: Set(0),
             elo: Set(400),
@@ -1370,6 +1417,39 @@ mod tests {
         }
 
         user_id
+    }
+
+    async fn seed_user(
+        database: &TestDatabase,
+        username: &str,
+        with_credentials: Option<&str>,
+        role: UserRole,
+    ) -> Uuid {
+        let email = format!("test-{}@example.com", Uuid::now_v7().simple());
+        seed_user_with_email(database, username, &email, with_credentials, role).await
+    }
+
+    fn admin_emails(raw: &str) -> AdminEmailsConfig {
+        AdminEmailsConfig::parse(raw).expect("liste ADMIN_EMAILS valide")
+    }
+
+    fn user_model(role: UserRole, email: &str) -> user::Model {
+        user::Model {
+            id: Uuid::now_v7(),
+            email: email.to_string(),
+            username: "test-user".to_string(),
+            member_since: 0,
+            elo: 400,
+            best_elo: 400,
+            games_played: 0,
+            games_won: 0,
+            role,
+            status: UserStatus::Active,
+            suspended_until: None,
+            status_reason: None,
+            moderated_at: None,
+            moderated_by: None,
+        }
     }
 
     async fn insert_session(database: &TestDatabase, user_id: Uuid) {
@@ -1526,6 +1606,331 @@ mod tests {
         match outcome {
             Err(message) => assert_eq!(message, "Utilisateur introuvable"),
             Ok(_) => panic!("réinitialisation inattendue pour un utilisateur absent"),
+        }
+
+        let audits = audit_log::Entity::find()
+            .all(&database.connection)
+            .await
+            .expect("lecture de l'audit impossible");
+        assert!(audits.is_empty());
+
+        database.cleanup().await;
+    }
+
+    #[test]
+    fn moderation_summary_reflects_effective_env_admin_and_removal() {
+        let listed = admin_emails("env-admin@example.com");
+        let removed = admin_emails("");
+        let env_only = user_model(UserRole::User, "env-admin@example.com");
+        let persisted = user_model(UserRole::Admin, "persisted@example.com");
+
+        let summary = summary_with_env_admins(&env_only, Some(&listed));
+        assert_eq!(summary.role, UserRole::Admin);
+        assert!(summary.is_env_admin);
+        assert_eq!(env_only.role, UserRole::User);
+
+        let summary = summary_with_env_admins(&env_only, Some(&removed));
+        assert_eq!(summary.role, UserRole::User);
+        assert!(!summary.is_env_admin);
+
+        let summary = summary_with_env_admins(&persisted, Some(&removed));
+        assert_eq!(summary.role, UserRole::Admin);
+        assert!(!summary.is_env_admin);
+    }
+
+    #[tokio::test]
+    async fn env_protection_lifts_after_removal_for_persisted_admin() {
+        let Some(database) = setup_database().await else {
+            return;
+        };
+        let actor_id = seed_user(
+            &database,
+            "persisted-actor",
+            Some("admin-password"),
+            UserRole::Admin,
+        )
+        .await;
+        let actor = user::Entity::find_by_id(actor_id)
+            .one(&database.connection)
+            .await
+            .expect("lecture de l'administrateur impossible")
+            .expect("administrateur introuvable");
+        let target_id = seed_user_with_email(
+            &database,
+            "persisted-target",
+            "persisted@example.com",
+            None,
+            UserRole::Admin,
+        )
+        .await;
+
+        let listed = admin_emails("PERSISTED@example.com");
+        let removed = admin_emails("");
+        let target = user::Entity::find_by_id(target_id)
+            .one(&database.connection)
+            .await
+            .expect("lecture de la cible impossible")
+            .expect("cible introuvable");
+        assert!(access::is_env_admin_with(Some(&listed), &target.email));
+        assert!(access::is_admin_with_env_admins(&target, Some(&removed)));
+
+        let demotion = set_role_with_db(
+            &database.connection,
+            &actor,
+            target_id.to_string(),
+            UserRole::User,
+            Some(&listed),
+        )
+        .await
+        .expect("rétrogradation impossible");
+        assert_eq!(
+            demotion,
+            Err(
+                "Cet utilisateur est administrateur via ADMIN_EMAILS et ne peut pas être rétrogradé"
+                    .to_string()
+            )
+        );
+
+        let sanction = SanctionInput {
+            kind: SanctionKind::Ban,
+            reason: "motif de test".to_string(),
+            duration_hours: None,
+        };
+        let refused = apply_sanction_with_db(
+            &database.connection,
+            &actor,
+            target_id.to_string(),
+            sanction.clone(),
+            Some(&listed),
+        )
+        .await
+        .expect("sanction impossible");
+        assert_eq!(
+            refused,
+            Err(
+                "Retirez d'abord le rôle administrateur avant de sanctionner ce compte".to_string()
+            )
+        );
+
+        let still_admin = user::Entity::find_by_id(target_id)
+            .one(&database.connection)
+            .await
+            .expect("lecture de la cible impossible")
+            .expect("cible introuvable");
+        assert_eq!(still_admin.role, UserRole::Admin);
+
+        let demotion = set_role_with_db(
+            &database.connection,
+            &actor,
+            target_id.to_string(),
+            UserRole::User,
+            Some(&removed),
+        )
+        .await
+        .expect("rétrogradation impossible");
+        assert_eq!(demotion, Ok(()));
+
+        let sanction_result = apply_sanction_with_db(
+            &database.connection,
+            &actor,
+            target_id.to_string(),
+            sanction,
+            Some(&removed),
+        )
+        .await
+        .expect("sanction impossible");
+        assert_eq!(sanction_result, Ok(()));
+
+        let demoted_and_banned = user::Entity::find_by_id(target_id)
+            .one(&database.connection)
+            .await
+            .expect("lecture de la cible impossible")
+            .expect("cible introuvable");
+        assert_eq!(demoted_and_banned.role, UserRole::User);
+        assert_eq!(demoted_and_banned.status, UserStatus::Banned);
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn env_only_admin_loses_override_without_db_role_write() {
+        let Some(database) = setup_database().await else {
+            return;
+        };
+        let actor_id = seed_user(
+            &database,
+            "env-only-actor",
+            Some("admin-password"),
+            UserRole::Admin,
+        )
+        .await;
+        let actor = user::Entity::find_by_id(actor_id)
+            .one(&database.connection)
+            .await
+            .expect("lecture de l'administrateur impossible")
+            .expect("administrateur introuvable");
+        let target_id = seed_user_with_email(
+            &database,
+            "env-only-target",
+            "env-only@example.com",
+            None,
+            UserRole::User,
+        )
+        .await;
+
+        let listed = admin_emails("ENV-ONLY@example.com");
+        let removed = admin_emails("");
+        let target = user::Entity::find_by_id(target_id)
+            .one(&database.connection)
+            .await
+            .expect("lecture de la cible impossible")
+            .expect("cible introuvable");
+        assert!(access::is_admin_with_env_admins(&target, Some(&listed)));
+        assert_eq!(target.role, UserRole::User);
+
+        let demotion = set_role_with_db(
+            &database.connection,
+            &actor,
+            target_id.to_string(),
+            UserRole::User,
+            Some(&listed),
+        )
+        .await
+        .expect("rétrogradation impossible");
+        assert!(matches!(demotion, Err(message) if message.contains("ADMIN_EMAILS")));
+
+        let sanction = SanctionInput {
+            kind: SanctionKind::Suspend,
+            reason: "motif de test".to_string(),
+            duration_hours: Some(1),
+        };
+        let refused = apply_sanction_with_db(
+            &database.connection,
+            &actor,
+            target_id.to_string(),
+            sanction.clone(),
+            Some(&listed),
+        )
+        .await
+        .expect("sanction impossible");
+        assert!(matches!(refused, Err(message) if message.contains("administrateur")));
+
+        let still_user = user::Entity::find_by_id(target_id)
+            .one(&database.connection)
+            .await
+            .expect("lecture de la cible impossible")
+            .expect("cible introuvable");
+        assert_eq!(still_user.role, UserRole::User);
+
+        assert!(!access::is_admin_with_env_admins(
+            &still_user,
+            Some(&removed)
+        ));
+
+        let demotion = set_role_with_db(
+            &database.connection,
+            &actor,
+            target_id.to_string(),
+            UserRole::User,
+            Some(&removed),
+        )
+        .await
+        .expect("rétrogradation impossible");
+        assert_eq!(demotion, Ok(()));
+
+        let sanction_result = apply_sanction_with_db(
+            &database.connection,
+            &actor,
+            target_id.to_string(),
+            sanction,
+            Some(&removed),
+        )
+        .await
+        .expect("sanction impossible");
+        assert_eq!(sanction_result, Ok(()));
+
+        let after_removal = user::Entity::find_by_id(target_id)
+            .one(&database.connection)
+            .await
+            .expect("lecture de la cible impossible")
+            .expect("cible introuvable");
+        assert_eq!(after_removal.role, UserRole::User);
+        assert_eq!(after_removal.status, UserStatus::Suspended);
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn env_admin_promotion_is_a_no_op_and_never_persisted() {
+        let Some(database) = setup_database().await else {
+            return;
+        };
+        let actor_id = seed_user_with_email(
+            &database,
+            "env-self",
+            "env-self@example.com",
+            Some("admin-password"),
+            UserRole::User,
+        )
+        .await;
+        let target_id = seed_user_with_email(
+            &database,
+            "env-target",
+            "env-target@example.com",
+            None,
+            UserRole::User,
+        )
+        .await;
+        let actor = user::Entity::find_by_id(actor_id)
+            .one(&database.connection)
+            .await
+            .expect("lecture de l'administrateur impossible")
+            .expect("administrateur introuvable");
+        let listed = admin_emails("ENV-SELF@example.com, env-target@example.com");
+
+        let self_promotion = set_role_with_db(
+            &database.connection,
+            &actor,
+            actor_id.to_string(),
+            UserRole::Admin,
+            Some(&listed),
+        )
+        .await
+        .expect("promotion impossible");
+        assert_eq!(self_promotion, Ok(()));
+
+        let target_promotion = set_role_with_db(
+            &database.connection,
+            &actor,
+            target_id.to_string(),
+            UserRole::Admin,
+            Some(&listed),
+        )
+        .await
+        .expect("promotion impossible");
+        assert_eq!(target_promotion, Ok(()));
+
+        let self_demotion = set_role_with_db(
+            &database.connection,
+            &actor,
+            actor_id.to_string(),
+            UserRole::User,
+            Some(&listed),
+        )
+        .await
+        .expect("rétrogradation impossible");
+        assert_eq!(
+            self_demotion,
+            Err("Vous ne pouvez pas retirer votre propre rôle administrateur".to_string())
+        );
+
+        for user_id in [actor_id, target_id] {
+            let stored = user::Entity::find_by_id(user_id)
+                .one(&database.connection)
+                .await
+                .expect("lecture de la cible impossible")
+                .expect("cible introuvable");
+            assert_eq!(stored.role, UserRole::User);
         }
 
         let audits = audit_log::Entity::find()

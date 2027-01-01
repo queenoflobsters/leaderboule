@@ -114,20 +114,6 @@ pub async fn init() -> Result<(), InitError> {
 
     ensure_schema(&db).await?;
 
-    // Les emails de `ADMIN_EMAILS` déjà présents en base doivent toujours
-    // avoir le rôle admin, même après une rétrogradation manuelle.
-    crate::server::access::sync_env_admins(&db)
-        .await
-        .map_err(|error| {
-            let cause = match error {
-                ServerFnError::ServerError { message, .. } => message,
-                other => other.to_string(),
-            };
-            InitError::new(format!(
-                "Impossible de synchroniser les administrateurs du .env : {cause}"
-            ))
-        })?;
-
     DB.set(db)
         .map_err(|_| InitError::new("La base de données est déjà initialisée"))?;
 

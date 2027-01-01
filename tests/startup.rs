@@ -314,6 +314,33 @@ async fn startup_fails_on_invalid_public_origin() {
     );
 }
 
+#[tokio::test]
+async fn startup_fails_on_invalid_admin_emails() {
+    let temp = TempDir::new();
+    let port = free_loopback_port();
+    let mut command = server_command(temp.path(), port);
+    command
+        .env(
+            "DATABASE_URL",
+            "postgres://leaderboule:leaderboule@127.0.0.1:1/leaderboule",
+        )
+        .env("ADMIN_EMAILS", "pas-un-email");
+
+    let output = wait_for_output(command, STARTUP_TIMEOUT).await;
+    assert_clean_failure(&output, "ADMIN_EMAILS");
+    let text = combined_output(&output);
+    assert!(
+        !text.contains("pas-un-email"),
+        "la valeur brute de ADMIN_EMAILS ne doit pas être journalisée : {text}"
+    );
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err(),
+        "le serveur ne doit pas rester à l'écoute après un échec de démarrage"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn startup_initializes_database_and_serves() {
     let Some(ephemeral) = EphemeralDatabase::create().await else {
@@ -554,17 +581,320 @@ async fn temporary_password_login_returns_change_required_without_session_cookie
         .expect("nettoyage de la base de test impossible");
 }
 
-fn login_endpoint_path() -> String {
+fn server_fn_path(module_path: &str, function_name: &str) -> String {
     let hash = dioxus::fullstack::xxhash_rust::const_xxh64::xxh64(
         format!(
-            "{}:{}::api::auth",
+            "{}:{}::{}",
             env!("CARGO_MANIFEST_DIR"),
-            env!("CARGO_PKG_NAME")
+            env!("CARGO_PKG_NAME"),
+            module_path
         )
         .as_bytes(),
         0,
     );
-    format!("/api/login{hash}")
+    format!("/api/{function_name}{hash}")
+}
+
+fn login_endpoint_path() -> String {
+    server_fn_path("api::auth", "login")
+}
+
+fn get_access_endpoint_path() -> String {
+    server_fn_path("api::db::current_user", "get_access")
+}
+
+fn moderation_list_users_endpoint_path() -> String {
+    server_fn_path("api::moderation", "moderation_list_users")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_and_login_do_not_persist_env_admin_role() {
+    let Some(ephemeral) = EphemeralDatabase::create().await else {
+        return;
+    };
+    let temp = TempDir::new();
+
+    // Premier démarrage sans ADMIN_EMAILS pour initialiser le schéma.
+    let first_port = free_loopback_port();
+    let mut first_command = server_command(temp.path(), first_port);
+    first_command.env("DATABASE_URL", &ephemeral.url).env(
+        "DIOXUS_PUBLIC_PATH",
+        concat!(env!("CARGO_MANIFEST_DIR"), "/public"),
+    );
+    let mut first_child = first_command
+        .spawn()
+        .expect("lancement du serveur impossible");
+    if !wait_until_ready(&mut first_child, first_port).await {
+        let _ = first_child.kill().await;
+        let output = first_child
+            .wait_with_output()
+            .await
+            .expect("sortie du serveur impossible");
+        panic!("le serveur n'a pas démarré : {}", combined_output(&output));
+    }
+    let _ = first_child.kill().await;
+    let output = first_child
+        .wait_with_output()
+        .await
+        .expect("sortie du serveur impossible");
+    let text = combined_output(&output);
+    assert!(
+        !text.contains("panicked at"),
+        "le serveur ne doit pas paniquer : {text}"
+    );
+
+    let db = Database::connect(connect_options(&ephemeral.url))
+        .await
+        .expect("connexion à la base de test impossible");
+    let user_id = Uuid::now_v7();
+    let email = "env-admin@example.com";
+    let password = "motdepasse-test";
+    let username = format!("env-admin-{}", &user_id.simple().to_string()[..8]);
+    let password_hash = Argon2::default()
+        .hash_password(password.as_bytes())
+        .expect("hachage du mot de passe impossible")
+        .to_string();
+    db.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "INSERT INTO users (id, email, username, member_since) VALUES ($1, $2, $3, 0)",
+        [user_id.into(), email.to_string().into(), username.into()],
+    ))
+    .await
+    .expect("insertion utilisateur impossible");
+    db.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "INSERT INTO user_creds (id, user_id, password_hash, must_change_password) \
+         VALUES ($1, $2, $3, FALSE)",
+        [Uuid::now_v7().into(), user_id.into(), password_hash.into()],
+    ))
+    .await
+    .expect("insertion identifiants impossible");
+
+    let role_query = || {
+        let db = db.clone();
+        async move {
+            let row = db
+                .query_one_raw(Statement::from_sql_and_values(
+                    DbBackend::Postgres,
+                    "SELECT role FROM users WHERE id = $1",
+                    [user_id.into()],
+                ))
+                .await
+                .expect("lecture du rôle impossible")
+                .expect("une ligne utilisateur attendue");
+            row.try_get::<String>("", "role")
+                .expect("rôle texte attendu")
+        }
+    };
+
+    // Second démarrage avec l'email dans ADMIN_EMAILS : aucun rôle persisté.
+    let second_port = free_loopback_port();
+    let mut second_command = server_command(temp.path(), second_port);
+    second_command
+        .env("DATABASE_URL", &ephemeral.url)
+        .env("ADMIN_EMAILS", email)
+        .env(
+            "DIOXUS_PUBLIC_PATH",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/public"),
+        );
+    let mut second_child = second_command
+        .spawn()
+        .expect("lancement du serveur impossible");
+    if !wait_until_ready(&mut second_child, second_port).await {
+        let _ = second_child.kill().await;
+        let output = second_child
+            .wait_with_output()
+            .await
+            .expect("sortie du serveur impossible");
+        panic!("le serveur n'a pas démarré : {}", combined_output(&output));
+    }
+
+    assert_eq!(
+        role_query().await,
+        "user",
+        "le démarrage ne doit pas persister le rôle admin de ADMIN_EMAILS"
+    );
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("client HTTP de test impossible");
+    let body = serde_json::json!({
+        "email": email,
+        "password": password,
+    })
+    .to_string();
+    let response = client
+        .post(format!(
+            "http://127.0.0.1:{second_port}{}",
+            login_endpoint_path()
+        ))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(
+            reqwest::header::ORIGIN,
+            format!("http://127.0.0.1:{second_port}"),
+        )
+        .body(body)
+        .send()
+        .await
+        .expect("requête HTTP vers le serveur impossible");
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let session_cookie = response
+        .headers()
+        .get(reqwest::header::SET_COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .map(str::to_string)
+        .expect("la connexion doit ouvrir une session");
+
+    assert_eq!(
+        role_query().await,
+        "user",
+        "la connexion ne doit pas persister le rôle admin de ADMIN_EMAILS"
+    );
+
+    // Tant que l'email est listé, la session existante a bien le rôle admin effectif.
+    let access_response = client
+        .post(format!(
+            "http://127.0.0.1:{second_port}{}",
+            get_access_endpoint_path()
+        ))
+        .header(
+            reqwest::header::ORIGIN,
+            format!("http://127.0.0.1:{second_port}"),
+        )
+        .header(reqwest::header::COOKIE, &session_cookie)
+        .send()
+        .await
+        .expect("requête HTTP vers le serveur impossible");
+    assert_eq!(access_response.status(), reqwest::StatusCode::OK);
+    let access_body = access_response
+        .text()
+        .await
+        .expect("corps de réponse HTTP illisible");
+    assert!(
+        access_body.contains("\"is_admin\":true"),
+        "accès admin effectif attendu via ADMIN_EMAILS : {access_body}"
+    );
+
+    let moderation_path = moderation_list_users_endpoint_path();
+    let moderation_body = serde_json::json!({
+        "search": "",
+        "status": null,
+        "page": 0,
+    })
+    .to_string();
+    let moderation_response = client
+        .post(format!("http://127.0.0.1:{second_port}{moderation_path}"))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(
+            reqwest::header::ORIGIN,
+            format!("http://127.0.0.1:{second_port}"),
+        )
+        .header(reqwest::header::COOKIE, &session_cookie)
+        .body(moderation_body.clone())
+        .send()
+        .await
+        .expect("requête HTTP vers le serveur impossible");
+    assert_eq!(
+        moderation_response.status(),
+        reqwest::StatusCode::OK,
+        "un admin via ADMIN_EMAILS doit accéder à la modération"
+    );
+
+    let _ = second_child.kill().await;
+    let output = second_child
+        .wait_with_output()
+        .await
+        .expect("sortie du serveur impossible");
+    let text = combined_output(&output);
+    assert!(
+        !text.contains("panicked at"),
+        "le serveur ne doit pas paniquer : {text}"
+    );
+
+    // Troisième démarrage sans ADMIN_EMAILS : la même session perd l'accès admin.
+    let third_port = free_loopback_port();
+    let mut third_command = server_command(temp.path(), third_port);
+    third_command.env("DATABASE_URL", &ephemeral.url).env(
+        "DIOXUS_PUBLIC_PATH",
+        concat!(env!("CARGO_MANIFEST_DIR"), "/public"),
+    );
+    let mut third_child = third_command
+        .spawn()
+        .expect("lancement du serveur impossible");
+    if !wait_until_ready(&mut third_child, third_port).await {
+        let _ = third_child.kill().await;
+        let output = third_child
+            .wait_with_output()
+            .await
+            .expect("sortie du serveur impossible");
+        panic!("le serveur n'a pas démarré : {}", combined_output(&output));
+    }
+
+    let access_response = client
+        .post(format!(
+            "http://127.0.0.1:{third_port}{}",
+            get_access_endpoint_path()
+        ))
+        .header(
+            reqwest::header::ORIGIN,
+            format!("http://127.0.0.1:{third_port}"),
+        )
+        .header(reqwest::header::COOKIE, &session_cookie)
+        .send()
+        .await
+        .expect("requête HTTP vers le serveur impossible");
+    assert_eq!(access_response.status(), reqwest::StatusCode::OK);
+    let access_body = access_response
+        .text()
+        .await
+        .expect("corps de réponse HTTP illisible");
+    assert!(
+        access_body.contains("\"is_admin\":false"),
+        "l'accès admin doit être révoqué après retrait de ADMIN_EMAILS : {access_body}"
+    );
+
+    let moderation_response = client
+        .post(format!("http://127.0.0.1:{third_port}{moderation_path}"))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(
+            reqwest::header::ORIGIN,
+            format!("http://127.0.0.1:{third_port}"),
+        )
+        .header(reqwest::header::COOKIE, &session_cookie)
+        .body(moderation_body)
+        .send()
+        .await
+        .expect("requête HTTP vers le serveur impossible");
+    assert_eq!(
+        moderation_response.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "la session existante ne doit plus accéder à la modération après redémarrage"
+    );
+
+    assert_eq!(
+        role_query().await,
+        "user",
+        "le redémarrage sans ADMIN_EMAILS ne doit pas modifier users.role"
+    );
+
+    let _ = db.close().await;
+    let _ = third_child.kill().await;
+    let output = third_child
+        .wait_with_output()
+        .await
+        .expect("sortie du serveur impossible");
+    let text = combined_output(&output);
+    assert!(
+        !text.contains("panicked at"),
+        "le serveur ne doit pas paniquer : {text}"
+    );
+
+    ephemeral
+        .cleanup()
+        .await
+        .expect("nettoyage de la base de test impossible");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

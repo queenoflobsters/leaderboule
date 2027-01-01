@@ -1,10 +1,11 @@
 //! Chargement et validation de la configuration serveur.
 
-use std::{fmt, sync::OnceLock};
+use std::{collections::HashSet, fmt, sync::OnceLock};
 
 const DATABASE_URL_ENV: &str = "DATABASE_URL";
 const PUBLIC_ORIGIN_ENV: &str = "PUBLIC_ORIGIN";
 const APP_PORT_ENV: &str = "APP_PORT";
+const ADMIN_EMAILS_ENV: &str = "ADMIN_EMAILS";
 const HELLOASSO_CLIENT_ID_ENV: &str = "HELLOASSO_CLIENT_ID";
 const HELLOASSO_CLIENT_SECRET_ENV: &str = "HELLOASSO_CLIENT_SECRET";
 const HELLOASSO_SLUG_ENV: &str = "HELLOASSO_SLUG";
@@ -189,6 +190,82 @@ pub(crate) fn parse_origin(raw: &str) -> Result<Origin, ConfigError> {
     })
 }
 
+/// Emails administrateurs définis par `ADMIN_EMAILS`.
+///
+/// Lus une seule fois au démarrage : toute modification de la variable prend
+/// effet au prochain redémarrage du serveur. Les emails sont normalisés
+/// (espaces retirés, minuscules) et dédupliqués. Les entrées vides (virgules
+/// consécutives ou finale) sont ignorées.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct AdminEmailsConfig {
+    emails: HashSet<String>,
+}
+
+impl fmt::Debug for AdminEmailsConfig {
+    // Ne jamais exposer les adresses email dans les journaux.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AdminEmailsConfig")
+            .field("count", &self.emails.len())
+            .finish()
+    }
+}
+
+impl AdminEmailsConfig {
+    /// Parse une liste d'emails séparés par des virgules.
+    pub fn parse(raw: &str) -> Result<Self, ConfigError> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return Ok(Self::default());
+        }
+
+        let mut emails = HashSet::new();
+        for entry in raw.split(',') {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let normalized = entry.to_lowercase();
+            if !is_valid_admin_email(&normalized) {
+                return Err(ConfigError::InvalidAdminEmails);
+            }
+            emails.insert(normalized);
+        }
+
+        Ok(Self { emails })
+    }
+
+    /// Vrai si l'email appartient à la liste (comparaison insensible à la casse).
+    pub fn is_admin_email(&self, email: &str) -> bool {
+        let normalized = email.trim().to_lowercase();
+        self.emails.contains(&normalized)
+    }
+}
+
+fn is_valid_admin_email(email: &str) -> bool {
+    if email
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return false;
+    }
+    let Some((local, domain)) = email.split_once('@') else {
+        return false;
+    };
+    if local.is_empty() || domain.is_empty() || domain.contains('@') {
+        return false;
+    }
+    let valid_local = local.chars().all(|character| {
+        character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '+' | '-')
+    }) && !local.starts_with('.')
+        && !local.ends_with('.')
+        && !local.contains("..");
+    valid_local
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && !domain.contains("..")
+}
+
 /// Erreur de configuration bloquante pour le démarrage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigError {
@@ -197,6 +274,7 @@ pub enum ConfigError {
     MissingPublicOrigin,
     MissingPublicOriginForDevPort,
     InvalidPublicOrigin,
+    InvalidAdminEmails,
     NotInitialized,
 }
 
@@ -220,6 +298,10 @@ impl fmt::Display for ConfigError {
                 f,
                 "PUBLIC_ORIGIN doit contenir une ou plusieurs origines http(s)://hôte[:port] valides séparées par des virgules"
             ),
+            ConfigError::InvalidAdminEmails => write!(
+                f,
+                "ADMIN_EMAILS doit contenir une liste d'adresses email valides séparées par des virgules"
+            ),
             ConfigError::NotInitialized => write!(f, "configuration serveur non initialisée"),
         }
     }
@@ -232,6 +314,7 @@ impl std::error::Error for ConfigError {}
 pub struct Config {
     pub database_url: String,
     pub public_origins: OriginConfig,
+    pub admin_emails: AdminEmailsConfig,
     pub helloasso: Option<HelloassoConfig>,
     /// Avertissement sans secret si la configuration Helloasso est incomplète.
     pub helloasso_warning: Option<String>,
@@ -342,6 +425,13 @@ fn resolve_public_origins(
     OriginConfig::parse("http://localhost:8080")
 }
 
+fn resolve_admin_emails(
+    get_env: &impl Fn(&str) -> Option<String>,
+) -> Result<AdminEmailsConfig, ConfigError> {
+    let raw = read_env_value(get_env, ADMIN_EMAILS_ENV).unwrap_or_default();
+    AdminEmailsConfig::parse(&raw)
+}
+
 /// Construit la configuration à partir d'un fournisseur de variables
 /// (pur, sans lecture d'environnement globale : pratique pour les tests).
 pub fn load(get_env: impl Fn(&str) -> Option<String>) -> Result<Config, ConfigError> {
@@ -355,6 +445,7 @@ pub fn load_with_debug_flag(
 ) -> Result<Config, ConfigError> {
     let database_url = parse_database_url(get_env(DATABASE_URL_ENV).as_deref())?;
     let public_origins = resolve_public_origins(&get_env, is_debug_build)?;
+    let admin_emails = resolve_admin_emails(&get_env)?;
 
     let (helloasso, helloasso_warning) = match parse_helloasso_config(&get_env) {
         Ok(helloasso) => (Some(helloasso), None),
@@ -369,6 +460,7 @@ pub fn load_with_debug_flag(
     Ok(Config {
         database_url,
         public_origins,
+        admin_emails,
         helloasso,
         helloasso_warning,
     })
@@ -399,6 +491,11 @@ pub fn database_url() -> Result<&'static str, ConfigError> {
 /// Origines autorisées pour les requêtes mutantes `/api/*`.
 pub fn public_origins() -> Option<&'static OriginConfig> {
     get().map(|config| &config.public_origins)
+}
+
+/// Emails administrateurs définis au démarrage via `ADMIN_EMAILS`.
+pub fn admin_emails() -> Option<&'static AdminEmailsConfig> {
+    get().map(|config| &config.admin_emails)
 }
 
 /// Configuration Helloasso, si les quatre variables sont présentes.
@@ -686,5 +783,118 @@ mod tests {
                 "origine invalide acceptée : {raw}"
             );
         }
+    }
+
+    #[test]
+    fn admin_emails_parse_trims_lowercases_and_deduplicates() {
+        let config = AdminEmailsConfig::parse(
+            " Admin@Example.com , admin@example.com , SECOND@Example.org ",
+        )
+        .expect("liste ADMIN_EMAILS valide");
+
+        assert_eq!(config.emails.len(), 2);
+        assert!(config.emails.contains("admin@example.com"));
+        assert!(config.emails.contains("second@example.org"));
+        assert!(config.is_admin_email("ADMIN@example.com"));
+        assert!(config.is_admin_email(" admin@EXAMPLE.com "));
+        assert!(!config.is_admin_email("other@example.com"));
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("admin@example.com"));
+        assert!(!debug.contains("second@example.org"));
+    }
+
+    #[test]
+    fn admin_emails_accept_empty_value_and_skip_empty_entries() {
+        assert_eq!(
+            AdminEmailsConfig::parse("   ").expect("valeur vide valide"),
+            AdminEmailsConfig::default()
+        );
+        assert!(AdminEmailsConfig::parse("").is_ok());
+        assert_eq!(
+            AdminEmailsConfig::parse(",,").expect("entrées vides ignorées"),
+            AdminEmailsConfig::default()
+        );
+
+        for (raw, expected) in [
+            ("admin@example.com,", vec!["admin@example.com"]),
+            (
+                "admin@example.com,,other@example.com",
+                vec!["admin@example.com", "other@example.com"],
+            ),
+        ] {
+            let config = AdminEmailsConfig::parse(raw).expect("entrées vides ignorées");
+            assert_eq!(config.emails.len(), expected.len());
+            for email in expected {
+                assert!(config.is_admin_email(email));
+            }
+        }
+    }
+
+    #[test]
+    fn admin_emails_fail_on_invalid_entries() {
+        for raw in [
+            "pas-un-email",
+            "admin@example",
+            "admin@",
+            "@example.com",
+            "admin@@example.com",
+            "admin @example.com",
+            "\"admin@example.com\"",
+            ".admin@example.com",
+            "admin.@example.com",
+            "a..b@example.com",
+            "admin!#@example.com",
+            "admin@example..com",
+            "admin@.example.com",
+            "admin@example.com.",
+        ] {
+            assert_eq!(
+                AdminEmailsConfig::parse(raw).err(),
+                Some(ConfigError::InvalidAdminEmails),
+                "ADMIN_EMAILS invalide accepté : {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn load_includes_admin_emails_and_defaults_to_empty() {
+        let env = env_of(&[
+            (
+                DATABASE_URL_ENV,
+                "postgres://leaderboule:leaderboule@127.0.0.1:5432/leaderboule",
+            ),
+            (PUBLIC_ORIGIN_ENV, "http://localhost:8080"),
+            (ADMIN_EMAILS_ENV, "Admin@Example.com,ops@example.org"),
+        ]);
+        let config = load(env_getter(&env)).expect("config avec ADMIN_EMAILS");
+        assert!(config.admin_emails.is_admin_email("admin@example.com"));
+        assert!(config.admin_emails.is_admin_email("ops@example.org"));
+        assert_eq!(config.admin_emails.emails.len(), 2);
+
+        let env = env_of(&[
+            (
+                DATABASE_URL_ENV,
+                "postgres://leaderboule:leaderboule@127.0.0.1:5432/leaderboule",
+            ),
+            (PUBLIC_ORIGIN_ENV, "http://localhost:8080"),
+        ]);
+        let config = load(env_getter(&env)).expect("config sans ADMIN_EMAILS");
+        assert_eq!(config.admin_emails, AdminEmailsConfig::default());
+    }
+
+    #[test]
+    fn load_rejects_invalid_admin_emails_without_leaking_values() {
+        let env = env_of(&[
+            (
+                DATABASE_URL_ENV,
+                "postgres://leaderboule:leaderboule@127.0.0.1:5432/leaderboule",
+            ),
+            (PUBLIC_ORIGIN_ENV, "http://localhost:8080"),
+            (ADMIN_EMAILS_ENV, "valeur-invalide"),
+        ]);
+        let error = load(env_getter(&env)).err().expect("erreur attendue");
+        assert_eq!(error, ConfigError::InvalidAdminEmails);
+        assert!(error.to_string().contains(ADMIN_EMAILS_ENV));
+        assert!(!error.to_string().contains("valeur-invalide"));
     }
 }

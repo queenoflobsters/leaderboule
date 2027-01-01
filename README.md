@@ -21,7 +21,7 @@ HELLOASSO_CLIENT_ID="..."
 HELLOASSO_CLIENT_SECRET="..."
 HELLOASSO_SLUG="petanqu-insa-club"
 HELLOASSO_FORM_SLUG="<slug-du-formulaire-adhesion>"
-# Emails séparés par des virgules, toujours administrateurs
+# Emails séparés par des virgules, override admin runtime lu au démarrage
 ADMIN_EMAILS="admin1@example.com,admin2@example.com"
 # Origine publique autorisée sur les requêtes mutantes /api/* (obligatoire en production,
 # en debug : http://localhost:8080 par défaut si absent)
@@ -39,10 +39,26 @@ moindre requête. Les variables Helloasso sont optionnelles au démarrage : si
 elles manquent, un avertissement est journalisé et la connexion d'un email
 inconnu échoue proprement (503) sans faire planter le serveur.
 
-Les emails listés dans `ADMIN_EMAILS` sont forcés au rôle `admin` : ils ne
-peuvent pas être rétrogradés depuis l'interface, même par un autre
-administrateur. En développement, relancez le serveur après modification de
-cette variable.
+`ADMIN_EMAILS` est un override d'administration à l'exécution : la liste est
+lue, validée et normalisée une seule fois au démarrage du serveur (un
+redémarrage est nécessaire pour prendre en compte une modification). Le rôle
+effectif vaut `users.role = 'admin'` **ou** appartenance à `ADMIN_EMAILS`, sans
+jamais recopier la liste dans `users.role` au démarrage, à la connexion ou à la
+création d'un compte. Retirer un email de la variable révoque donc l'override
+aux requêtes suivantes sans écriture en base : un compte qui n'était admin que
+par la variable redevient un utilisateur ordinaire, tandis qu'un compte avec
+`role = 'admin'` persisté (promotion manuelle ou ancienne synchronisation)
+reste administrateur jusqu'à sa rétrogradation explicite. Tant qu'un email est
+listé, l'interface et le serveur refusent sa rétrogradation et sa sanction ;
+une fois retiré, cette protection disparaît et les règles ordinaires
+s'appliquent (y compris rétrogradation puis sanction d'un admin persisté).
+Une entrée malformée bloque le démarrage (code de sortie non nul) sans
+journaliser la valeur brute ; les entrées vides (virgules consécutives ou
+finale) sont ignorées. Conservez au moins un administrateur persisté
+(`users.role = 'admin'`) avant de retirer les emails de `ADMIN_EMAILS` : un
+admin uniquement issu de la variable peut rétrograder le dernier admin
+persisté, ce qui exigerait une récupération manuelle en base après
+redémarrage.
 
 ### Sécurité et exploitation
 
@@ -167,7 +183,7 @@ DATABASE_URL="postgres://leaderboule:leaderboule@127.0.0.1:5433/leaderboule" dx 
   - [x] Gestion des équipes de 1 à 6 joueurs et de l'hétérogénéité
   - [x] Placement dynamique des nouveaux joueurs
 - [x] Modération et administration
-  - [x] Rôles `user` / `admin` (admins `.env` toujours admins)
+  - [x] Rôles `user` / `admin` (override runtime via `ADMIN_EMAILS`, jamais persisté)
   - [x] Recherche et inspection des comptes
   - [x] Édition de l'Elo et des compteurs avec validation
   - [x] Changement forcé / assainissement du nom d'utilisateur

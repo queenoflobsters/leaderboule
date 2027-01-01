@@ -177,14 +177,6 @@ pub mod session {
             }
         };
 
-        let user = match access::ensure_env_admin_role(user).await {
-            Ok(user) => user,
-            Err(_) => {
-                warn!("AUTH : erreur lors de la vérification du rôle administrateur");
-                return None;
-            }
-        };
-
         let active_user = match access::refresh_sanction_state(user).await {
             Ok(user) => user,
             Err(_) => {
@@ -667,6 +659,18 @@ pub mod account {
 
     /// Crée le `UserRecord` grâce aux données de Helloasso.
     async fn create_user_record_in_db(payer: helloasso::PayerInfo) -> Result<Uuid, ServerFnError> {
+        let db = db::get().await?;
+        create_user_record_in_db_with_conn(db, payer).await
+    }
+
+    /// Variante explicite de `create_user_record_in_db`.
+    ///
+    /// Le rôle persisté est toujours `User` : l'override `ADMIN_EMAILS` est
+    /// appliqué à la lecture, jamais recopié en base à la création du compte.
+    pub(crate) async fn create_user_record_in_db_with_conn(
+        conn: &impl ConnectionTrait,
+        payer: helloasso::PayerInfo,
+    ) -> Result<Uuid, ServerFnError> {
         let email = payer
             .email
             .ok_or_else(|| ServerFnError::new("Empty E-Mail field in helloasso answer"))?;
@@ -683,11 +687,6 @@ pub mod account {
         );
 
         let user_id = Uuid::now_v7();
-        let role = if access::is_env_admin(&email) {
-            UserRole::Admin
-        } else {
-            UserRole::User
-        };
         user::ActiveModel {
             id: Set(user_id),
             email: Set(email),
@@ -696,7 +695,7 @@ pub mod account {
             elo: Set(elo::DEFAULT_ELO as i64),
             games_played: Set(0),
             games_won: Set(0),
-            role: Set(role),
+            role: Set(UserRole::User),
             status: Set(UserStatus::Active),
             suspended_until: Set(None),
             status_reason: Set(None),
@@ -704,7 +703,7 @@ pub mod account {
             moderated_by: Set(None),
             ..Default::default()
         }
-        .insert(db::get().await?)
+        .insert(conn)
         .await
         .map_err(db::db_err)?;
 
@@ -1372,8 +1371,10 @@ mod tests {
     use crate::{
         api::types::{UserRole, UserStatus},
         server::{
-            config::OriginConfig,
+            access,
+            config::{AdminEmailsConfig, OriginConfig},
             entities::{activity_log, session as session_entity, user, user_cred},
+            helloasso::PayerInfo,
             moderation::reset_password_with_db,
             test_support::TestDatabase,
         },
@@ -2918,6 +2919,37 @@ mod tests {
             outcome,
             Err(CompletePasswordChangeError::InvalidTemporaryPassword)
         );
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn new_user_creation_persists_user_role_even_for_env_admin_email() {
+        let Some(database) = setup_database().await else {
+            return;
+        };
+        let listed = AdminEmailsConfig::parse("new-env-admin@example.com")
+            .expect("liste ADMIN_EMAILS valide");
+
+        let user_id = account::create_user_record_in_db_with_conn(
+            &database.connection,
+            PayerInfo {
+                first_name: Some("Admin".to_string()),
+                last_name: Some("Env".to_string()),
+                email: Some("NEW-ENV-ADMIN@example.com".to_string()),
+            },
+        )
+        .await
+        .expect("création utilisateur impossible");
+
+        let created = user::Entity::find_by_id(user_id)
+            .one(&database.connection)
+            .await
+            .expect("lecture utilisateur impossible")
+            .expect("utilisateur introuvable");
+        assert_eq!(created.role, UserRole::User);
+        assert!(access::is_admin_with_env_admins(&created, Some(&listed)));
+        assert!(access::is_env_admin_with(Some(&listed), &created.email));
 
         database.cleanup().await;
     }
