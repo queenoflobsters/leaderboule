@@ -467,7 +467,7 @@ pub(super) fn StatsEditor(user: ModerationUserSummary, refresh: Signal<u64>) -> 
                 }
             }
             p { class: "moderation-derived",
-                "Défaites calculées : {derived_lost} · Ratio : {derived_ratio:.1}%"
+                "Défaites calculées : {derived_lost} · Ratio de victoires : {derived_ratio:.1}%"
             }
             Feedback { message: feedback() }
             button {
@@ -537,9 +537,13 @@ pub(super) fn UsernameEditor(user: ModerationUserSummary, refresh: Signal<u64>) 
     rsx! {
         section { class: "moderation-panel",
             h2 { "Nom d'utilisateur" }
-            label { class: "moderation-field",
+            div { class: "moderation-field",
                 span { "Nom actuel : {current_username}" }
+                label { class: "moderation-label", r#for: "moderation-new-username",
+                    "Nouveau nom d'utilisateur"
+                }
                 input {
+                    id: "moderation-new-username",
                     class: "important-input",
                     r#type: "text",
                     maxlength: "32",

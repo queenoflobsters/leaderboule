@@ -20,14 +20,13 @@ pub fn NewGame() -> Element {
     let left_score = use_signal(|| 13_u64);
     let right_score = use_signal(|| 0_u64);
     let (left_title, right_title) = if left_score() >= right_score() {
-        ("Équipe Gagnante", "Équipe Perdante")
+        ("Équipe gagnante", "Équipe perdante")
     } else {
-        ("Équipe Perdante", "Équipe Gagnante")
+        ("Équipe perdante", "Équipe gagnante")
     };
     let left_team_members = use_signal(Vec::new);
     let right_team_members = use_signal(Vec::new);
     let mut error_msg = use_signal(|| Option::<FeedbackMessage>::None);
-    let mut submit_button_msg = use_signal(|| "Valider".to_string());
     let mut submit_loading = use_signal(|| false);
 
     let submit_game = move |_| {
@@ -45,23 +44,21 @@ pub fn NewGame() -> Element {
             return;
         }
         submit_loading.set(true);
-        submit_button_msg.set("Chargement...".to_string());
         spawn(async move {
             match db::global::register_game(game).await {
                 Ok(()) => {
-                    submit_button_msg.set("Partie enregistrée !".to_string());
+                    submit_loading.set(false);
                     nav.push(Route::History);
                 }
                 Err(error) if error.requires_login() => {
-                    submit_button_msg.set("Valider".to_string());
+                    submit_loading.set(false);
                     nav.replace(Route::Login);
                 }
                 Err(error) => {
-                    submit_button_msg.set("Valider".to_string());
                     error_msg.set(Some(error.into()));
+                    submit_loading.set(false);
                 }
             }
-            submit_loading.set(false)
         });
     };
 
@@ -86,7 +83,7 @@ pub fn NewGame() -> Element {
                 class: "validate-button",
                 disabled: submit_loading(),
                 onclick: submit_game,
-                {submit_button_msg()}
+                {if submit_loading() { "Chargement..." } else { "Valider" }}
             }
         }
     }

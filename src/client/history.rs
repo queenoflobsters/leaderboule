@@ -56,20 +56,20 @@ fn GameList(current_page: ReadSignal<u64>, on_page_change: EventHandler<u64>) ->
             if page.items.is_empty() {
                 Feedback { message: Some(FeedbackMessage::info("Aucune partie jouée")) }
             } else {
-                for game in &page.items {{
+                for (index, game) in page.items.into_iter().enumerate() {{
                     let winning_players = game
                         .won_players
-                        .iter()
-                        .map(|player| GameCardPlayer::new(player.username.clone(), player.elo_change))
+                        .into_iter()
+                        .map(|player| GameCardPlayer::new(player.username, player.elo_change))
                         .collect::<Vec<_>>();
                     let losing_players = game
                         .lost_players
-                        .iter()
-                        .map(|player| GameCardPlayer::new(player.username.clone(), player.elo_change))
+                        .into_iter()
+                        .map(|player| GameCardPlayer::new(player.username, player.elo_change))
                         .collect::<Vec<_>>();
                     rsx! {
                         GameCard {
-                            key: "{game.played_at}",
+                            key: "{game.played_at}-{index}",
                             won_score: game.won_score,
                             lost_score: game.lost_score,
                             played_at: game.played_at,

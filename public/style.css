@@ -2,7 +2,30 @@
    Utilise la même palette et le même mécanisme de thème que l'application
    (`color-scheme` + `light-dark()` + attribut `data-theme` sur `<html>`). */
 
-@import url("https://fonts.googleapis.com/css2?family=Ubuntu:wght@400;500;700&display=swap");
+/* Police Ubuntu auto-hébergée (sous-ensemble latin, licence Ubuntu Font Licence 1.0). */
+@font-face {
+  font-family: "Ubuntu";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("/fonts/ubuntu-400.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "Ubuntu";
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url("/fonts/ubuntu-500.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "Ubuntu";
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url("/fonts/ubuntu-700.woff2") format("woff2");
+}
 
 :root,
 :root[data-theme="system"] {
@@ -20,7 +43,6 @@
 :root {
   --landing-primary: #a22f10;
   --landing-primary-hover: light-dark(#8a250c, #b83b1b);
-  --landing-secondary: #ffe7c1;
   --landing-bg: light-dark(#fff6e7, #1a1a1c);
   --landing-glow: light-dark(#ffe7c1, #2b2b30);
   --landing-title: light-dark(#a22f10, #f2f2f4);

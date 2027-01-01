@@ -90,22 +90,25 @@ fn AccountContent() -> Element {
     });
 
     match profile() {
-        Some(Ok(profile)) => rsx! {
-            div { class: "account-container route-container",
-                AccountTitle { username: &profile.username, member_since: profile.member_since }
-                ProfileStats { profile: profile.clone() }
-                ThemeSwitcher {}
+        Some(Ok(profile)) => {
+            let email = profile.email.clone();
+            rsx! {
+                div { class: "account-container route-container",
+                    AccountTitle { username: &profile.username, member_since: profile.member_since }
+                    ProfileStats { profile }
+                    ThemeSwitcher {}
 
-                if !error_msg().is_empty() {
-                    Feedback { message: Some(FeedbackMessage::error(error_msg())) }
-                }
-                if let Some(error) = access.refresh_error() {
-                    Feedback { message: Some(error.into()) }
-                }
+                    if !error_msg().is_empty() {
+                        Feedback { message: Some(FeedbackMessage::error(error_msg())) }
+                    }
+                    if let Some(error) = access.refresh_error() {
+                        Feedback { message: Some(error.into()) }
+                    }
 
-                Management { error_msg, email: profile.email.clone(), refresh }
+                    Management { error_msg, email, refresh }
+                }
             }
-        },
+        }
         Some(Err(error)) => {
             let requires_login = error.requires_login();
             let message = if requires_login {
@@ -240,7 +243,7 @@ fn ThemeSwitcher() -> Element {
             div { class: "theme-settings-header",
                 h2 { class: "theme-settings-title", id: "theme-settings-title", "Apparence" }
                 p { class: "theme-settings-description",
-                    "Clair, sombre, ou automatique selon les réglages de ton appareil."
+                    "Clair, sombre ou automatique selon les réglages de votre appareil."
                 }
             }
             div { class: "theme-switch", role: "group", aria_label: "Thème de l'interface",
@@ -269,7 +272,7 @@ fn Management(error_msg: Signal<String>, email: String, refresh: Signal<u64>) ->
     rsx! {
         div { class: "profile-container management-container",
             div { class: "email-row",
-                span { class: "email-label", "e-mail" }
+                span { class: "email-label", "Adresse e-mail" }
                 span { class: "email", "{email}"}
             }
             DisconnectButton { error_msg }
@@ -282,21 +285,21 @@ fn Management(error_msg: Signal<String>, email: String, refresh: Signal<u64>) ->
 #[component]
 fn DisconnectButton(error_msg: Signal<String>) -> Element {
     let nav = use_navigator();
-    let mut logout_button_message = use_signal(|| "Déconnexion");
+    let mut logout_button_message = use_signal(|| "Se déconnecter");
     let mut logout_button_loading = use_signal(|| false);
     let logout_fn = move |_evt| {
         if *logout_button_loading.peek() {
             return;
         }
         error_msg.set(String::new());
-        logout_button_message.set("Chargement...");
+        logout_button_message.set("Déconnexion...");
         logout_button_loading.set(true);
         spawn(async move {
             match auth::logout().await {
                 Ok(()) => _ = nav.push(Route::Login),
                 Err(e) => {
                     error_msg.set(e.to_string());
-                    logout_button_message.set("Déconnexion");
+                    logout_button_message.set("Se déconnecter");
                     logout_button_loading.set(false)
                 }
             }

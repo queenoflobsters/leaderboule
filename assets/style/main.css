@@ -14,7 +14,30 @@
    restent ainsi cohérents, et il n'y a plus qu'un seul CSS à charger.
    ========================================================================== */
 
-@import url("https://fonts.googleapis.com/css2?family=Ubuntu:ital,wght@0,300;0,400;0,500;0,700;1,300;1,400;1,500;1,700&display=swap");
+/* Police Ubuntu auto-hébergée (sous-ensemble latin, licence Ubuntu Font Licence 1.0). */
+@font-face {
+  font-family: "Ubuntu";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("/fonts/ubuntu-400.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "Ubuntu";
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url("/fonts/ubuntu-500.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "Ubuntu";
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url("/fonts/ubuntu-700.woff2") format("woff2");
+}
 
 /* 1. Design tokens ------------------------------------------------------- */
 
@@ -56,7 +79,6 @@
   --color-bg-glow: light-dark(#ffe7c1, #2b2b30);
   --color-surface: light-dark(#ffedd0, #2c2c30);
   --color-surface-hover: light-dark(#ffe7c1, #37373c);
-  --color-surface-strong: light-dark(#fbe0ba, #424248);
   --color-border: light-dark(#e5be92, #3d3d44);
   --color-border-strong: light-dark(#c98e5a, #5e5e68);
 
@@ -93,7 +115,6 @@
   --font-sans: Ubuntu, "Segoe UI", Tahoma, Geneva, Verdana, sans-serif;
   --text-xs: 0.8rem;
   --text-sm: 0.9rem;
-  --text-base: 1rem;
   --text-md: 1.1rem;
   --text-lg: 1.25rem;
   --text-xl: 1.5rem;
@@ -107,7 +128,6 @@
   --space-4: 1rem;
   --space-5: 1.5rem;
   --space-6: 2rem;
-  --space-7: 3rem;
 
   /* Rayons et profondeurs */
   --radius-xs: 0.25rem;
@@ -120,10 +140,14 @@
   --shadow-lg: 0 20px 60px light-dark(rgb(80 32 10 / 18%), rgb(0 0 0 / 60%));
 
   /* Mise en page */
-  --score-input-height: 2.75rem;
+  --control-size: 2.75rem;
+  --button-padding: 0.65rem 1rem;
+  --field-padding: 0.7rem 0.85rem;
+  --score-input-height: var(--control-size);
   --header-height: 4rem;
   --sidebar-width: 18rem;
   --content-width: 30rem;
+  --safe-area-top: env(safe-area-inset-top, 0px);
   --transition-fast: 140ms ease;
   --transition-base: 220ms ease;
   --z-header: 100;
@@ -202,7 +226,7 @@ button {
   align-items: center;
   justify-content: center;
   gap: var(--space-2);
-  padding: 0.65rem 1rem;
+  padding: var(--button-padding);
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
   background-color: var(--color-surface);
@@ -235,7 +259,7 @@ button:disabled {
 
 input {
   width: 100%;
-  padding: 0.7rem 0.85rem;
+  padding: var(--field-padding);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-sm);
   background-color: var(--color-surface);
@@ -279,7 +303,7 @@ input:focus {
 .main-content {
   min-height: 100dvh;
   padding:
-    calc(var(--header-height) + var(--space-5))
+    calc(var(--header-height) + var(--space-5) + var(--safe-area-top))
     var(--space-4)
     var(--space-6);
   transition: margin-left var(--transition-base);
@@ -294,8 +318,8 @@ input:focus {
   display: flex;
   align-items: center;
   gap: var(--space-3);
-  height: var(--header-height);
-  padding: 0 var(--space-4);
+  height: calc(var(--header-height) + var(--safe-area-top));
+  padding: var(--safe-area-top) var(--space-4) 0;
   border-bottom: 1px solid var(--color-border);
   background-color: var(--color-bg);
   background-color: color-mix(in srgb, var(--color-bg) 88%, transparent);
@@ -313,8 +337,8 @@ input:focus {
 
 .hamburger {
   flex: none;
-  width: 2.75rem;
-  height: 2.75rem;
+  width: var(--control-size);
+  height: var(--control-size);
   padding: 0;
   border-color: transparent;
   background-color: transparent;
@@ -341,7 +365,7 @@ input:focus {
 
 .sidebar {
   position: fixed;
-  top: var(--header-height);
+  top: calc(var(--header-height) + var(--safe-area-top));
   bottom: 0;
   left: 0;
   z-index: var(--z-sidebar);
@@ -361,7 +385,7 @@ input:focus {
 
 .sidebar-backdrop {
   position: fixed;
-  inset: var(--header-height) 0 0;
+  inset: calc(var(--header-height) + var(--safe-area-top)) 0 0;
   z-index: calc(var(--z-sidebar) - 1);
   background-color: light-dark(rgb(46 21 12 / 35%), rgb(0 0 0 / 55%));
 }
@@ -694,8 +718,8 @@ input:focus {
 
 .search-input-clear {
   flex: none;
-  width: 2.75rem;
-  height: 2.75rem;
+  width: var(--control-size);
+  height: var(--control-size);
   padding: 0;
 }
 
@@ -1184,7 +1208,7 @@ a.important-button {
   align-items: center;
   justify-content: center;
   gap: var(--space-2);
-  padding: 0.65rem 1rem;
+  padding: var(--button-padding);
   border: 1px solid var(--color-primary);
   border-radius: var(--radius-sm);
   font-weight: 700;
@@ -1242,7 +1266,10 @@ a.important-button:active {
 .login-outer-container {
   --content-width: 32rem;
   min-height: 100dvh;
-  padding: var(--space-6) var(--space-4);
+  padding:
+    calc(var(--space-6) + var(--safe-area-top))
+    var(--space-4)
+    var(--space-6);
   justify-content: center;
 }
 
@@ -1557,8 +1584,8 @@ a.important-button:active {
 }
 
 .page-switcher-button {
-  min-width: 2.75rem;
-  height: 2.75rem;
+  min-width: var(--control-size);
+  height: var(--control-size);
   padding: 0 var(--space-2);
   font-size: var(--text-md);
 }
@@ -1940,7 +1967,7 @@ a.important-button:active {
 .moderation-textarea,
 .moderation-select {
   width: 100%;
-  padding: 0.7rem 0.85rem;
+  padding: var(--field-padding);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-sm);
   background-color: var(--color-surface);
@@ -2125,26 +2152,6 @@ a.important-button:active {
   }
 }
 
-@media (max-width: 30rem) {
-  .moderation-user-row,
-  .moderation-form-grid {
-    grid-template-columns: 1fr;
-  }
-
-  .moderation-user-stats {
-    justify-content: start;
-    text-align: left;
-  }
-
-  .stat-tile-stacked {
-    text-align: left;
-  }
-
-  .moderation-detail-stats {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
 /* 6. Utilitaires --------------------------------------------------------- */
 
 .icon {
@@ -2157,12 +2164,9 @@ a.important-button:active {
   filter: drop-shadow(0 0 0.35rem var(--color-glow));
 }
 
-.abnormal-state-message {
-  display: flex;
-  justify-content: center;
+.logout-container {
+  align-items: center;
   padding: var(--space-6) var(--space-4);
-  color: var(--color-text-muted);
-  font-size: var(--text-md);
   text-align: center;
 }
 
@@ -2222,6 +2226,24 @@ a.important-button:active {
 }
 
 @media (max-width: 30rem) {
+  .moderation-user-row,
+  .moderation-form-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .moderation-user-stats {
+    justify-content: start;
+    text-align: left;
+  }
+
+  .stat-tile-stacked {
+    text-align: left;
+  }
+
+  .moderation-detail-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
   .login-inner-container {
     padding: var(--space-4);
   }

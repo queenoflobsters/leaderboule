@@ -69,7 +69,7 @@ RUN dx bundle --web --release && \
     mkdir -p /app/dist && \
     cp -a /app/target/dx/leaderboule/release/web/. /app/dist/ && \
     grep -aq "Tu pourras entrer une nouvelle partie" /app/dist/server && \
-    grep -aq "Nouvelle Partie" /app/dist/public/assets/*.wasm
+    grep -aq "Nouvelle partie" /app/dist/public/assets/*.wasm
 
 # -------------------------
 # --- STAGE 2 : runtime ---

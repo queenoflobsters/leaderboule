@@ -131,7 +131,7 @@ fn PlayerSelector(
         }
         if !can_add_team_member(members.read().len()) {
             error.set(Some(
-                "La taille maximum d'une équipe est de six personnes".to_string(),
+                "Une équipe peut contenir au maximum six personnes.".to_string(),
             ));
             return;
         }
@@ -204,7 +204,7 @@ fn PlayerSearchBox(
             for item in players {
                 UserSearchResult {
                     key: "{item.username}",
-                    item: item.clone(),
+                    item,
                     on_pick,
                 }
             }
@@ -232,31 +232,23 @@ fn UserSearchResult(item: UserSearchItem, on_pick: EventHandler<UserSearchItem>)
 }
 
 #[component]
-fn UserSearchCard(item: UserSearchItem) -> Element {
-    rsx! {
-        div { class: "user-search-card",
-            span { class: "user-search-card-username", "{item.username}" }
-            span { class: "user-search-card-elo cool-glow", "{item.elo}" }
-        }
-    }
-}
-
-#[component]
 fn SelectedPlayersBox(members: Signal<Vec<UserSearchItem>>) -> Element {
-    let current = members();
-    if current.is_empty() {
+    if members.read().is_empty() {
         return rsx! {
             Feedback { message: Some(FeedbackMessage::info("Équipe vide")) }
         };
     }
 
     rsx! {
-        for item in current {
+        for item in members.read().iter() {
             {
                 let username = item.username.clone();
                 rsx! {
                     div { class: "selected-player", key: "{username}",
-                        UserSearchCard { item: item.clone() }
+                        div { class: "user-search-card",
+                            span { class: "user-search-card-username", "{item.username}" }
+                            span { class: "user-search-card-elo cool-glow", "{item.elo}" }
+                        }
                         button {
                             class: "selected-player-remove-button",
                             r#type: "button",

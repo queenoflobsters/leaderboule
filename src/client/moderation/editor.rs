@@ -85,8 +85,8 @@ fn GameEditorForm(game: ModerationGameSummary) -> Element {
 
     let won_score = use_signal(|| game.won_score.max(0) as u64);
     let lost_score = use_signal(|| game.lost_score.max(0) as u64);
-    let winning_team = use_signal(move || winning_initial.clone());
-    let losing_team = use_signal(move || losing_initial.clone());
+    let winning_team = use_signal(|| winning_initial);
+    let losing_team = use_signal(|| losing_initial);
     let mut loading = use_signal(|| false);
     let confirm_delete = use_signal(|| false);
     let mut feedback = use_signal(|| Option::<FeedbackMessage>::None);
@@ -111,8 +111,8 @@ fn GameEditorForm(game: ModerationGameSummary) -> Element {
             let candidate = GameSendItem {
                 left_score: won,
                 right_score: lost,
-                left_team: winning.clone(),
-                right_team: losing.clone(),
+                left_team: winning,
+                right_team: losing,
             };
             if let Err(error) = validate_edited_game(&candidate) {
                 feedback.set(Some(error.into()));
@@ -123,8 +123,8 @@ fn GameEditorForm(game: ModerationGameSummary) -> Element {
                 game_id: game_id.clone(),
                 won_score: won,
                 lost_score: lost,
-                winning_team: winning,
-                losing_team: losing,
+                winning_team: candidate.left_team,
+                losing_team: candidate.right_team,
             };
             loading.set(true);
             feedback.set(None);
@@ -180,18 +180,18 @@ fn GameEditorForm(game: ModerationGameSummary) -> Element {
             }
 
             div { class: "moderation-warning",
-                "Modifier cette partie annule d'abord son ancien Elo pour tous les joueurs, puis applique le nouveau calcul. Les stats gagnées/perdues sont recalculées."
+                "Modifier cette partie annule d'abord son ancien Elo pour tous les joueurs, puis applique le nouveau calcul. Les statistiques de victoires et de défaites sont recalculées."
             }
 
             div { class: "team-entry-container",
                 TeamEntry {
-                    title: "Équipe Gagnante".to_string(),
+                    title: "Équipe gagnante".to_string(),
                     score: won_score,
                     members: winning_team,
                     other_members: Some(losing_team),
                 }
                 TeamEntry {
-                    title: "Équipe Perdante".to_string(),
+                    title: "Équipe perdante".to_string(),
                     score: lost_score,
                     members: losing_team,
                     other_members: Some(winning_team),

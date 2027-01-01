@@ -38,6 +38,7 @@ pub fn Login() -> Element {
 
             match auth::login(user_email, user_password.clone()).await {
                 Ok(LoginOutcome::Success) => {
+                    is_loading.set(false);
                     nav.push(Route::Leaderboard);
                 }
                 Ok(LoginOutcome::PasswordChangeRequired) => {
@@ -48,12 +49,13 @@ pub fn Login() -> Element {
                     confirm_password.set(String::new());
                     error_msg.set(None);
                     requiring_change.set(true);
+                    is_loading.set(false);
                 }
                 Err(error) => {
                     error_msg.set(Some(error.into()));
+                    is_loading.set(false);
                 }
             }
-            is_loading.set(false);
         });
     };
 
@@ -85,17 +87,21 @@ pub fn Login() -> Element {
                     rotation_temporary_password.set(String::new());
                     new_password.set(String::new());
                     confirm_password.set(String::new());
+                    is_loading.set(false);
                     nav.push(Route::Leaderboard);
                 }
                 Err(error) => {
                     error_msg.set(Some(error.into()));
+                    is_loading.set(false);
                 }
             }
-            is_loading.set(false);
         });
     };
 
     let cancel_password_change = move |_| {
+        if *is_loading.peek() {
+            return;
+        }
         rotation_temporary_password.set(String::new());
         rotation_email.set(String::new());
         new_password.set(String::new());
@@ -106,7 +112,7 @@ pub fn Login() -> Element {
 
     rsx! {
         div { class: "login-outer-container route-container",
-            h1 { class: "login-title", "Leaderboule" }
+            h1 { class: "login-title", "Petanqu'INSA" }
             div { class: "login-inner-container",
                 if requiring_change() {
                     p { class: "login-rotation-title", "Changement de mot de passe requis" }
@@ -160,21 +166,22 @@ pub fn Login() -> Element {
 
                     button { class: "forgot-password-button",
                         r#type: "button",
+                        disabled: is_loading(),
                         onclick: cancel_password_change,
                         "Retour à la connexion"
                     }
                 } else {
-                    p { "C'est ma première connexion :" }
+                    p { "C'est votre première connexion :" }
                     div { class: "instruction-container",
                         span { class: "instruction-bullet", "1" }
-                        a { href: "https://www.helloasso.com/associations/petanqu-insa-club", "Adhère à l'assocation Pétanqu'INSA club via Helloasso"}
+                        a { href: "https://www.helloasso.com/associations/petanqu-insa-club", "Adhérez à Petanqu'INSA via Helloasso"}
                         span { class: "instruction-bullet", "2" }
-                        span { "Entre l'e-mail utilisé pour ton adhésion"}
+                        span { "Entrez l'adresse e-mail utilisée pour votre adhésion"}
                         span { class: "instruction-bullet", "3" }
-                        span { "Choisis un mot de passe" }
+                        span { "Choisissez un mot de passe" }
 
                     }
-                    p { "Entrez votre email d'adhérent :" }
+                    p { "Entrez votre adresse e-mail d'adhésion :" }
                     form {
                         class: "login-form",
                         onsubmit: on_submit,
@@ -221,9 +228,9 @@ pub fn Login() -> Element {
 
                     if show_forgot_popup() {
                         div { class: "forgotten-password",
-                            span { "Si vous avez oublié ou perdu votre mot de passe, envoyez un mail à " }
+                            span { "Si vous avez oublié ou perdu votre mot de passe, envoyez un e-mail à " }
                             span { class: "petanque-email", "petanquinsaclub@asso-insa-lyon.fr"}
-                            span { " depuis votre adresse mail d'adhérent Helloasso, avec simplement comme objet \" Mot de passe oublié \" et on s'occupera de tout !"}
+                            span { " depuis l'adresse e-mail de votre adhésion Helloasso avec pour objet « Mot de passe oublié » : nous nous occuperons de tout !"}
                         }
                     }
                 }

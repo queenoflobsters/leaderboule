@@ -76,22 +76,29 @@ fn UserCardsList(
     });
     let do_podium = search_query().is_empty() && current_page() == 0;
     match cards_resource() {
-        Some(Ok(page)) => rsx! {
-            if page.items.is_empty() {
-                Feedback { message: Some(FeedbackMessage::info("Aucun joueur trouvé")) }
-            } else {
-                for (i, user) in page.items.iter().enumerate() {{
-                    let use_index = if do_podium { Some(i) } else { None };
-                    rsx! {UserCard { key: "{user.username}", use_index, user: user.clone() }}
-                }}
+        Some(Ok(page)) => {
+            let total = page.total;
+            let items = page.items;
+            rsx! {
+                if items.is_empty() {
+                    Feedback { message: Some(FeedbackMessage::info("Aucun joueur trouvé")) }
+                } else {
+                    for (i, user) in items.into_iter().enumerate() {
+                        UserCard {
+                            key: "{user.username}",
+                            use_index: if do_podium { Some(i) } else { None },
+                            user,
+                        }
+                    }
+                }
+                PageSwitcher {
+                    current_page: current_page(),
+                    total,
+                    page_size: LEADERBOARD_PAGE_SIZE,
+                    current_page_change: move |value| on_page_change.call(value),
+                }
             }
-            PageSwitcher {
-                current_page: current_page(),
-                total: page.total,
-                page_size: LEADERBOARD_PAGE_SIZE,
-                current_page_change: move |value| on_page_change.call(value),
-            }
-        },
+        }
         Some(Err(error)) => rsx! {
             Feedback { message: Some(error.into()) }
         },

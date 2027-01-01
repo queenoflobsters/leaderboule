@@ -8,7 +8,7 @@ use crate::{
             feedback::{Feedback, FeedbackMessage},
             game_card::{GameCard, GameCardPlayer, GameCardVariant},
             page_header::PageHeader,
-            page_switcher::PageSwitcher,
+            page_switcher::{should_show_switcher, PageSwitcher},
             refresh_button::RefreshButton,
             search_input::SearchInput,
         },
@@ -25,24 +25,31 @@ pub(super) fn GameAdminCard(game: ModerationGameSummary, refresh: Signal<u64>) -
     let confirm_delete = use_signal(|| false);
     let mut loading = use_signal(|| false);
     let mut feedback = use_signal(|| Option::<FeedbackMessage>::None);
-    let game_id = game.id.clone();
-    let winning_players = game
-        .players
-        .iter()
-        .filter(|player| player.won)
-        .map(|player| GameCardPlayer::new(player.username.clone(), player.elo_change))
-        .collect::<Vec<_>>();
-    let losing_players = game
-        .players
-        .iter()
-        .filter(|player| !player.won)
-        .map(|player| GameCardPlayer::new(player.username.clone(), player.elo_change))
-        .collect::<Vec<_>>();
-    let recorded_by = game.recorded_by.clone();
-    let header_id = short_id(&game.id);
+    let ModerationGameSummary {
+        id,
+        won_score,
+        lost_score,
+        played_at,
+        recorded_by,
+        players,
+    } = game;
+    let (winning_players, losing_players) = players.into_iter().fold(
+        (Vec::new(), Vec::new()),
+        |(mut winning, mut losing), player| {
+            let card_player = GameCardPlayer::new(player.username, player.elo_change);
+            if player.won {
+                winning.push(card_player);
+            } else {
+                losing.push(card_player);
+            }
+            (winning, losing)
+        },
+    );
+    let header_id = short_id(&id);
     let edit_route = Route::ModerationGame {
-        game_id: game.id.clone(),
+        game_id: id.clone(),
     };
+    let game_id = id;
 
     let delete = move |_| {
         let game_id = game_id.clone();
@@ -89,9 +96,9 @@ pub(super) fn GameAdminCard(game: ModerationGameSummary, refresh: Signal<u64>) -
 
     rsx! {
         GameCard {
-            won_score: game.won_score.max(0) as u64,
-            lost_score: game.lost_score.max(0) as u64,
-            played_at: game.played_at,
+            won_score: won_score.max(0) as u64,
+            lost_score: lost_score.max(0) as u64,
+            played_at,
             winning_players,
             losing_players,
             recorded_by: Some(recorded_by),
@@ -171,25 +178,30 @@ fn GameList(
     });
 
     match games_resource() {
-        Some(Ok(game_page)) => rsx! {
-            p { class: "moderation-count", "{game_page.total} partie(s)" }
-            div { class: "moderation-game-list",
-                for game in game_page.items.iter() {
-                    GameAdminCard { key: "{game.id}", game: game.clone(), refresh }
+        Some(Ok(game_page)) => {
+            let total = game_page.total;
+            let items = game_page.items;
+            let is_empty = items.is_empty();
+            rsx! {
+                p { class: "moderation-count", "{total} partie(s)" }
+                div { class: "moderation-game-list",
+                    for game in items {
+                        GameAdminCard { key: "{game.id}", game, refresh }
+                    }
+                }
+                if is_empty {
+                    Feedback { message: Some(FeedbackMessage::info("Aucune partie trouvée")) }
+                }
+                if should_show_switcher(current_page(), total, MODERATION_GAME_PAGE_SIZE) {
+                    PageSwitcher {
+                        current_page: current_page(),
+                        total,
+                        page_size: MODERATION_GAME_PAGE_SIZE,
+                        current_page_change: move |value| on_page_change.call(value),
+                    }
                 }
             }
-            if game_page.items.is_empty() {
-                Feedback { message: Some(FeedbackMessage::info("Aucune partie trouvée")) }
-            }
-            if game_page.total > MODERATION_GAME_PAGE_SIZE {
-                PageSwitcher {
-                    current_page: current_page(),
-                    total: game_page.total,
-                    page_size: MODERATION_GAME_PAGE_SIZE,
-                    current_page_change: move |value| on_page_change.call(value),
-                }
-            }
-        },
+        }
         Some(Err(error)) => rsx! {
             Feedback { message: Some(error.into()) }
         },

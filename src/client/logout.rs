@@ -34,7 +34,7 @@ pub fn Logout() -> Element {
     };
 
     rsx! {
-        div { class: "abnormal-state-message",
+        div { class: "logout-container route-container",
             p { "Voulez-vous vraiment vous déconnecter ?" }
             Feedback { message: error() }
             button {

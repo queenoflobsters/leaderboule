@@ -11,7 +11,7 @@ use crate::{
             feedback::{Feedback, FeedbackMessage},
             filter_button::FilterButton,
             page_header::PageHeader,
-            page_switcher::PageSwitcher,
+            page_switcher::{should_show_switcher, PageSwitcher},
             refresh_button::RefreshButton,
             search_input::SearchInput,
             stat_tile::{StatTile, StatVariant},
@@ -61,7 +61,7 @@ pub fn ModerationUsers() -> Element {
                 SearchInput {
                     class: "moderation-search".to_string(),
                     value: search.value(),
-                    placeholder: "Rechercher par nom ou email...".to_string(),
+                    placeholder: "Rechercher par nom ou e-mail...".to_string(),
                     aria_label: "Rechercher un utilisateur".to_string(),
                     on_input: move |value| search.set_input(value),
                     on_clear: move |_| search.clear(),
@@ -127,25 +127,30 @@ fn UserList(
     });
 
     match users_resource() {
-        Some(Ok(user_page)) => rsx! {
-            p { class: "moderation-count", "{user_page.total} compte(s)" }
-            div { class: "moderation-user-list",
-                for user in user_page.items.iter() {
-                    UserRow { key: "{user.id}", user: user.clone() }
+        Some(Ok(user_page)) => {
+            let total = user_page.total;
+            let items = user_page.items;
+            let is_empty = items.is_empty();
+            rsx! {
+                p { class: "moderation-count", "{total} compte(s)" }
+                div { class: "moderation-user-list",
+                    for user in items {
+                        UserRow { key: "{user.id}", user }
+                    }
+                }
+                if is_empty {
+                    Feedback { message: Some(FeedbackMessage::info("Aucun utilisateur trouvé")) }
+                }
+                if should_show_switcher(current_page(), total, MODERATION_USER_PAGE_SIZE) {
+                    PageSwitcher {
+                        current_page: current_page(),
+                        total,
+                        page_size: MODERATION_USER_PAGE_SIZE,
+                        current_page_change: move |value| on_page_change.call(value),
+                    }
                 }
             }
-            if user_page.items.is_empty() {
-                Feedback { message: Some(FeedbackMessage::info("Aucun utilisateur trouvé")) }
-            }
-            if user_page.total > MODERATION_USER_PAGE_SIZE {
-                PageSwitcher {
-                    current_page: current_page(),
-                    total: user_page.total,
-                    page_size: MODERATION_USER_PAGE_SIZE,
-                    current_page_change: move |value| on_page_change.call(value),
-                }
-            }
-        },
+        }
         Some(Err(error)) => rsx! {
             Feedback { message: Some(error.into()) }
         },
@@ -219,115 +224,125 @@ fn UserInspector(user_id: String) -> Element {
     });
 
     match detail_resource() {
-        Some(Ok(detail)) if detail.user.id.eq_ignore_ascii_case(&expected_user_id) => rsx! {
-            div { class: "moderation-container moderation-detail route-container",
-                Link { class: "back-link", to: Route::ModerationUsers {}, "← Retour aux utilisateurs" }
+        Some(Ok(detail)) if detail.user.id.eq_ignore_ascii_case(&expected_user_id) => {
+            let user = detail.user;
+            let moderated_by = detail.moderated_by;
+            let activity = detail.activity;
+            let games = detail.games;
+            let has_password = detail.has_password;
+            let must_change_password = detail.must_change_password;
+            let is_self = detail.is_self;
+            let games_empty = games.is_empty();
+            rsx! {
+                div { class: "moderation-container moderation-detail route-container",
+                    Link { class: "back-link", to: Route::ModerationUsers {}, "← Retour aux utilisateurs" }
 
-                header { class: "moderation-detail-header",
-                    div { class: "moderation-identity",
-                        h1 { "{detail.user.username}" }
-                        div { class: "moderation-badges",
-                            RoleBadge { role: detail.user.role }
-                            StatusBadge { status: detail.user.status }
-                            if detail.user.is_env_admin {
-                                EnvAdminBadge {}
+                    header { class: "moderation-detail-header",
+                        div { class: "moderation-identity",
+                            h1 { "{user.username}" }
+                            div { class: "moderation-badges",
+                                RoleBadge { role: user.role }
+                                StatusBadge { status: user.status }
+                                if user.is_env_admin {
+                                    EnvAdminBadge {}
+                                }
+                            }
+                            p { class: "moderation-email", "{user.email}" }
+                            p { class: "moderation-meta",
+                                "Membre depuis le {utils::format_date(user.member_since)}"
+                            }
+                            if let Some(actor) = &moderated_by {
+                                p { class: "moderation-meta", "Dernière modération par {actor}" }
                             }
                         }
-                        p { class: "moderation-email", "{detail.user.email}" }
-                        p { class: "moderation-meta",
-                            "Membre depuis le {utils::format_date(detail.user.member_since)}"
-                        }
-                        if let Some(actor) = &detail.moderated_by {
-                            p { class: "moderation-meta", "Dernière modération par {actor}" }
-                        }
-                    }
-                    div { class: "moderation-detail-stats",
-                        StatTile {
-                            label: "Elo".to_string(),
-                            value: detail.user.elo.to_string(),
-                            variant: StatVariant::Stacked,
-                        }
-                        StatTile {
-                            label: "Record".to_string(),
-                            value: detail.user.best_elo.to_string(),
-                            variant: StatVariant::Stacked,
-                        }
-                        StatTile {
-                            label: "Parties".to_string(),
-                            value: detail.user.games_played.to_string(),
-                            variant: StatVariant::Stacked,
-                        }
-                        StatTile {
-                            label: "Victoires".to_string(),
-                            value: detail.user.games_won.to_string(),
-                            variant: StatVariant::Stacked,
-                        }
-                        StatTile {
-                            label: "Défaites".to_string(),
-                            value: detail.user.games_lost.to_string(),
-                            variant: StatVariant::Stacked,
-                        }
-                        StatTile {
-                            label: "Ratio".to_string(),
-                            value: format!("{:.1}%", detail.user.win_ratio),
-                            variant: StatVariant::Stacked,
+                        div { class: "moderation-detail-stats",
+                            StatTile {
+                                label: "Elo".to_string(),
+                                value: user.elo.to_string(),
+                                variant: StatVariant::Stacked,
+                            }
+                            StatTile {
+                                label: "Record".to_string(),
+                                value: user.best_elo.to_string(),
+                                variant: StatVariant::Stacked,
+                            }
+                            StatTile {
+                                label: "Parties".to_string(),
+                                value: user.games_played.to_string(),
+                                variant: StatVariant::Stacked,
+                            }
+                            StatTile {
+                                label: "Victoires".to_string(),
+                                value: user.games_won.to_string(),
+                                variant: StatVariant::Stacked,
+                            }
+                            StatTile {
+                                label: "Défaites".to_string(),
+                                value: user.games_lost.to_string(),
+                                variant: StatVariant::Stacked,
+                            }
+                            StatTile {
+                                label: "Ratio de victoires".to_string(),
+                                value: format!("{:.1}%", user.win_ratio),
+                                variant: StatVariant::Stacked,
+                            }
                         }
                     }
-                }
 
-                div { class: "moderation-grid",
-                    SanctionPanel {
-                        key: "sanction-{detail.user.id}",
-                        user: detail.user.clone(),
-                        refresh,
+                    div { class: "moderation-grid",
+                        SanctionPanel {
+                            key: "sanction-{user.id}",
+                            user: user.clone(),
+                            refresh,
+                        }
+                        RolePanel {
+                            key: "role-{user.id}",
+                            user: user.clone(),
+                            refresh,
+                        }
+                        StatsEditor {
+                            key: "stats-{user.id}",
+                            user: user.clone(),
+                            refresh,
+                        }
+                        UsernameEditor {
+                            key: "username-{user.id}",
+                            user: user.clone(),
+                            refresh,
+                        }
+                        PasswordResetPanel {
+                            key: "password-{user.id}",
+                            user: user.clone(),
+                            has_password,
+                            must_change_password,
+                            is_self,
+                            refresh,
+                        }
                     }
-                    RolePanel {
-                        key: "role-{detail.user.id}",
-                        user: detail.user.clone(),
-                        refresh,
-                    }
-                    StatsEditor {
-                        key: "stats-{detail.user.id}",
-                        user: detail.user.clone(),
-                        refresh,
-                    }
-                    UsernameEditor {
-                        key: "username-{detail.user.id}",
-                        user: detail.user.clone(),
-                        refresh,
-                    }
-                    PasswordResetPanel {
-                        key: "password-{detail.user.id}",
-                        user: detail.user.clone(),
-                        has_password: detail.has_password,
-                        must_change_password: detail.must_change_password,
-                        is_self: detail.is_self,
-                        refresh,
-                    }
-                }
 
-                section { class: "moderation-panel",
-                    h2 { "Historique d'activité" }
-                    ActivityTimeline { entries: detail.activity.clone() }
-                }
-
-                section { class: "moderation-panel",
-                    div { class: "moderation-panel-heading",
-                        h2 { "Parties récentes" }
-                        Link { class: "important-button", to: Route::ModerationGames {}, "Toutes les parties" }
+                    section { class: "moderation-panel",
+                        h2 { "Historique d'activité" }
+                        ActivityTimeline { entries: activity }
                     }
-                    if detail.games.is_empty() {
-                        Feedback { message: Some(FeedbackMessage::info("Aucune partie")) }
-                    } else {
-                        div { class: "moderation-game-list",
-                            for game in detail.games.iter() {
-                                GameAdminCard { key: "{game.id}", game: game.clone(), refresh }
+
+                    section { class: "moderation-panel",
+                        div { class: "moderation-panel-heading",
+                            h2 { "Parties récentes" }
+                            Link { class: "important-button", to: Route::ModerationGames {}, "Toutes les parties" }
+                        }
+                        if games_empty {
+                            Feedback { message: Some(FeedbackMessage::info("Aucune partie")) }
+                        } else {
+                            div { class: "moderation-game-list",
+                                for game in games {
+                                    GameAdminCard { key: "{game.id}", game, refresh }
+                                }
                             }
                         }
                     }
                 }
             }
-        },
+        }
         Some(Ok(_)) => rsx! {
             Feedback { message: Some(FeedbackMessage::loading("Chargement de l'inspecteur...")) }
         },

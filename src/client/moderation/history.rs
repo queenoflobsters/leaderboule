@@ -9,7 +9,7 @@ use crate::{
         components::{
             feedback::{Feedback, FeedbackMessage},
             page_header::PageHeader,
-            page_switcher::PageSwitcher,
+            page_switcher::{should_show_switcher, PageSwitcher},
             refresh_button::RefreshButton,
         },
         route::Route,
@@ -80,7 +80,7 @@ fn RecentAudit(refresh: ReadSignal<u64>) -> Element {
                     }
                 }
             }
-            if page.total > MODERATION_AUDIT_PAGE_SIZE {
+            if should_show_switcher(current_page(), page.total, MODERATION_AUDIT_PAGE_SIZE) {
                 PageSwitcher {
                     current_page: current_page(),
                     total: page.total,
@@ -111,8 +111,8 @@ pub(super) fn ActivityTimeline(entries: Vec<ActivityEntry>) -> Element {
 
     rsx! {
         div { class: "moderation-timeline",
-            for entry in entries.iter() {
-                div { class: "timeline-entry", key: "{entry.occurred_at}-{entry.label}-{entry.detail}",
+            for (index, entry) in entries.iter().enumerate() {
+                div { class: "timeline-entry", key: "{entry.occurred_at}-{index}-{entry.label}-{entry.detail}",
                     span { class: "timeline-dot {entry.kind}" }
                     div { class: "timeline-content",
                         span { class: "timeline-label", "{entry.label}" }

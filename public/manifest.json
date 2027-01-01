@@ -1,0 +1,18 @@
+{
+  "name": "Petanqu'INSA",
+  "short_name": "Petanqu'INSA",
+  "description": "Classement et système d'Elo du club de pétanque de l'INSA de Lyon.",
+  "lang": "fr",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#fff6e7",
+  "theme_color": "#fff6e7",
+  "icons": [
+    {
+      "src": "/favicon.ico",
+      "sizes": "any",
+      "type": "image/x-icon"
+    }
+  ]
+}

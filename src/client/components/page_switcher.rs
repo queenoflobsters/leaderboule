@@ -4,6 +4,10 @@ fn has_next_page(current_page: u64, page_size: u64, total: u64) -> bool {
     current_page.saturating_add(1).saturating_mul(page_size) < total
 }
 
+pub(crate) fn should_show_switcher(current_page: u64, total: u64, page_size: u64) -> bool {
+    current_page > 0 || total > page_size
+}
+
 #[component]
 pub fn PageSwitcher(
     current_page: u64,
@@ -44,7 +48,7 @@ pub fn PageSwitcher(
 
 #[cfg(test)]
 mod tests {
-    use super::has_next_page;
+    use super::{has_next_page, should_show_switcher};
 
     #[test]
     fn next_page_exists_only_when_more_items_remain() {
@@ -55,5 +59,13 @@ mod tests {
         assert!(!has_next_page(1, 20, 40));
         assert!(has_next_page(0, 12, 13));
         assert!(!has_next_page(u64::MAX, 20, u64::MAX));
+    }
+
+    #[test]
+    fn switcher_stays_visible_when_page_becomes_out_of_range() {
+        assert!(should_show_switcher(1, 12, 12));
+        assert!(should_show_switcher(1, 0, 12));
+        assert!(!should_show_switcher(0, 12, 12));
+        assert!(should_show_switcher(0, 13, 12));
     }
 }
