@@ -1,7 +1,16 @@
 .git/
 .cargo/
-.env
+.env*
 README.md
+AGENTS.md
+MODERNIZATION_PLAN.md
+ELO_SYSTEM.md
+Elo.py
+.gitlab-ci.yml
+.git-blame-ignore-revs
+docker-compose.yml
+compose-infra.yaml
+scripts/
 src_txt/
 /target
 /temp

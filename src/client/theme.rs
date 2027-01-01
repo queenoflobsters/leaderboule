@@ -1,7 +1,7 @@
 use dioxus::prelude::*;
 
-/// Clé `localStorage` partagée avec les scripts inline de `index.html` et
-/// `public/landing.html` (qui appliquent le thème avant le premier rendu).
+/// Clé `localStorage` partagée avec `public/theme-init.js`, chargé avant le
+/// premier rendu par `index.html` et `public/landing.html`.
 #[cfg(target_arch = "wasm32")]
 pub const THEME_STORAGE_KEY: &str = "leaderboule-theme";
 

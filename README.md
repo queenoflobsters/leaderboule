@@ -165,6 +165,36 @@ redémarrage.
   adresse ne peuvent pas créer deux comptes. Le formulaire de connexion en miroir
   nettoie aussi l'email côté client pour l'ergonomie (le serveur reste autoritaire).
 
+### Production et déploiement (D9)
+
+L'image de production est publiée par la CI sous un tag immuable
+`$CI_COMMIT_SHORT_SHA` (et un alias `latest` de commodité). `compose-infra.yaml`
+exige la variable `IMAGE_TAG` (syntaxe `:?`) et ne référence jamais `:latest` :
+un `IMAGE_TAG` absent ou vide fait échouer `docker compose config`. Le job CI
+`deploy` de la branche par défaut synchronise `compose-infra.yaml` et
+`scripts/deploy-infra.sh` sur l'hôte Traefik de l'école puis exécute le script
+par SSH avec `IMAGE_TAG="$CI_COMMIT_SHORT_SHA"`. Le script refuse toute valeur
+non hexadécimale de 7 à 40 caractères (`latest` inclus), puis lance
+`docker compose -f compose-infra.yaml pull` et `up -d --force-recreate`. Le
+rollback se fait en relançant le même script avec le SHA précédent. Variables
+CI/CD protégées attendues : `DEPLOY_HOST`, `DEPLOY_USER`,
+`DEPLOY_SSH_PRIVATE_KEY`, `DEPLOY_SSH_KNOWN_HOSTS` (empreinte d'hôte
+épinglée, vérifiée avec `StrictHostKeyChecking=yes`) (et éventuellement
+`DEPLOY_DIR`, défaut `/opt/leaderboule`). L'hôte fournit `HOST`, `POSTGRES_USER`,
+`POSTGRES_PASSWORD`, `POSTGRES_DB`, `POSTGRES_HOST` ; le job CI `deploy` injecte
+`IMAGE_TAG="$CI_COMMIT_SHORT_SHA"` dans la commande distante. `TZ` vaut
+`Europe/Paris`. Les tags SHA publiés ne doivent jamais être écrasés ni supprimés
+afin de garder les rollbacks déterministes.
+
+Le conteneur de production tourne en lecture seule (`read_only: true`),
+`cap_drop: ALL`, `no-new-privileges:true`, avec limites CPU/mémoire et un
+healthcheck `curl -fsS http://localhost:8080/healthz`. L'image runtime installe
+`curl` et affirme la présence de `public/landing.html`, `public/style.css` et
+`public/theme-init.js` ; les images de base et `cargo-binstall` sont épinglés
+(by digest / version + SHA-256). HSTS (`Strict-Transport-Security`) doit être
+configuré au niveau de Traefik, où TLS est terminé ; l'application ne l'émet
+pas elle-même.
+
 ### Développement
 
 - Installe le langage [Rust](https://rust-lang.org/tools/install/)
@@ -196,7 +226,11 @@ podman-compose up --build --force-recreate
 ```
 
 L'application est disponible sur `http://localhost:8080` et PostgreSQL sur
-`localhost:5432`.
+`localhost:5432` (port lié à `127.0.0.1` uniquement). L'image expose un
+`HEALTHCHECK` qui interroge `/healthz` (disponibilité de la base après
+migrations) ; les en-têtes de sécurité (CSP compatible WASM, `nosniff`,
+`Referrer-Policy`, `Permissions-Policy`, `frame-ancestors 'none'`) sont appliqués
+à toutes les réponses, et le thème initial est chargé via `/theme-init.js`.
 
 > `podman-compose` ne recrée pas un conteneur quand seule l'image est
 > reconstruite : il compare la configuration du service, pas l'identifiant de

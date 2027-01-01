@@ -16,31 +16,7 @@
   <link rel="preload" href="/fonts/ubuntu-700.woff2" as="font" type="font/woff2" crossorigin>
 
   <title>{app_title}</title>
-  <script>
-    // Applique `data-theme` avant le premier rendu pour éviter tout flash de
-    // mauvais thème pendant le chargement du WASM. Même clé que `src/client/theme.rs`.
-    (function () {
-      var mode = "system";
-      try {
-        var saved = localStorage.getItem("leaderboule-theme");
-        if (saved === "light" || saved === "dark" || saved === "system") mode = saved;
-      } catch (_) {}
-      document.documentElement.setAttribute("data-theme", mode);
-      var media = window.matchMedia("(prefers-color-scheme: dark)");
-      function sync() {
-        var current = document.documentElement.getAttribute("data-theme") || "system";
-        var dark = current === "dark" || (current === "system" && media.matches);
-        document.querySelector('meta[name="theme-color"]').setAttribute("content", dark ? "#1a1a1c" : "#fff6e7");
-        document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]').setAttribute("content", dark ? "black-translucent" : "default");
-      }
-      sync();
-      if (typeof media.addEventListener === "function") {
-        media.addEventListener("change", sync);
-      } else if (typeof media.addListener === "function") {
-        media.addListener(sync);
-      }
-    })();
-  </script>
+  <script src="/theme-init.js"></script>
 </head>
 
 <body>

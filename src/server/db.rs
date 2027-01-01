@@ -2,8 +2,8 @@ use std::{fmt, ops::Deref, time::Duration};
 
 use dioxus::logger::tracing::warn;
 use sea_orm::{
-    ColumnTrait, ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbErr, EntityTrait,
-    QueryFilter, RuntimeErr, SqlErr,
+    ColumnTrait, ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbBackend, DbErr,
+    EntityTrait, QueryFilter, RuntimeErr, SqlErr, Statement,
 };
 use tokio::sync::OnceCell;
 use uuid::Uuid;
@@ -167,6 +167,18 @@ pub async fn get() -> Result<&'static DatabaseConnection, AppError> {
         );
         AppError::Internal
     })
+}
+
+/// Vérifie que la connexion globale répond encore (`/healthz`).
+///
+/// Ne déclenche jamais d'initialisation paresseuse et ne renvoie aucun détail
+/// interne à l'appelant HTTP.
+pub async fn ping() -> Result<(), AppError> {
+    let db = get().await?;
+    db.execute_raw(Statement::from_string(DbBackend::Postgres, "SELECT 1"))
+        .await
+        .map_err(db_err)?;
+    Ok(())
 }
 
 /// Convertit une erreur SeaORM en `AppError::Internal` après journalisation

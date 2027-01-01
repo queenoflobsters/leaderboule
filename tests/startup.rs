@@ -38,6 +38,20 @@ impl TempDir {
     fn path(&self) -> &Path {
         &self.0
     }
+
+    fn stage_public_assets(&self) {
+        let public = self.0.join("public");
+        std::fs::create_dir_all(&public).expect("création du dossier public temporaire impossible");
+        for name in ["landing.html", "style.css", "theme-init.js"] {
+            std::fs::copy(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("public")
+                    .join(name),
+                public.join(name),
+            )
+            .expect("copie d'un asset public impossible");
+        }
+    }
 }
 
 impl Drop for TempDir {
@@ -131,6 +145,41 @@ fn assert_clean_failure(output: &Output, expected_hint: &str) {
     assert!(
         text.contains(expected_hint),
         "message d'erreur attendu ({expected_hint}) : {text}"
+    );
+}
+
+fn assert_security_headers(response: &reqwest::Response) {
+    let header = |name: &str| {
+        response
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+    };
+    assert_eq!(
+        header("x-content-type-options"),
+        Some("nosniff"),
+        "en-tête X-Content-Type-Options manquant"
+    );
+    let csp = header("content-security-policy").unwrap_or("");
+    assert!(
+        csp.contains("script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'")
+            && csp.contains("frame-ancestors 'none'"),
+        "CSP inattendue : {csp}"
+    );
+    assert_eq!(
+        header("referrer-policy"),
+        Some("strict-origin-when-cross-origin"),
+        "en-tête Referrer-Policy manquant"
+    );
+    assert_eq!(
+        header("permissions-policy"),
+        Some("geolocation=(), microphone=(), camera=()"),
+        "en-tête Permissions-Policy manquant"
+    );
+    assert_eq!(
+        header("x-frame-options"),
+        Some("DENY"),
+        "en-tête X-Frame-Options manquant"
     );
 }
 
@@ -354,6 +403,7 @@ async fn startup_initializes_database_and_serves() {
         return;
     };
     let temp = TempDir::new();
+    temp.stage_public_assets();
     let port = free_loopback_port();
     let mut command = server_command(temp.path(), port);
     command.env("DATABASE_URL", &ephemeral.url).env(
@@ -420,6 +470,69 @@ async fn startup_initializes_database_and_serves() {
         "statut HTTP inattendu : {}",
         response.status()
     );
+    assert_security_headers(&response);
+    let landing_body = response
+        .text()
+        .await
+        .expect("corps de la page d'accueil illisible");
+    assert!(
+        landing_body.contains("Petanqu'INSA"),
+        "la page d'accueil réelle doit être servie : {landing_body}"
+    );
+    assert!(
+        !landing_body.contains("Page d'accueil indisponible"),
+        "aucun fallback silencieux ne doit être servi : {landing_body}"
+    );
+
+    let health = client
+        .get(format!("http://127.0.0.1:{port}/healthz"))
+        .send()
+        .await
+        .expect("requête HTTP vers /healthz impossible");
+    assert_eq!(
+        health.status(),
+        reqwest::StatusCode::OK,
+        "/healthz doit répondre 200 après initialisation"
+    );
+    assert_security_headers(&health);
+    let health_body = health.text().await.expect("corps de /healthz illisible");
+    assert_eq!(
+        health_body, "ok",
+        "/healthz doit renvoyer le corps ok (pas une page SSR)"
+    );
+
+    let theme = client
+        .get(format!("http://127.0.0.1:{port}/theme-init.js"))
+        .send()
+        .await
+        .expect("requête HTTP vers /theme-init.js impossible");
+    assert!(
+        theme.status().is_success(),
+        "theme-init.js doit être servi : {}",
+        theme.status()
+    );
+    assert_security_headers(&theme);
+    let theme_body = theme
+        .text()
+        .await
+        .expect("corps de /theme-init.js illisible");
+    assert!(
+        theme_body.contains("leaderboule-theme"),
+        "contenu de /theme-init.js inattendu : {theme_body}"
+    );
+
+    std::fs::remove_file(temp.path().join("public/landing.html"))
+        .expect("suppression de landing.html temporaire impossible");
+    let missing_landing = client
+        .get(format!("http://127.0.0.1:{port}/"))
+        .send()
+        .await
+        .expect("requête HTTP vers le serveur impossible");
+    assert_eq!(
+        missing_landing.status(),
+        reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        "une landing absente ne doit pas renvoyer un fallback 200"
+    );
 
     let response = client
         .post(format!("http://127.0.0.1:{port}{}", login_endpoint_path()))
@@ -482,11 +595,40 @@ async fn startup_initializes_database_and_serves() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_fails_when_public_assets_are_missing() {
+    let Some(ephemeral) = EphemeralDatabase::create().await else {
+        return;
+    };
+    let temp = TempDir::new();
+    let port = free_loopback_port();
+    let mut command = server_command(temp.path(), port);
+    command.env("DATABASE_URL", &ephemeral.url).env(
+        "DIOXUS_PUBLIC_PATH",
+        concat!(env!("CARGO_MANIFEST_DIR"), "/public"),
+    );
+
+    let output = wait_for_output(command, STARTUP_TIMEOUT).await;
+    assert_clean_failure(&output, "public/landing.html");
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err(),
+        "le serveur ne doit pas rester à l'écoute quand les assets publics manquent"
+    );
+
+    ephemeral
+        .cleanup()
+        .await
+        .expect("nettoyage de la base de test impossible");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn temporary_password_login_returns_change_required_without_session_cookie() {
     let Some(ephemeral) = EphemeralDatabase::create().await else {
         return;
     };
     let temp = TempDir::new();
+    temp.stage_public_assets();
     let port = free_loopback_port();
     let mut command = server_command(temp.path(), port);
     command.env("DATABASE_URL", &ephemeral.url).env(
@@ -635,6 +777,7 @@ async fn startup_and_login_do_not_persist_env_admin_role() {
         return;
     };
     let temp = TempDir::new();
+    temp.stage_public_assets();
 
     // Premier démarrage sans ADMIN_EMAILS pour initialiser le schéma.
     let first_port = free_loopback_port();

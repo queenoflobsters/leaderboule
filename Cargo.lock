@@ -2361,6 +2361,7 @@ dependencies = [
  "dioxus",
  "dotenvy",
  "gloo-timers 0.4.1",
+ "js-sys",
  "reqwest 0.13.6",
  "sea-orm",
  "serde",
@@ -2369,6 +2370,7 @@ dependencies = [
  "tokio",
  "uuid",
  "wasm-bindgen",
+ "wasm-bindgen-futures",
  "web-sys",
 ]
 

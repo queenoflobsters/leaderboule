@@ -6,22 +6,31 @@
 # --- STAGE 1 : builder ---
 # -------------------------
 
-# 1. Debian 13.6 for building
-FROM rust:1-slim-trixie AS builder
+# 1. Debian 13 (trixie) for building — image épinglée par digest
+FROM rust:1-slim-trixie@sha256:80ef3a39857119e38e07dec5b547e64e0834a0454a94786fd3b4addf82d18f97 AS builder
 
 # 2. Set the Dioxus version
 ARG DIOXUS_CLI_VERSION=0.7.10
 
 # 3. Install build dependencies and wasm target
+# rustls est utilisé (pas OpenSSL), donc libssl-dev n'est pas nécessaire.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config \
-    libssl-dev \
     curl \
+    ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && rustup target add wasm32-unknown-unknown
 
-# 4. Install cargo-binstall
-RUN curl -L --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash
+# 4. Install cargo-binstall (version et empreinte SHA-256 épinglées,
+#    binaire téléchargé puis vérifié au lieu du script distant `main`)
+ARG CARGO_BINSTALL_VERSION=1.31.0
+ARG CARGO_BINSTALL_SHA256=de50c507b1af1c336d4d2f509af572a432a635d5555168d9990648a537ad4e1a
+RUN curl -L --proto '=https' --tlsv1.2 -sSf \
+    "https://github.com/cargo-bins/cargo-binstall/releases/download/v${CARGO_BINSTALL_VERSION}/cargo-binstall-x86_64-unknown-linux-musl.tgz" \
+    -o /tmp/cargo-binstall.tgz \
+    && echo "${CARGO_BINSTALL_SHA256}  /tmp/cargo-binstall.tgz" | sha256sum -c - \
+    && tar -xzf /tmp/cargo-binstall.tgz -C /usr/local/bin cargo-binstall \
+    && rm /tmp/cargo-binstall.tgz
 
 # 5. Install Dioxus CLI
 RUN cargo binstall dioxus-cli@${DIOXUS_CLI_VERSION} -y --force
@@ -68,6 +77,9 @@ RUN find src -exec touch {} + && \
 RUN dx bundle --web --release && \
     mkdir -p /app/dist && \
     cp -a /app/target/dx/leaderboule/release/web/. /app/dist/ && \
+    test -s /app/dist/public/landing.html && \
+    test -s /app/dist/public/style.css && \
+    test -s /app/dist/public/theme-init.js && \
     grep -aq "Tu pourras entrer une nouvelle partie" /app/dist/server && \
     grep -aq "Nouvelle partie" /app/dist/public/assets/*.wasm
 
@@ -75,13 +87,13 @@ RUN dx bundle --web --release && \
 # --- STAGE 2 : runtime ---
 # -------------------------
 
-# 1. Still Debian 13.6 for runtime
-FROM debian:trixie-slim AS runtime
+# 1. Still Debian 13 (trixie) for runtime — image épinglée par digest
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS runtime
 
-# 2. Install SSL certificates and runtime libraries needed by reqwest
+# 2. Install runtime libraries needed by reqwest (rustls) and curl for HEALTHCHECK
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
-    libssl3 \
+    curl \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -m -u 10001 -s /bin/sh appuser
 
@@ -90,6 +102,12 @@ WORKDIR /usr/local/app
 
 # 4. Copy files from the builder stage to the runtime stage
 COPY --from=builder --chown=appuser:appuser /app/dist /usr/local/app
+
+# 4b. Vérifie à la construction de l'image que les assets statiques critiques
+#     sont présents (sinon la page d'accueil renverrait un fallback 200 silencieux)
+RUN test -s /usr/local/app/public/landing.html && \
+    test -s /usr/local/app/public/style.css && \
+    test -s /usr/local/app/public/theme-init.js
 
 # 5. Create the appuser user
 USER appuser
@@ -105,3 +123,7 @@ EXPOSE 8080
 
 # 9. Exposes the executable of the server
 ENTRYPOINT [ "/usr/local/app/server" ]
+
+# 10. Healthcheck de disponibilité après initialisation/migrations
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+    CMD curl -fsS http://localhost:8080/healthz || exit 1

@@ -3,21 +3,40 @@ services:
   # Leaderboule - Dioxus Application
   # -------------------------------------------------------------
   leaderboule-app:
-    image: registry.gitlab.com/sia-insa-lyon/va/petanque-insa-club:latest
+    # D9 : déploiement sur un tag immuable $CI_COMMIT_SHORT_SHA (jamais :latest)
+    image: registry.gitlab.com/sia-insa-lyon/va/petanque-insa-club:${IMAGE_TAG:?IMAGE_TAG est requis}
     pull_policy: always
     restart: always
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/healthz"]
+      start_period: 30s
+      interval: 30s
+      timeout: 5s
+      retries: 3
     labels:
       - "traefik.enable=true"
       - "traefik.docker.network=traefik-network"
-      - "traefik.http.routers.leaderboule-app.rule=Host(`${HOST}`)"
+      - "traefik.http.routers.leaderboule-app.rule=Host(`${HOST:?HOST est requis}`)"
       - "traefik.http.routers.leaderboule-app.tls.certresolver=httpchallenge"
       - "traefik.http.services.leaderboule-app.loadbalancer.server.port=8080"
     environment:
       # Database connection (POSTGRES_PASSWORD est requis ; les identifiants
       # sont interpolés dans l'URL, donc doivent être compatibles URL).
-      DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD est requis}@${POSTGRES_HOST}:5432/${POSTGRES_DB}
+      DATABASE_URL: postgres://${POSTGRES_USER:?POSTGRES_USER est requis}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD est requis}@${POSTGRES_HOST:?POSTGRES_HOST est requis}:5432/${POSTGRES_DB:?POSTGRES_DB est requis}
       # Origine publique vérifiée sur les requêtes mutantes /api/* (D7)
-      PUBLIC_ORIGIN: https://${HOST}
+      PUBLIC_ORIGIN: https://${HOST:?HOST est requis}
       # Helloasso API Interaction (optionnel au démarrage : avertissement + 503)
       HELLOASSO_CLIENT_ID: ${HELLOASSO_CLIENT_ID:-}
       HELLOASSO_CLIENT_SECRET: ${HELLOASSO_CLIENT_SECRET:-}

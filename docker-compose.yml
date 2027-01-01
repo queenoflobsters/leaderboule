@@ -9,7 +9,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD est requis}
       POSTGRES_DB: ${POSTGRES_DB:-leaderboule}
     ports:
-      - "${POSTGRES_PORT:-5432}:5432" # For me to access the db anytime
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432" # Accès local uniquement
     volumes:
       - postgres_data:/var/lib/postgresql/data:z
     restart: unless-stopped
@@ -46,6 +46,12 @@ services:
       - DB_STATEMENT_TIMEOUT_SECS=${DB_STATEMENT_TIMEOUT_SECS:-}
     ports:
       - "${APP_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/healthz"]
+      start_period: 30s
+      interval: 30s
+      timeout: 5s
+      retries: 3
     restart: unless-stopped
     depends_on:
       postgres:

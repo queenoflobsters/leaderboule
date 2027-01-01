@@ -580,28 +580,35 @@ pub(super) fn UsernameEditor(user: ModerationUserSummary, refresh: Signal<u64>) 
 async fn copy_to_clipboard(value: &str) -> bool {
     #[cfg(all(target_arch = "wasm32", feature = "web"))]
     {
-        let mut eval = document::eval(
-            r#"
-            const text = await dioxus.recv();
-            if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
-                dioxus.send(false);
-            } else {
-                try {
-                    await navigator.clipboard.writeText(text);
-                    dioxus.send(true);
-                } catch (_) {
-                    dioxus.send(false);
-                }
-            }
-            "#,
-        );
-        if eval.send(value).is_err() {
+        let Some(window) = web_sys::window() else {
+            return false;
+        };
+        let Ok(clipboard) = js_sys::Reflect::get(
+            window.navigator().as_ref(),
+            &wasm_bindgen::JsValue::from_str("clipboard"),
+        ) else {
+            return false;
+        };
+        if clipboard.is_undefined() || clipboard.is_null() {
             return false;
         }
-        match eval.recv::<bool>().await {
-            Ok(success) => success,
-            Err(_) => false,
+        let Ok(write_text) =
+            js_sys::Reflect::get(&clipboard, &wasm_bindgen::JsValue::from_str("writeText"))
+        else {
+            return false;
+        };
+        if !write_text.is_function() {
+            return false;
         }
+        let write_text: &js_sys::Function = wasm_bindgen::JsCast::unchecked_ref(&write_text);
+        let Ok(promise) = write_text.call1(&clipboard, &wasm_bindgen::JsValue::from_str(value))
+        else {
+            return false;
+        };
+        let Ok(promise) = wasm_bindgen::JsCast::dyn_into::<js_sys::Promise>(promise) else {
+            return false;
+        };
+        wasm_bindgen_futures::JsFuture::from(promise).await.is_ok()
     }
     #[cfg(not(all(target_arch = "wasm32", feature = "web")))]
     {
@@ -610,79 +617,161 @@ async fn copy_to_clipboard(value: &str) -> bool {
     }
 }
 
+/// Gestion directe du dialogue de mot de passe temporaire, compatible avec la
+/// CSP : arrière-plan `inert`, piège de focus et restitution du focus.
 #[cfg(all(target_arch = "wasm32", feature = "web"))]
-const TEMPORARY_PASSWORD_MODAL_ACTIVATE_SCRIPT: &str = r#"
-(() => {
-  const dialog = document.getElementById("temporary-password-dialog");
-  if (!dialog) return;
-  const backdrop = dialog.parentElement;
-  if (!backdrop) return;
-  const previous = window.__leaderbouleTemporaryPasswordModal;
-  if (previous) {
-    document.removeEventListener("keydown", previous.onKeyDown, true);
-    for (const entry of previous.inerted) {
-      if (!entry.hadInert) entry.element.removeAttribute("inert");
-    }
-  }
-  const previouslyFocused = document.activeElement;
-  const inerted = [];
-  let current = backdrop;
-  while (current && current !== document.body) {
-    const parent = current.parentElement;
-    if (!parent) break;
-    for (const sibling of Array.from(parent.children)) {
-      if (sibling === current) continue;
-      const hadInert = sibling.hasAttribute("inert");
-      if (!hadInert) sibling.setAttribute("inert", "");
-      inerted.push({ element: sibling, hadInert });
-    }
-    current = parent;
-  }
-  const focusable = () => Array.from(dialog.querySelectorAll(
-    'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
-  )).filter((element) => element.offsetParent !== null || element === document.activeElement);
-  const initialFocus = dialog.querySelector("input[readonly]") || focusable()[0] || dialog;
-  if (initialFocus && typeof initialFocus.focus === "function") initialFocus.focus();
-  const onKeyDown = (event) => {
-    if (event.key !== "Tab") return;
-    const items = focusable();
-    if (items.length === 0) {
-      event.preventDefault();
-      return;
-    }
-    const first = items[0];
-    const last = items[items.length - 1];
-    if (event.shiftKey) {
-      if (document.activeElement === first || !dialog.contains(document.activeElement)) {
-        event.preventDefault();
-        last.focus();
-      }
-    } else if (document.activeElement === last || !dialog.contains(document.activeElement)) {
-      event.preventDefault();
-      first.focus();
-    }
-  };
-  document.addEventListener("keydown", onKeyDown, true);
-  window.__leaderbouleTemporaryPasswordModal = { previouslyFocused, inerted, onKeyDown };
-})();
-"#;
+mod temporary_password_modal {
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
-#[cfg(all(target_arch = "wasm32", feature = "web"))]
-const TEMPORARY_PASSWORD_MODAL_DEACTIVATE_SCRIPT: &str = r#"
-(() => {
-  const state = window.__leaderbouleTemporaryPasswordModal;
-  if (!state) return;
-  document.removeEventListener("keydown", state.onKeyDown, true);
-  for (const entry of state.inerted) {
-    if (!entry.hadInert) entry.element.removeAttribute("inert");
-  }
-  window.__leaderbouleTemporaryPasswordModal = null;
-  const target = state.previouslyFocused;
-  if (target && typeof target.focus === "function" && document.contains(target)) {
-    target.focus();
-  }
-})();
-"#;
+    use wasm_bindgen::prelude::Closure;
+    use wasm_bindgen::JsCast;
+    use web_sys::{window, Document, Element, HtmlElement, KeyboardEvent, Node};
+
+    pub type ModalState = Rc<RefCell<Option<TemporaryPasswordModal>>>;
+
+    pub struct TemporaryPasswordModal {
+        document: Document,
+        previously_focused: Option<Element>,
+        inerted: Vec<(Element, bool)>,
+        on_key_down: Closure<dyn FnMut(KeyboardEvent)>,
+    }
+
+    pub fn new_state() -> ModalState {
+        Rc::new(RefCell::new(None))
+    }
+
+    fn focusable(dialog: &Element) -> Vec<Element> {
+        let Ok(nodes) = dialog.query_selector_all(
+            "button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex=\"-1\"])",
+        ) else {
+            return Vec::new();
+        };
+        let active = window()
+            .and_then(|window| window.document())
+            .and_then(|document| document.active_element());
+        (0..nodes.length())
+            .filter_map(|index| nodes.item(index))
+            .filter_map(|node| node.dyn_into::<Element>().ok())
+            .filter(|element| {
+                element
+                    .dyn_ref::<HtmlElement>()
+                    .is_some_and(|html| html.offset_parent().is_some())
+                    || active.as_ref() == Some(element)
+            })
+            .collect()
+    }
+
+    fn focus(element: &Element) {
+        if let Some(html) = element.dyn_ref::<HtmlElement>() {
+            let _ = html.focus();
+        }
+    }
+
+    pub fn activate(state: &ModalState) {
+        deactivate(state);
+        let Some(document) = window().and_then(|window| window.document()) else {
+            return;
+        };
+        let Some(dialog) = document.get_element_by_id("temporary-password-dialog") else {
+            return;
+        };
+        let Some(backdrop) = dialog.parent_element() else {
+            return;
+        };
+        let previously_focused = document.active_element();
+        let mut inerted = Vec::new();
+        let body = document.body().map(|body| body.unchecked_into::<Element>());
+        if let Some(body) = body {
+            let mut current = backdrop;
+            while current != body {
+                let Some(parent) = current.parent_element() else {
+                    break;
+                };
+                let children = parent.children();
+                for index in 0..children.length() {
+                    let Some(sibling) = children.item(index) else {
+                        continue;
+                    };
+                    if sibling == current {
+                        continue;
+                    }
+                    let had_inert = sibling.has_attribute("inert");
+                    if !had_inert {
+                        let _ = sibling.set_attribute("inert", "");
+                    }
+                    inerted.push((sibling, had_inert));
+                }
+                current = parent;
+            }
+        }
+        let initial = dialog
+            .query_selector("input[readonly]")
+            .ok()
+            .flatten()
+            .or_else(|| focusable(&dialog).into_iter().next())
+            .unwrap_or_else(|| dialog.clone());
+        focus(&initial);
+        let dialog_for_keys = dialog.clone();
+        let on_key_down = Closure::<dyn FnMut(KeyboardEvent)>::new(move |event: KeyboardEvent| {
+            if event.key() != "Tab" {
+                return;
+            }
+            let items = focusable(&dialog_for_keys);
+            let Some(first) = items.first() else {
+                event.prevent_default();
+                return;
+            };
+            let last = items.last().unwrap_or(first);
+            let active = window()
+                .and_then(|window| window.document())
+                .and_then(|document| document.active_element());
+            let inside = active.as_ref().is_some_and(|active| {
+                Node::contains(
+                    dialog_for_keys.unchecked_ref::<Node>(),
+                    Some(active.unchecked_ref::<Node>()),
+                )
+            });
+            if event.shift_key() {
+                if active.as_ref() == Some(first) || !inside {
+                    event.prevent_default();
+                    focus(last);
+                }
+            } else if active.as_ref() == Some(last) || !inside {
+                event.prevent_default();
+                focus(first);
+            }
+        });
+        let listener: &js_sys::Function = on_key_down.as_ref().unchecked_ref();
+        let _ = document.add_event_listener_with_callback_and_bool("keydown", listener, true);
+        *state.borrow_mut() = Some(TemporaryPasswordModal {
+            document,
+            previously_focused,
+            inerted,
+            on_key_down,
+        });
+    }
+
+    pub fn deactivate(state: &ModalState) {
+        let Some(modal) = state.borrow_mut().take() else {
+            return;
+        };
+        let listener: &js_sys::Function = modal.on_key_down.as_ref().unchecked_ref();
+        let _ = modal
+            .document
+            .remove_event_listener_with_callback_and_bool("keydown", listener, true);
+        for (element, had_inert) in modal.inerted {
+            if !had_inert {
+                let _ = element.remove_attribute("inert");
+            }
+        }
+        if let Some(target) = modal.previously_focused {
+            if target.unchecked_ref::<Node>().is_connected() {
+                focus(&target);
+            }
+        }
+    }
+}
 
 #[component]
 pub(super) fn PasswordResetPanel(
@@ -701,19 +790,23 @@ pub(super) fn PasswordResetPanel(
     let mut copy_failed = use_signal(|| false);
     let user_id = user.id.clone();
 
+    #[cfg(all(target_arch = "wasm32", feature = "web"))]
+    let modal_state = use_hook(temporary_password_modal::new_state);
+    #[cfg(all(target_arch = "wasm32", feature = "web"))]
+    let modal_state_for_effect = modal_state.clone();
     use_effect(move || {
         #[cfg(all(target_arch = "wasm32", feature = "web"))]
         {
             if issued_password().is_some() {
-                let _ = document::eval(TEMPORARY_PASSWORD_MODAL_ACTIVATE_SCRIPT);
+                temporary_password_modal::activate(&modal_state_for_effect);
             } else {
-                let _ = document::eval(TEMPORARY_PASSWORD_MODAL_DEACTIVATE_SCRIPT);
+                temporary_password_modal::deactivate(&modal_state_for_effect);
             }
         }
     });
-    use_drop(|| {
+    use_drop(move || {
         #[cfg(all(target_arch = "wasm32", feature = "web"))]
-        let _ = document::eval(TEMPORARY_PASSWORD_MODAL_DEACTIVATE_SCRIPT);
+        temporary_password_modal::deactivate(&modal_state);
     });
 
     let reset = move |_| {
