@@ -125,9 +125,13 @@ redémarrage.
   debug), il vaut `http://localhost:8080` par défaut s'il est absent et
   `docker-compose.yml` le dérive automatiquement de `APP_PORT` ; si vous
   lancez l'application hors Compose sur un autre port, définissez par exemple
-  `PUBLIC_ORIGIN=http://localhost:8081`. Les requêtes `GET` et les assets
-  statiques ne sont pas concernés ; aucun en-tête CORS n'est ajouté et le
-  cookie de session reste `SameSite=Lax`.
+  `PUBLIC_ORIGIN=http://localhost:8081`. Sous `dx serve`, le proxy de la CLI
+  Dioxus réécrit l'en-tête `Host` vers l'adresse interne du serveur (`IP:PORT`) ;
+  l'application accepte cette autorité uniquement lorsque `DIOXUS_CLI_ENABLED=true`
+  et `DIOXUS_DEVSERVER_PORT` sont définis, sans jamais assouplir la validation de
+  production ni l'allowlist `PUBLIC_ORIGIN` (qui reste l'origine du navigateur).
+  Les requêtes `GET` et les assets statiques ne sont pas concernés ; aucun
+  en-tête CORS n'est ajouté et le cookie de session reste `SameSite=Lax`.
 - **Mots de passe et sessions :** longueur maximale de 128 caractères validée
   avant le hachage Argon2 ; le changement de mot de passe révoque les autres
   sessions de l'utilisateur tout en conservant la session courante ; la

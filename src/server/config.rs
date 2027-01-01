@@ -1,12 +1,16 @@
 //! Chargement et validation de la configuration serveur.
 
-use std::{collections::HashSet, fmt, sync::OnceLock, time::Duration};
+use std::{collections::HashSet, fmt, net::IpAddr, sync::OnceLock, time::Duration};
 
 use crate::api::validation::{is_valid_email, normalize_email};
 
 const DATABASE_URL_ENV: &str = "DATABASE_URL";
 const PUBLIC_ORIGIN_ENV: &str = "PUBLIC_ORIGIN";
 const APP_PORT_ENV: &str = "APP_PORT";
+const DIOXUS_CLI_ENABLED_ENV: &str = "DIOXUS_CLI_ENABLED";
+const DIOXUS_DEVSERVER_PORT_ENV: &str = "DIOXUS_DEVSERVER_PORT";
+const SERVER_IP_ENV: &str = "IP";
+const SERVER_PORT_ENV: &str = "PORT";
 const ADMIN_EMAILS_ENV: &str = "ADMIN_EMAILS";
 const HELLOASSO_CLIENT_ID_ENV: &str = "HELLOASSO_CLIENT_ID";
 const HELLOASSO_CLIENT_SECRET_ENV: &str = "HELLOASSO_CLIENT_SECRET";
@@ -81,6 +85,20 @@ pub struct Origin {
     pub(crate) scheme: OriginScheme,
     pub(crate) host: String,
     pub(crate) port: u16,
+}
+
+/// Autorité `Host` que le proxy de développement de la CLI Dioxus utilise
+/// lorsqu'il transmet les requêtes au serveur interne.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DevProxyHost {
+    pub(crate) host: String,
+    pub(crate) port: u16,
+}
+
+impl DevProxyHost {
+    pub(crate) fn matches(&self, host: &str, port: u16) -> bool {
+        self.host == host && self.port == port
+    }
 }
 
 /// Liste des origines autorisées pour les requêtes mutantes `/api/*`.
@@ -398,6 +416,7 @@ impl std::error::Error for ConfigError {}
 pub struct Config {
     pub database_url: String,
     pub public_origins: OriginConfig,
+    pub(crate) dev_proxy_host: Option<DevProxyHost>,
     pub admin_emails: AdminEmailsConfig,
     pub pool: PoolConfig,
     pub helloasso: Option<HelloassoConfig>,
@@ -510,6 +529,34 @@ fn resolve_public_origins(
     OriginConfig::parse("http://localhost:8080")
 }
 
+/// Dérive l'autorité interne du proxy `dx serve` quand le serveur tourne sous
+/// la CLI Dioxus. Les variables `IP`/`PORT` seules ne suffisent pas car le
+/// Dockerfile de production les définit aussi.
+fn resolve_dev_proxy_host(get_env: &impl Fn(&str) -> Option<String>) -> Option<DevProxyHost> {
+    if read_env_value(get_env, DIOXUS_CLI_ENABLED_ENV).as_deref() != Some("true")
+        || read_env_value(get_env, DIOXUS_DEVSERVER_PORT_ENV).is_none()
+    {
+        return None;
+    }
+
+    let ip = read_env_value(get_env, SERVER_IP_ENV)?
+        .parse::<IpAddr>()
+        .ok()?;
+    let port = read_env_value(get_env, SERVER_PORT_ENV)?
+        .parse::<u16>()
+        .ok()?;
+    if port == 0 {
+        return None;
+    }
+
+    let host = match ip {
+        IpAddr::V4(ip) => ip.to_string(),
+        IpAddr::V6(ip) => format!("[{ip}]"),
+    };
+
+    Some(DevProxyHost { host, port })
+}
+
 fn resolve_admin_emails(
     get_env: &impl Fn(&str) -> Option<String>,
 ) -> Result<AdminEmailsConfig, ConfigError> {
@@ -530,6 +577,7 @@ pub fn load_with_debug_flag(
 ) -> Result<Config, ConfigError> {
     let database_url = parse_database_url(get_env(DATABASE_URL_ENV).as_deref())?;
     let public_origins = resolve_public_origins(&get_env, is_debug_build)?;
+    let dev_proxy_host = resolve_dev_proxy_host(&get_env);
     let admin_emails = resolve_admin_emails(&get_env)?;
     let pool = PoolConfig::from_env(&get_env)?;
 
@@ -546,6 +594,7 @@ pub fn load_with_debug_flag(
     Ok(Config {
         database_url,
         public_origins,
+        dev_proxy_host,
         admin_emails,
         pool,
         helloasso,
@@ -578,6 +627,11 @@ pub fn database_url() -> Result<&'static str, ConfigError> {
 /// Origines autorisées pour les requêtes mutantes `/api/*`.
 pub fn public_origins() -> Option<&'static OriginConfig> {
     get().map(|config| &config.public_origins)
+}
+
+/// Autorité interne du proxy `dx serve`, si le serveur tourne sous la CLI.
+pub(crate) fn dev_proxy_host() -> Option<&'static DevProxyHost> {
+    get().and_then(|config| config.dev_proxy_host.as_ref())
 }
 
 /// Emails administrateurs définis au démarrage via `ADMIN_EMAILS`.
@@ -875,6 +929,57 @@ mod tests {
                 "origine invalide acceptée : {raw}"
             );
         }
+    }
+
+    #[test]
+    fn dev_proxy_host_requires_dioxus_cli_devserver_and_bind_address() {
+        let mut env = db_env();
+        env.insert(SERVER_IP_ENV.to_string(), "127.0.0.1".to_string());
+        env.insert(SERVER_PORT_ENV.to_string(), "35675".to_string());
+
+        let config = load_with_debug_flag(env_getter(&env), true).expect("config debug valide");
+        assert_eq!(config.dev_proxy_host, None);
+
+        env.insert(DIOXUS_CLI_ENABLED_ENV.to_string(), "true".to_string());
+        let config = load_with_debug_flag(env_getter(&env), true).expect("config debug valide");
+        assert_eq!(config.dev_proxy_host, None);
+
+        env.insert(DIOXUS_DEVSERVER_PORT_ENV.to_string(), "8080".to_string());
+        let config = load_with_debug_flag(env_getter(&env), true).expect("config debug valide");
+        assert_eq!(
+            config.dev_proxy_host,
+            Some(DevProxyHost {
+                host: "127.0.0.1".to_string(),
+                port: 35675,
+            })
+        );
+
+        env.insert(SERVER_IP_ENV.to_string(), "::1".to_string());
+        let config = load_with_debug_flag(env_getter(&env), true).expect("config debug valide");
+        assert_eq!(
+            config.dev_proxy_host,
+            Some(DevProxyHost {
+                host: "[::1]".to_string(),
+                port: 35675,
+            })
+        );
+    }
+
+    #[test]
+    fn dev_proxy_host_stays_none_when_cli_metadata_is_incomplete() {
+        let mut env = db_env();
+        env.insert(DIOXUS_CLI_ENABLED_ENV.to_string(), "true".to_string());
+        env.insert(DIOXUS_DEVSERVER_PORT_ENV.to_string(), "8080".to_string());
+        env.insert(SERVER_IP_ENV.to_string(), "pas-une-ip".to_string());
+        env.insert(SERVER_PORT_ENV.to_string(), "35675".to_string());
+
+        let config = load_with_debug_flag(env_getter(&env), true).expect("config debug valide");
+        assert_eq!(config.dev_proxy_host, None);
+
+        env.insert(SERVER_IP_ENV.to_string(), "127.0.0.1".to_string());
+        env.insert(SERVER_PORT_ENV.to_string(), "0".to_string());
+        let config = load_with_debug_flag(env_getter(&env), true).expect("config debug valide");
+        assert_eq!(config.dev_proxy_host, None);
     }
 
     #[test]

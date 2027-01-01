@@ -515,12 +515,14 @@ pub mod middleware {
     ///
     /// Fonction pure : les méthodes non mutantes passent toujours, les autres
     /// exigent un `Origin` dans la liste autorisée et un `Host` qui pointe vers
-    /// la même autorité hôte:port (ports 80/443 normalisés). Les en-têtes
-    /// `X-Forwarded-*` ne sont jamais consultés.
+    /// la même autorité hôte:port (ports 80/443 normalisés), ou vers l'autorité
+    /// interne du proxy `dx serve` configurée pour le développement. Les
+    /// en-têtes `X-Forwarded-*` ne sont jamais consultés.
     pub(crate) fn check_origin_host(
         method: &Method,
         headers: &HeaderMap,
         origin_config: &config::OriginConfig,
+        dev_proxy_host: Option<&config::DevProxyHost>,
     ) -> Result<(), OriginCheckError> {
         if !is_state_changing_method(method) {
             return Ok(());
@@ -551,7 +553,10 @@ pub mod middleware {
         let (host, port) =
             config::parse_authority(host_str).ok_or(OriginCheckError::InvalidHost)?;
         let effective_port = port.unwrap_or_else(|| origin.scheme.default_port());
-        if host != origin.host || effective_port != origin.port {
+        let host_matches_origin = host == origin.host && effective_port == origin.port;
+        let host_matches_dev_proxy =
+            dev_proxy_host.is_some_and(|proxy| proxy.matches(&host, effective_port));
+        if !host_matches_origin && !host_matches_dev_proxy {
             return Err(OriginCheckError::HostMismatch);
         }
 
@@ -587,7 +592,12 @@ pub mod middleware {
                 );
                 return origin_forbidden_response();
             };
-            if let Err(rejection) = check_origin_host(req.method(), req.headers(), origin_config) {
+            if let Err(rejection) = check_origin_host(
+                req.method(),
+                req.headers(),
+                origin_config,
+                config::dev_proxy_host(),
+            ) {
                 debug!("GUARD : requête API refusée (Origin/Host invalide : {rejection:?})");
                 return origin_forbidden_response();
             }
@@ -1565,7 +1575,7 @@ mod tests {
         },
         server::{
             access,
-            config::{AdminEmailsConfig, OriginConfig},
+            config::{AdminEmailsConfig, DevProxyHost, OriginConfig},
             entities::{activity_log, session as session_entity, user, user_cred},
             helloasso::PayerInfo,
             moderation::reset_password_with_db,
@@ -1882,7 +1892,7 @@ mod tests {
         let headers = request_headers("https://leaderboule.example.com", "leaderboule.example.com");
 
         for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
-            assert_eq!(check_origin_host(&method, &headers, &config), Ok(()));
+            assert_eq!(check_origin_host(&method, &headers, &config, None), Ok(()));
         }
     }
 
@@ -1895,10 +1905,10 @@ mod tests {
             "https://leaderboule.example.com",
             "leaderboule.example.com:443",
         );
-        assert!(check_origin_host(&Method::POST, &https_headers, &config).is_ok());
+        assert!(check_origin_host(&Method::POST, &https_headers, &config, None).is_ok());
 
         let http_headers = request_headers("http://localhost:80", "localhost");
-        assert!(check_origin_host(&Method::POST, &http_headers, &config).is_ok());
+        assert!(check_origin_host(&Method::POST, &http_headers, &config, None).is_ok());
     }
 
     #[test]
@@ -1908,19 +1918,19 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(HOST, HeaderValue::from_static("leaderboule.example.com"));
         assert_eq!(
-            check_origin_host(&Method::POST, &headers, &config),
+            check_origin_host(&Method::POST, &headers, &config, None),
             Err(OriginCheckError::MissingOrigin)
         );
 
         let headers = request_headers("https://evil.example.com", "leaderboule.example.com");
         assert_eq!(
-            check_origin_host(&Method::POST, &headers, &config),
+            check_origin_host(&Method::POST, &headers, &config, None),
             Err(OriginCheckError::OriginNotAllowed)
         );
 
         let headers = request_headers("null", "leaderboule.example.com");
         assert_eq!(
-            check_origin_host(&Method::POST, &headers, &config),
+            check_origin_host(&Method::POST, &headers, &config, None),
             Err(OriginCheckError::InvalidOrigin)
         );
     }
@@ -1931,7 +1941,7 @@ mod tests {
 
         let headers = request_headers("https://leaderboule.example.com", "evil.example.com");
         assert_eq!(
-            check_origin_host(&Method::POST, &headers, &config),
+            check_origin_host(&Method::POST, &headers, &config, None),
             Err(OriginCheckError::HostMismatch)
         );
 
@@ -1940,7 +1950,7 @@ mod tests {
             "leaderboule.example.com:8443",
         );
         assert_eq!(
-            check_origin_host(&Method::POST, &headers, &config),
+            check_origin_host(&Method::POST, &headers, &config, None),
             Err(OriginCheckError::HostMismatch)
         );
 
@@ -1950,14 +1960,48 @@ mod tests {
             HeaderValue::from_static("https://leaderboule.example.com"),
         );
         assert_eq!(
-            check_origin_host(&Method::POST, &headers, &config),
+            check_origin_host(&Method::POST, &headers, &config, None),
             Err(OriginCheckError::MissingHost)
         );
 
         let headers = request_headers("https://leaderboule.example.com", "host invalide");
         assert_eq!(
-            check_origin_host(&Method::POST, &headers, &config),
+            check_origin_host(&Method::POST, &headers, &config, None),
             Err(OriginCheckError::InvalidHost)
+        );
+    }
+
+    #[test]
+    fn origin_check_accepts_dioxus_dev_proxy_host() {
+        let config = OriginConfig::parse("http://localhost:8080").expect("config valide");
+        let dev_proxy = DevProxyHost {
+            host: "127.0.0.1".to_string(),
+            port: 35675,
+        };
+        let headers = request_headers("http://localhost:8080", "127.0.0.1:35675");
+
+        assert_eq!(
+            check_origin_host(&Method::POST, &headers, &config, Some(&dev_proxy)),
+            Ok(())
+        );
+        assert_eq!(
+            check_origin_host(&Method::POST, &headers, &config, None),
+            Err(OriginCheckError::HostMismatch)
+        );
+        assert_eq!(
+            check_origin_host(
+                &Method::POST,
+                &request_headers("http://evil.example.com", "127.0.0.1:35675"),
+                &config,
+                Some(&dev_proxy)
+            ),
+            Err(OriginCheckError::OriginNotAllowed)
+        );
+
+        let wrong_host = request_headers("http://localhost:8080", "127.0.0.1:35676");
+        assert_eq!(
+            check_origin_host(&Method::POST, &wrong_host, &config, Some(&dev_proxy)),
+            Err(OriginCheckError::HostMismatch)
         );
     }
 
@@ -1966,9 +2010,9 @@ mod tests {
         let config = OriginConfig::parse("https://leaderboule.example.com").expect("config valide");
         let empty = HeaderMap::new();
 
-        assert!(check_origin_host(&Method::GET, &empty, &config).is_ok());
-        assert!(check_origin_host(&Method::HEAD, &empty, &config).is_ok());
-        assert!(check_origin_host(&Method::OPTIONS, &empty, &config).is_ok());
+        assert!(check_origin_host(&Method::GET, &empty, &config, None).is_ok());
+        assert!(check_origin_host(&Method::HEAD, &empty, &config, None).is_ok());
+        assert!(check_origin_host(&Method::OPTIONS, &empty, &config, None).is_ok());
     }
 
     #[test]
@@ -1982,7 +2026,7 @@ mod tests {
             HeaderValue::from_static("evil.example.com"),
         );
         headers.insert("x-forwarded-proto", HeaderValue::from_static("http"));
-        assert!(check_origin_host(&Method::POST, &headers, &config).is_ok());
+        assert!(check_origin_host(&Method::POST, &headers, &config, None).is_ok());
 
         let mut headers = request_headers("https://evil.example.com", "leaderboule.example.com");
         headers.insert(
@@ -1991,7 +2035,7 @@ mod tests {
         );
         headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
         assert_eq!(
-            check_origin_host(&Method::POST, &headers, &config),
+            check_origin_host(&Method::POST, &headers, &config, None),
             Err(OriginCheckError::OriginNotAllowed)
         );
     }
@@ -2004,7 +2048,7 @@ mod tests {
         headers.append(ORIGIN, HeaderValue::from_static("https://evil.example.com"));
 
         assert_eq!(
-            check_origin_host(&Method::POST, &headers, &config),
+            check_origin_host(&Method::POST, &headers, &config, None),
             Err(OriginCheckError::InvalidOrigin)
         );
     }
