@@ -724,12 +724,12 @@ The margin is identical; finishing is strictly better for both players. This is 
   - all constants;
   - `compute_changes`;
   - MoV, team rating, individual distribution, rounding;
-  - 13 unit tests.
-- `src/server/db.rs`
   - `UserWithElo` now carries `games_played`;
+  - 13 unit tests.
+- `src/server/games.rs`
   - `map_usernames` loads the players’ current Elo and experience;
   - `register_game` persists `game_players.elo_change` and updates users atomically.
-- `src/server/moderation.rs`
+- `src/server/moderation/games.rs`
   - game edits reverse the old `game_players.elo_change` values first;
   - then reload the post-reversal Elo and `games_played`;
   - then recompute the new game with the same engine;

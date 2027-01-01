@@ -3,7 +3,7 @@ use std::collections::HashSet;
 
 use uuid::Uuid;
 
-use crate::{api::db::global::GameSendItem, server::db::UserWithElo};
+use crate::api::db::global::GameSendItem;
 
 pub const DEFAULT_ELO: u64 = 400;
 
@@ -56,6 +56,15 @@ pub struct UserGameLog {
     pub id: Uuid,
     pub elo_change: i64,
     pub won: bool,
+}
+
+/// Petite structure pour le calcul d'elo.
+#[derive(Clone)]
+pub struct UserWithElo {
+    pub id: Uuid,
+    pub elo: u64,
+    /// Nombre de parties jouées avant la partie en cours de calcul.
+    pub games_played: u64,
 }
 
 /// Vérifie si la partie est valide.

@@ -16,6 +16,9 @@ pub mod db;
 /// Conversions d'erreurs serveur vers `AppError`
 pub mod error;
 
+/// Requêtes et mutations des parties et du calcul Elo
+pub mod games;
+
 /// Logique métier de la modération
 pub mod moderation;
 
@@ -24,6 +27,9 @@ pub mod entities;
 
 /// Sous-système pour communiquer avec l'API Helloasso
 pub mod helloasso;
+
+/// Classement, recherche et rang des joueurs
+pub mod leaderboard;
 
 /// Migrations SQL versionnées du schéma PostgreSQL (D1)
 pub mod migrations;

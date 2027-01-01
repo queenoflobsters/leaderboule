@@ -29,13 +29,45 @@ fn is_safe_validation_message(message: &str) -> bool {
     SAFE_VALIDATION_MESSAGES.contains(&message)
 }
 
+/// Journalise une erreur PostgreSQL avec un contexte structuré, sans SQL brut
+/// ni PII (type d'erreur, SQLSTATE ou contrainte uniquement).
+pub(crate) fn log_db_error(operation: &'static str, error: &DbErr) {
+    tracing::error!(
+        operation,
+        cause = %describe_db_error(error),
+        "Erreur PostgreSQL"
+    );
+}
+
+/// Journalise un avertissement de server function structuré sans texte brut.
+pub(crate) fn log_server_fn_warning(operation: &'static str, error: &ServerFnError) {
+    tracing::warn!(
+        operation,
+        cause = %describe_server_fn_error(error),
+        "Erreur serveur"
+    );
+}
+
+/// Résume une erreur de server function sans exposer son message brut.
+pub(crate) fn describe_server_fn_error(error: &ServerFnError) -> String {
+    match error {
+        ServerFnError::ServerError { code, .. } => format!("erreur serveur (code {code})"),
+        ServerFnError::Request(_) => "erreur de requête".to_string(),
+        ServerFnError::StreamError(_) => "erreur de flux de réponse".to_string(),
+        ServerFnError::Registration(_) => "erreur d'enregistrement".to_string(),
+        ServerFnError::UnsupportedRequestMethod(_) => "méthode HTTP non supportée".to_string(),
+        ServerFnError::MiddlewareError(_) => "erreur de middleware".to_string(),
+        ServerFnError::Deserialization(_) => "erreur de désérialisation".to_string(),
+        ServerFnError::Serialization(_) => "erreur de sérialisation".to_string(),
+        ServerFnError::Args(_) => "arguments invalides".to_string(),
+        ServerFnError::MissingArg(_) => "argument manquant".to_string(),
+        ServerFnError::Response(_) => "erreur de réponse".to_string(),
+    }
+}
+
 impl From<DbErr> for AppError {
     fn from(error: DbErr) -> Self {
-        tracing::error!(
-            operation = "database",
-            cause = %describe_db_error(&error),
-            "Erreur PostgreSQL"
-        );
+        log_db_error("database", &error);
         AppError::Internal
     }
 }
@@ -118,7 +150,7 @@ fn log_server_error(operation: &'static str, error: &ServerFnError) {
     }
 }
 
-fn redact_log_message(message: &str) -> String {
+pub(crate) fn redact_log_message(message: &str) -> String {
     message
         .split_whitespace()
         .map(|part| if part.contains('@') { "<email>" } else { part })
@@ -201,7 +233,8 @@ fn describe_reqwest_error(error: &reqwest::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        describe_db_error, describe_reqwest_error, redact_log_message, sanitize_server_fn_error,
+        describe_db_error, describe_reqwest_error, describe_server_fn_error, redact_log_message,
+        sanitize_server_fn_error,
     };
     use crate::api::error::AppError;
     use dioxus::server::ServerFnError;
@@ -282,6 +315,18 @@ mod tests {
         assert!(redacted.contains("<email>"));
         assert!(redacted.contains("operation"));
         assert_eq!(redact_log_message("aucun email ici"), "aucun email ici");
+    }
+
+    #[test]
+    fn server_fn_warning_summary_omits_raw_message_and_pii() {
+        let raw = "Execution Error: SELECT secret FROM users WHERE email = 'secret@example.com'";
+        let summary = describe_server_fn_error(&ServerFnError::new(raw));
+        assert_eq!(summary, "erreur serveur (code 500)");
+        assert!(!summary.contains("SELECT"));
+        assert!(!summary.contains("secret@example.com"));
+
+        let args = ServerFnError::Args("secret@example.com".to_string());
+        assert_eq!(describe_server_fn_error(&args), "arguments invalides");
     }
 
     #[test]

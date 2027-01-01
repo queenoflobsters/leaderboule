@@ -165,10 +165,15 @@ pub mod session {
     /// sans supprimer la session : seule une session expirée ou rattachée à un
     /// compte bloqué/introuvable est retirée.
     pub async fn get_from_db(session_token: &SessionToken) -> Option<session_entity::Model> {
+        const OPERATION: &str = "auth::session_get";
         let db = match db::get().await {
             Ok(db) => db,
-            Err(_) => {
-                warn!("AUTH : base de données indisponible pour vérifier la session");
+            Err(error) => {
+                warn!(
+                    operation = OPERATION,
+                    cause = %crate::server::error::describe_server_fn_error(&error),
+                    "AUTH : base de données indisponible pour vérifier la session"
+                );
                 return None;
             }
         };
@@ -179,20 +184,27 @@ pub mod session {
         {
             Ok(Some(session)) => session,
             Ok(None) => return None,
-            Err(_) => {
-                warn!("AUTH : erreur de lecture de la session en base");
+            Err(error) => {
+                warn!(
+                    operation = OPERATION,
+                    cause = %crate::server::error::describe_db_error(&error),
+                    "AUTH : erreur de lecture de la session en base"
+                );
                 return None;
             }
         };
 
         if session_match.expires_at <= utils::current_time_secs() as i64 {
             debug!("AUTH : session expirée");
-            if session_entity::Entity::delete_by_id(session_match.id)
+            if let Err(error) = session_entity::Entity::delete_by_id(session_match.id)
                 .exec(db)
                 .await
-                .is_err()
             {
-                warn!("AUTH : impossible de supprimer une session expirée");
+                warn!(
+                    operation = OPERATION,
+                    cause = %crate::server::error::describe_db_error(&error),
+                    "AUTH : impossible de supprimer une session expirée"
+                );
             }
             return None;
         }
@@ -203,25 +215,36 @@ pub mod session {
             Ok(Some(user)) => user,
             Ok(None) => {
                 debug!("AUTH : session rattachée à un compte introuvable, suppression");
-                if session_entity::Entity::delete_by_id(session_match.id)
+                if let Err(error) = session_entity::Entity::delete_by_id(session_match.id)
                     .exec(db)
                     .await
-                    .is_err()
                 {
-                    warn!("AUTH : impossible de supprimer une session orpheline");
+                    warn!(
+                        operation = OPERATION,
+                        cause = %crate::server::error::describe_db_error(&error),
+                        "AUTH : impossible de supprimer une session orpheline"
+                    );
                 }
                 return None;
             }
-            Err(_) => {
-                warn!("AUTH : erreur de lecture du compte lié à la session");
+            Err(error) => {
+                warn!(
+                    operation = OPERATION,
+                    cause = %crate::server::error::describe_server_fn_error(&error),
+                    "AUTH : erreur de lecture du compte lié à la session"
+                );
                 return None;
             }
         };
 
         let active_user = match access::refresh_sanction_state(user).await {
             Ok(user) => user,
-            Err(_) => {
-                warn!("AUTH : erreur lors de la vérification de l'état du compte");
+            Err(error) => {
+                warn!(
+                    operation = OPERATION,
+                    cause = %crate::server::error::describe_server_fn_error(&error),
+                    "AUTH : erreur lors de la vérification de l'état du compte"
+                );
                 return None;
             }
         };
@@ -238,19 +261,24 @@ pub mod session {
                 Ok(Some(must_change_password)) => must_change_password,
                 Ok(None) => {
                     debug!("AUTH : session sans identifiants de mot de passe, suppression");
-                    if session_entity::Entity::delete_by_id(session_match.id)
+                    if let Err(error) = session_entity::Entity::delete_by_id(session_match.id)
                         .exec(db)
                         .await
-                        .is_err()
                     {
                         warn!(
+                            operation = OPERATION,
+                            cause = %crate::server::error::describe_db_error(&error),
                             "AUTH : impossible de supprimer une session sans identifiants de mot de passe"
                         );
                     }
                     return None;
                 }
-                Err(_) => {
-                    warn!("AUTH : erreur de lecture des identifiants liés à la session");
+                Err(error) => {
+                    warn!(
+                        operation = OPERATION,
+                        cause = %crate::server::error::describe_db_error(&error),
+                        "AUTH : erreur de lecture des identifiants liés à la session"
+                    );
                     return None;
                 }
             };
@@ -259,12 +287,13 @@ pub mod session {
                 debug!(
                     "AUTH : session rattachée à un changement de mot de passe obligatoire, suppression"
                 );
-                if session_entity::Entity::delete_by_id(session_match.id)
+                if let Err(error) = session_entity::Entity::delete_by_id(session_match.id)
                     .exec(db)
                     .await
-                    .is_err()
                 {
                     warn!(
+                        operation = OPERATION,
+                        cause = %crate::server::error::describe_db_error(&error),
                         "AUTH : impossible de supprimer une session avec changement de mot de passe requis"
                     );
                 }
@@ -275,12 +304,15 @@ pub mod session {
             Some(session_match)
         } else {
             debug!("AUTH : session rattachée à un compte bloqué, suppression");
-            if session_entity::Entity::delete_by_id(session_match.id)
+            if let Err(error) = session_entity::Entity::delete_by_id(session_match.id)
                 .exec(db)
                 .await
-                .is_err()
             {
-                warn!("AUTH : impossible de supprimer une session bloquée");
+                warn!(
+                    operation = OPERATION,
+                    cause = %crate::server::error::describe_db_error(&error),
+                    "AUTH : impossible de supprimer une session bloquée"
+                );
             }
             None
         }
@@ -445,7 +477,11 @@ pub mod middleware {
 
         if is_api_path(&path) {
             let Some(origin_config) = config::public_origins() else {
-                error!("GUARD : configuration des origines indisponible");
+                error!(
+                    operation = "auth::guard",
+                    cause = "configuration des origines indisponible",
+                    "GUARD : configuration des origines indisponible"
+                );
                 return origin_forbidden_response();
             };
             if let Err(rejection) = check_origin_host(req.method(), req.headers(), origin_config) {
@@ -723,8 +759,12 @@ pub mod account {
                 Ok(user_id)
             }
             Err(error) => {
-                if transaction.rollback().await.is_err() {
-                    warn!("AUTH : échec du rollback de la création de compte");
+                if let Err(rollback_error) = transaction.rollback().await {
+                    warn!(
+                        operation = "auth::create_account",
+                        cause = %crate::server::error::describe_db_error(&rollback_error),
+                        "AUTH : échec du rollback de la création de compte"
+                    );
                 }
                 Err(error)
             }
@@ -1096,8 +1136,12 @@ pub mod credentials {
                 Ok(None)
             }
             Err(error) => {
-                if transaction.rollback().await.is_err() {
-                    warn!("AUTH : échec du rollback de la création de session");
+                if let Err(rollback_error) = transaction.rollback().await {
+                    warn!(
+                        operation = "auth::create_login_session",
+                        cause = %crate::server::error::describe_db_error(&rollback_error),
+                        "AUTH : échec du rollback de la création de session"
+                    );
                 }
                 Err(error)
             }
@@ -1214,8 +1258,12 @@ pub mod credentials {
                 Ok(Err(error))
             }
             Err(error) => {
-                if transaction.rollback().await.is_err() {
-                    warn!("AUTH : échec du rollback de la rotation de mot de passe");
+                if let Err(rollback_error) = transaction.rollback().await {
+                    warn!(
+                        operation = "auth::complete_password_change",
+                        cause = %crate::server::error::describe_db_error(&rollback_error),
+                        "AUTH : échec du rollback de la rotation de mot de passe"
+                    );
                 }
                 Err(error)
             }
@@ -1381,8 +1429,12 @@ pub mod credentials {
                 Ok(Err(message))
             }
             Err(error) => {
-                if transaction.rollback().await.is_err() {
-                    warn!("AUTH : échec du rollback du changement de mot de passe");
+                if let Err(rollback_error) = transaction.rollback().await {
+                    warn!(
+                        operation = "auth::change_password",
+                        cause = %crate::server::error::describe_db_error(&rollback_error),
+                        "AUTH : échec du rollback du changement de mot de passe"
+                    );
                 }
                 Err(error)
             }

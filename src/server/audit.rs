@@ -1,6 +1,6 @@
 //! Écriture des journaux d'activité et d'audit.
 
-use dioxus::{logger::tracing, server::ServerFnError};
+use dioxus::server::ServerFnError;
 use sea_orm::{ActiveModelTrait, ConnectionTrait, Set};
 use uuid::Uuid;
 
@@ -73,7 +73,7 @@ pub async fn log_activity_best_effort_with_conn<C: ConnectionTrait>(
     description: String,
 ) {
     if let Err(error) = log_activity(conn, user_id, kind, description).await {
-        tracing::warn!("Impossible d'écrire dans le journal d'activité : {error}");
+        crate::server::error::log_server_fn_warning("audit::log_activity", &error);
     }
 }
 
@@ -83,7 +83,7 @@ pub async fn log_activity_best_effort(user_id: Uuid, kind: &str, description: St
     match db::get().await {
         Ok(db) => log_activity_best_effort_with_conn(db, user_id, kind, description).await,
         Err(error) => {
-            tracing::warn!("Impossible d'écrire dans le journal d'activité : {error}");
+            crate::server::error::log_server_fn_warning("audit::log_activity", &error);
         }
     }
 }

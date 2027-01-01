@@ -116,7 +116,11 @@ async fn parse_json_response<T: DeserializeOwned>(
 /// Retourne le client Helloasso configuré au démarrage.
 pub fn get() -> Result<&'static HelloassoClient, ServerFnError> {
     let config = config::helloasso().ok_or_else(|| {
-        warn!("Helloasso indisponible : {}", HelloassoError::NotConfigured);
+        warn!(
+            operation = "helloasso::get",
+            cause = %HelloassoError::NotConfigured,
+            "Helloasso indisponible"
+        );
         service_unavailable()
     })?;
     match HELLOASSO_CLIENT
@@ -124,7 +128,11 @@ pub fn get() -> Result<&'static HelloassoClient, ServerFnError> {
     {
         Ok(client) => Ok(client),
         Err(error) => Err({
-            warn!("Helloasso indisponible : {error}");
+            warn!(
+                operation = "helloasso::get",
+                cause = %error,
+                "Helloasso indisponible"
+            );
             service_unavailable()
         }),
     }
@@ -172,7 +180,11 @@ impl HelloassoClient {
     async fn get_adherent(&self, email: &str) -> Result<Option<PayerInfo>, ServerFnError> {
         let email = normalize_email(email);
         let access_token = self.get_access_token().await.map_err(|error| {
-            tracing::warn!("Helloasso : impossible d'obtenir un jeton d'accès ({error})");
+            tracing::warn!(
+                operation = "helloasso::get_adherent",
+                cause = %error,
+                "Helloasso : impossible d'obtenir un jeton d'accès"
+            );
             service_unavailable()
         })?;
 
@@ -192,17 +204,27 @@ impl HelloassoClient {
             .map_err(|error| {
                 let error = HelloassoError::Request(request_error_label(&error));
                 tracing::warn!(
-                    "Helloasso : échec de la requête de la liste des adhérents ({error})"
+                    operation = "helloasso::get_adherent",
+                    cause = %error,
+                    "Helloasso : échec de la requête de la liste des adhérents"
                 );
                 service_unavailable()
             })?;
         if response.status() == reqwest::StatusCode::UNAUTHORIZED {
             self.invalidate_access_token(&access_token).await;
-            tracing::warn!("Helloasso : jeton d'accès refusé par l'API (401)");
+            tracing::warn!(
+                operation = "helloasso::get_adherent",
+                cause = "statut HTTP 401",
+                "Helloasso : jeton d'accès refusé par l'API"
+            );
             return Err(service_unavailable());
         }
         let response: HelloassoResponse = parse_json_response(response).await.map_err(|error| {
-            tracing::warn!("Helloasso : réponse de la liste des adhérents invalide ({error})");
+            tracing::warn!(
+                operation = "helloasso::get_adherent",
+                cause = %error,
+                "Helloasso : réponse de la liste des adhérents invalide"
+            );
             service_unavailable()
         })?;
 
@@ -289,7 +311,9 @@ impl HelloassoClient {
                 Ok(response) => response,
                 Err(error) => {
                     tracing::warn!(
-                        "Helloasso : échec du rafraîchissement des jetons ({error}), nouvelle demande d'un jeton"
+                        operation = "helloasso::get_access_token",
+                        cause = %error,
+                        "Helloasso : échec du rafraîchissement des jetons, nouvelle demande d'un jeton"
                     );
                     *self.tokens.write().await = None;
                     self.request_access_token().await?
