@@ -6,12 +6,11 @@
 //! les nouveaux, afin que l'Elo et les compteurs restent cohérents.
 
 use dioxus::logger::tracing::warn;
-use dioxus::server::ServerFnError;
 use sea_orm::DatabaseTransaction;
 use uuid::Uuid;
 
 use crate::{
-    api::{moderation::ModerationUserSummary, types::UserRole},
+    api::{error::AppError, moderation::ModerationUserSummary, types::UserRole},
     server::{access, config, db, entities::user},
 };
 
@@ -33,19 +32,36 @@ pub(crate) use users::{change_username_with_db, reset_password_with_db, update_s
 
 const TIMELINE_LIMIT: usize = 80;
 
-fn invalid_id() -> ServerFnError {
-    ServerFnError::ServerError {
-        message: "Identifiant invalide".to_string(),
-        code: 400,
-        details: None,
+fn validation(message: impl Into<String>) -> AppError {
+    AppError::Validation {
+        field: None,
+        message: message.into(),
     }
 }
 
-fn not_found(message: &str) -> ServerFnError {
-    ServerFnError::ServerError {
+fn invalid_user_id() -> AppError {
+    validation("Identifiant utilisateur invalide")
+}
+
+fn invalid_game_id() -> AppError {
+    validation("Identifiant de partie invalide")
+}
+
+fn not_found(message: &str) -> AppError {
+    AppError::NotFound {
         message: message.to_string(),
-        code: 404,
-        details: None,
+    }
+}
+
+fn conflict(message: impl Into<String>) -> AppError {
+    AppError::Conflict {
+        message: message.into(),
+    }
+}
+
+fn forbidden(message: impl Into<String>) -> AppError {
+    AppError::Forbidden {
+        message: message.into(),
     }
 }
 
@@ -118,16 +134,12 @@ fn audit_label(action: &str) -> &'static str {
 async fn finish_transaction<T>(
     operation: &'static str,
     transaction: DatabaseTransaction,
-    outcome: Result<Result<T, String>, ServerFnError>,
-) -> Result<Result<T, String>, ServerFnError> {
+    outcome: Result<T, AppError>,
+) -> Result<T, AppError> {
     match outcome {
-        Ok(Ok(value)) => {
+        Ok(value) => {
             transaction.commit().await.map_err(db::db_err)?;
-            Ok(Ok(value))
-        }
-        Ok(Err(message)) => {
-            transaction.rollback().await.map_err(db::db_err)?;
-            Ok(Err(message))
+            Ok(value)
         }
         Err(error) => {
             if let Err(rollback_error) = transaction.rollback().await {
@@ -158,6 +170,7 @@ mod tests {
     use crate::{
         api::{
             db::global::GameSendItem,
+            error::AppError,
             moderation::{GameEditInput, SanctionInput, UserStatsUpdate},
             types::{SanctionKind, UserRole, UserStatus},
         },
@@ -287,7 +300,7 @@ mod tests {
             .await
             .expect("lecture du rapporteur impossible")
             .expect("rapporteur présent");
-        let result = db::register_game_with_db(
+        db::register_game_with_db(
             &database.connection,
             recorder.id,
             GameSendItem {
@@ -299,7 +312,6 @@ mod tests {
         )
         .await
         .expect("appel register_game impossible");
-        assert_eq!(result, Ok(()), "enregistrement de partie de test attendu");
 
         game::Entity::find()
             .order_by_desc(game::Column::PlayedAt)
@@ -359,8 +371,7 @@ mod tests {
 
         let issued = reset_password_with_db(&database.connection, &actor, target_id.to_string())
             .await
-            .expect("réinitialisation impossible")
-            .expect("réinitialisation attendue");
+            .expect("réinitialisation impossible");
 
         assert_eq!(issued.temporary_password.len(), 64);
         assert!(issued
@@ -415,8 +426,7 @@ mod tests {
         let inserted =
             reset_password_with_db(&database.connection, &actor, passwordless_id.to_string())
                 .await
-                .expect("réinitialisation du compte sans mot de passe impossible")
-                .expect("réinitialisation attendue");
+                .expect("réinitialisation du compte sans mot de passe impossible");
         let credential = user_cred::Entity::find()
             .filter(user_cred::Column::UserId.eq(passwordless_id))
             .one(&database.connection)
@@ -457,12 +467,11 @@ mod tests {
             .expect("administrateur introuvable");
 
         let outcome =
-            reset_password_with_db(&database.connection, &actor, Uuid::now_v7().to_string())
-                .await
-                .expect("réinitialisation impossible");
+            reset_password_with_db(&database.connection, &actor, Uuid::now_v7().to_string()).await;
         match outcome {
-            Err(message) => assert_eq!(message, "Utilisateur introuvable"),
+            Err(AppError::NotFound { message }) => assert_eq!(message, "Utilisateur introuvable"),
             Ok(_) => panic!("réinitialisation inattendue pour un utilisateur absent"),
+            Err(error) => panic!("erreur inattendue : {error:?}"),
         }
 
         let audits = audit_log::Entity::find()
@@ -538,15 +547,13 @@ mod tests {
             UserRole::User,
             Some(&listed),
         )
-        .await
-        .expect("rétrogradation impossible");
-        assert_eq!(
+        .await;
+        assert!(matches!(
             demotion,
-            Err(
-                "Cet utilisateur est administrateur via ADMIN_EMAILS et ne peut pas être rétrogradé"
-                    .to_string()
-            )
-        );
+            Err(AppError::Forbidden { message })
+                if message
+                    == "Cet utilisateur est administrateur via ADMIN_EMAILS et ne peut pas être rétrogradé"
+        ));
 
         let sanction = SanctionInput {
             kind: SanctionKind::Ban,
@@ -560,14 +567,13 @@ mod tests {
             sanction.clone(),
             Some(&listed),
         )
-        .await
-        .expect("sanction impossible");
-        assert_eq!(
+        .await;
+        assert!(matches!(
             refused,
-            Err(
-                "Retirez d'abord le rôle administrateur avant de sanctionner ce compte".to_string()
-            )
-        );
+            Err(AppError::Forbidden { message })
+                if message
+                    == "Retirez d'abord le rôle administrateur avant de sanctionner ce compte"
+        ));
 
         let still_admin = user::Entity::find_by_id(target_id)
             .one(&database.connection)
@@ -576,7 +582,7 @@ mod tests {
             .expect("cible introuvable");
         assert_eq!(still_admin.role, UserRole::Admin);
 
-        let demotion = set_role_with_db(
+        set_role_with_db(
             &database.connection,
             &actor,
             target_id.to_string(),
@@ -585,9 +591,8 @@ mod tests {
         )
         .await
         .expect("rétrogradation impossible");
-        assert_eq!(demotion, Ok(()));
 
-        let sanction_result = apply_sanction_with_db(
+        apply_sanction_with_db(
             &database.connection,
             &actor,
             target_id.to_string(),
@@ -596,7 +601,6 @@ mod tests {
         )
         .await
         .expect("sanction impossible");
-        assert_eq!(sanction_result, Ok(()));
 
         let demoted_and_banned = user::Entity::find_by_id(target_id)
             .one(&database.connection)
@@ -652,9 +656,11 @@ mod tests {
             UserRole::User,
             Some(&listed),
         )
-        .await
-        .expect("rétrogradation impossible");
-        assert!(matches!(demotion, Err(message) if message.contains("ADMIN_EMAILS")));
+        .await;
+        assert!(matches!(
+            demotion,
+            Err(AppError::Forbidden { message }) if message.contains("ADMIN_EMAILS")
+        ));
 
         let sanction = SanctionInput {
             kind: SanctionKind::Suspend,
@@ -668,9 +674,11 @@ mod tests {
             sanction.clone(),
             Some(&listed),
         )
-        .await
-        .expect("sanction impossible");
-        assert!(matches!(refused, Err(message) if message.contains("administrateur")));
+        .await;
+        assert!(matches!(
+            refused,
+            Err(AppError::Forbidden { message }) if message.contains("administrateur")
+        ));
 
         let still_user = user::Entity::find_by_id(target_id)
             .one(&database.connection)
@@ -684,7 +692,7 @@ mod tests {
             Some(&removed)
         ));
 
-        let demotion = set_role_with_db(
+        set_role_with_db(
             &database.connection,
             &actor,
             target_id.to_string(),
@@ -693,9 +701,8 @@ mod tests {
         )
         .await
         .expect("rétrogradation impossible");
-        assert_eq!(demotion, Ok(()));
 
-        let sanction_result = apply_sanction_with_db(
+        apply_sanction_with_db(
             &database.connection,
             &actor,
             target_id.to_string(),
@@ -704,7 +711,6 @@ mod tests {
         )
         .await
         .expect("sanction impossible");
-        assert_eq!(sanction_result, Ok(()));
 
         let after_removal = user::Entity::find_by_id(target_id)
             .one(&database.connection)
@@ -745,7 +751,7 @@ mod tests {
             .expect("administrateur introuvable");
         let listed = admin_emails("ENV-SELF@example.com, env-target@example.com");
 
-        let self_promotion = set_role_with_db(
+        set_role_with_db(
             &database.connection,
             &actor,
             actor_id.to_string(),
@@ -754,9 +760,8 @@ mod tests {
         )
         .await
         .expect("promotion impossible");
-        assert_eq!(self_promotion, Ok(()));
 
-        let target_promotion = set_role_with_db(
+        set_role_with_db(
             &database.connection,
             &actor,
             target_id.to_string(),
@@ -765,7 +770,6 @@ mod tests {
         )
         .await
         .expect("promotion impossible");
-        assert_eq!(target_promotion, Ok(()));
 
         let self_demotion = set_role_with_db(
             &database.connection,
@@ -774,12 +778,12 @@ mod tests {
             UserRole::User,
             Some(&listed),
         )
-        .await
-        .expect("rétrogradation impossible");
-        assert_eq!(
+        .await;
+        assert!(matches!(
             self_demotion,
-            Err("Vous ne pouvez pas retirer votre propre rôle administrateur".to_string())
-        );
+            Err(AppError::Forbidden { message })
+                if message == "Vous ne pouvez pas retirer votre propre rôle administrateur"
+        ));
 
         for user_id in [actor_id, target_id] {
             let stored = user::Entity::find_by_id(user_id)
@@ -795,6 +799,59 @@ mod tests {
             .await
             .expect("lecture de l'audit impossible");
         assert!(audits.is_empty());
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn moderation_validation_and_not_found_errors_are_typed() {
+        let Some(database) = setup_database().await else {
+            return;
+        };
+        let actor = load_actor(&database, "validation-actor").await;
+        let target_id = seed_user(&database, "validation-target", None, UserRole::User).await;
+
+        let invalid_stats = update_stats_with_db(
+            &database.connection,
+            &actor,
+            target_id.to_string(),
+            UserStatsUpdate {
+                elo: -1,
+                best_elo: 0,
+                games_played: 0,
+                games_won: 0,
+            },
+        )
+        .await;
+        assert!(matches!(invalid_stats, Err(AppError::Validation { .. })));
+
+        let invalid_sanction = apply_sanction_with_db(
+            &database.connection,
+            &actor,
+            target_id.to_string(),
+            SanctionInput {
+                kind: SanctionKind::Suspend,
+                reason: "x".to_string(),
+                duration_hours: Some(1),
+            },
+            None,
+        )
+        .await;
+        assert!(matches!(invalid_sanction, Err(AppError::Validation { .. })));
+
+        let unknown_user = update_stats_with_db(
+            &database.connection,
+            &actor,
+            Uuid::now_v7().to_string(),
+            UserStatsUpdate {
+                elo: 400,
+                best_elo: 400,
+                games_played: 0,
+                games_won: 0,
+            },
+        )
+        .await;
+        assert!(matches!(unknown_user, Err(AppError::NotFound { .. })));
 
         database.cleanup().await;
     }
@@ -860,8 +917,8 @@ mod tests {
             .expect("libération du verrou témoin");
         let stats_result = stats_task.await.expect("tâche update_stats");
         let game_result = game_task.await.expect("tâche register_game");
-        assert_eq!(stats_result.expect("update_stats impossible"), Ok(()));
-        assert_eq!(game_result.expect("register_game impossible"), Ok(()));
+        stats_result.expect("update_stats impossible");
+        game_result.expect("register_game impossible");
 
         let apply_game = |target: (i64, i64, i64, i64), opponent: (i64, i64, i64, i64)| {
             let changes = elo::compute_changes(
@@ -970,10 +1027,9 @@ mod tests {
             .rollback()
             .await
             .expect("libération du verrou témoin");
-        let result = result
+        result
             .expect("update_stats ne doit pas attendre un FOR KEY SHARE")
             .expect("update_stats impossible");
-        assert_eq!(result, Ok(()));
 
         database.cleanup().await;
     }
@@ -1033,14 +1089,14 @@ mod tests {
             .rollback()
             .await
             .expect("libération du verrou témoin");
-        let first = first.await.expect("tâche 1").expect("appel 1");
-        let second = second.await.expect("tâche 2").expect("appel 2");
+        let first = first.await.expect("tâche 1");
+        let second = second.await.expect("tâche 2");
         let results = [first, second];
         assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
         assert_eq!(
             results
                 .iter()
-                .filter(|result| matches!(result, Err(message) if message == "Partie introuvable"))
+                .filter(|result| matches!(result, Err(AppError::NotFound { message }) if message == "Partie introuvable"))
                 .count(),
             1
         );
@@ -1134,11 +1190,15 @@ mod tests {
             .rollback()
             .await
             .expect("libération du verrou témoin");
-        let update_result = update.await.expect("tâche update").expect("appel update");
-        let delete_result = delete.await.expect("tâche delete").expect("appel delete");
-        assert_eq!(delete_result, Ok(()));
+        let update_result = update.await.expect("tâche update");
+        let delete_result = delete.await.expect("tâche delete");
+        assert!(matches!(delete_result, Ok(())));
         assert!(
-            update_result == Ok(()) || update_result == Err("Partie introuvable".to_string()),
+            matches!(update_result, Ok(()))
+                || matches!(
+                    &update_result,
+                    Err(AppError::NotFound { message }) if message == "Partie introuvable"
+                ),
             "résultat update inattendu : {update_result:?}"
         );
 
@@ -1201,29 +1261,35 @@ mod tests {
         let out_of_range = list_games_with_conn(&database.connection, String::new(), 99)
             .await
             .expect("liste hors bornes impossible");
-        assert!(out_of_range.games.is_empty());
+        assert!(out_of_range.items.is_empty());
         assert_eq!(out_of_range.total, 2);
         assert_eq!(out_of_range.page, 99);
 
         let first_page = list_games_with_conn(&database.connection, String::new(), 0)
             .await
             .expect("liste page 0 impossible");
-        assert_eq!(first_page.games.len(), 2);
+        assert_eq!(first_page.items.len(), 2);
         assert_eq!(first_page.total, 2);
 
         let by_player = list_games_with_conn(&database.connection, "search-a".to_string(), 0)
             .await
             .expect("recherche joueur impossible");
         assert_eq!(by_player.total, 1);
-        assert_eq!(by_player.games.len(), 1);
-        assert_eq!(by_player.games[0].id, game_a.to_string());
+        assert_eq!(by_player.items.len(), 1);
+        assert_eq!(by_player.items[0].id, game_a.to_string());
 
         let by_id = list_games_with_conn(&database.connection, game_a.to_string(), 0)
             .await
             .expect("recherche identifiant impossible");
         assert_eq!(by_id.total, 1);
-        assert_eq!(by_id.games.len(), 1);
-        assert_eq!(by_id.games[0].id, game_a.to_string());
+        assert_eq!(by_id.items.len(), 1);
+        assert_eq!(by_id.items[0].id, game_a.to_string());
+
+        let empty = list_games_with_conn(&database.connection, "aucun-resultat".to_string(), 0)
+            .await
+            .expect("recherche vide impossible");
+        assert!(empty.items.is_empty());
+        assert_eq!(empty.total, 0);
 
         database.cleanup().await;
     }
@@ -1243,12 +1309,12 @@ mod tests {
             target_id.to_string(),
             "  Jean@@Dupont  ".to_string(),
         )
-        .await
-        .expect("changement de nom impossible");
-        assert_eq!(
+        .await;
+        assert!(matches!(
             result,
-            Err("Ce nom d'utilisateur est déjà utilisé".to_string())
-        );
+            Err(AppError::Conflict { message })
+                if message == "Ce nom d'utilisateur est déjà utilisé"
+        ));
 
         database.cleanup().await;
     }
@@ -1296,11 +1362,12 @@ mod tests {
             .await
             .expect("libération du verrou témoin");
 
-        let result = change.await.expect("tâche").expect("appel impossible");
-        assert_eq!(
+        let result = change.await.expect("tâche");
+        assert!(matches!(
             result,
-            Err("Ce nom d'utilisateur est déjà utilisé".to_string())
-        );
+            Err(AppError::Conflict { message })
+                if message == "Ce nom d'utilisateur est déjà utilisé"
+        ));
 
         database.cleanup().await;
     }
@@ -1361,11 +1428,11 @@ mod tests {
 
         assert_eq!(
             first.await.expect("tâche 1").expect("appel 1"),
-            Ok("alpha-rename".to_string())
+            "alpha-rename"
         );
         assert_eq!(
             second.await.expect("tâche 2").expect("appel 2"),
-            Ok("beta-rename".to_string())
+            "beta-rename"
         );
 
         let mut details: Vec<String> = audit_log::Entity::find()

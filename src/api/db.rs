@@ -7,8 +7,14 @@ pub mod current_user {
     use super::*;
     use crate::api::{
         db::global::PlayerGameLog,
+        error::AppError,
+        pagination::Page,
         types::{UserRole, UserStatus},
     };
+
+    /// Nombre de parties affichées par page dans l'historique.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub const GAME_HISTORY_PAGE_SIZE: u64 = 5;
 
     /// Structure contenant des données sur l'utilisateur
     /// pour être afficher sur le page Mon Compte de l'utilisateur
@@ -37,14 +43,9 @@ pub mod current_user {
 
     /// Récupère le rôle effectif de l'utilisateur courant.
     #[server]
-    pub async fn get_access() -> Result<AccessInfo, ServerFnError> {
-        use crate::server::{access, auth, db};
-        let Some(session_record) = auth::session::get_from_extension() else {
-            return Err(ServerFnError::new("User is not authenticated"));
-        };
-        let user = db::get_user(session_record.user_id)
-            .await?
-            .ok_or_else(|| ServerFnError::new("Utilisateur introuvable"))?;
+    pub async fn get_access() -> Result<AccessInfo, AppError> {
+        use crate::server::{access, auth};
+        let user = auth::session::require_user().await?;
         let is_admin = access::is_admin(&user);
         Ok(AccessInfo {
             username: user.username,
@@ -60,25 +61,18 @@ pub mod current_user {
 
     /// Récupère le nom d'utilisateur de l'utilisateur dans la database
     #[server]
-    pub async fn get_username() -> Result<String, ServerFnError> {
-        use crate::server::{auth, db};
-        let Some(session_record) = auth::session::get_from_extension() else {
-            return Err(ServerFnError::new("User is not authenticated"));
-        };
-        let username = db::get_username(session_record.user_id)
-            .await?
-            .ok_or_else(|| ServerFnError::new("Did not find the user's username"))?;
-        Ok(username)
+    pub async fn get_username() -> Result<String, AppError> {
+        use crate::server::auth;
+        let user = auth::session::require_user().await?;
+        Ok(user.username)
     }
 
     /// Récupère le profile de l'utilisateur dans la databse
     #[server]
-    pub async fn get_profile() -> Result<UserProfile, ServerFnError> {
+    pub async fn get_profile() -> Result<UserProfile, AppError> {
         use crate::server::{auth, db};
-        let Some(session_record) = auth::session::get_from_extension() else {
-            return Err(ServerFnError::new("User is not authenticated"));
-        };
-        db::get_profile(session_record.user_id).await
+        let user = auth::session::require_user().await?;
+        db::profile_for_user(user).await
     }
 
     /// Structure décrivant une partie,
@@ -95,12 +89,9 @@ pub mod current_user {
 
     /// Récupère les parties de l'utilisateur depuis la databse
     #[server]
-    pub async fn get_game_history(current_page: u64) -> Result<Vec<GameSearchItem>, ServerFnError> {
+    pub async fn get_game_history(current_page: u64) -> Result<Page<GameSearchItem>, AppError> {
         use crate::server::{auth, db};
-        let Some(session_record) = auth::session::get_from_extension() else {
-            return Err(ServerFnError::new("User is not authenticated"));
-        };
-
+        let session_record = auth::session::require_from_extension()?;
         db::get_game_history(session_record.user_id, current_page).await
     }
 }
@@ -109,6 +100,11 @@ pub mod current_user {
 pub mod global {
 
     use super::*;
+    use crate::api::{error::AppError, pagination::Page};
+
+    /// Nombre de joueurs affichés par page dans le classement.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub const LEADERBOARD_PAGE_SIZE: u64 = 8;
 
     /// Structure contenant les informations sur un utilisateur
     /// Pour être afficher sur la page Classement
@@ -139,11 +135,11 @@ pub mod global {
         search_query: String,
         sort_method: LeaderboardSortMethod,
         page: u64,
-    ) -> Result<Vec<LeaderboardUserCard>, ServerFnError> {
+    ) -> Result<Page<LeaderboardUserCard>, AppError> {
+        use crate::api::validation::validate_search_query;
         use crate::server::{auth, db};
-        if auth::session::get_from_extension().is_none() {
-            return Err(ServerFnError::new("User is not authenticated".to_string()));
-        }
+        auth::session::require_from_extension()?;
+        validate_search_query(&search_query)?;
         db::get_leaderboard_cards(search_query, sort_method, page).await
     }
 
@@ -164,12 +160,11 @@ pub mod global {
 
     /// Récupère une liste des utilisateurs qui correspondent à une recherche
     #[server]
-    pub async fn search_user(search_query: String) -> Result<Vec<UserSearchItem>, ServerFnError> {
+    pub async fn search_user(search_query: String) -> Result<Vec<UserSearchItem>, AppError> {
+        use crate::api::validation::validate_search_query;
         use crate::server::{auth, db};
-        if auth::session::get_from_extension().is_none() {
-            return Err(ServerFnError::new("User is not authenticated".to_string()));
-        }
-
+        auth::session::require_from_extension()?;
+        validate_search_query(&search_query)?;
         db::search_user(&search_query).await
     }
 
@@ -210,21 +205,16 @@ pub mod global {
 
     /// Enregistre une partie dans la database
     #[server]
-    pub async fn register_game(game: GameSendItem) -> Result<Result<(), String>, ServerFnError> {
+    pub async fn register_game(game: GameSendItem) -> Result<(), AppError> {
         use crate::server::{audit, auth, db};
-        let Some(session_record) = auth::session::get_from_extension() else {
-            return Err(ServerFnError::new("User is not authenticated"));
-        };
-
-        let result = db::register_game(session_record.user_id, game).await?;
-        if result.is_ok() {
-            audit::log_activity_best_effort(
-                session_record.user_id,
-                "game_recorded",
-                "Partie enregistrée".to_string(),
-            )
-            .await;
-        }
-        Ok(result)
+        let session_record = auth::session::require_from_extension()?;
+        db::register_game(session_record.user_id, game).await?;
+        audit::log_activity_best_effort(
+            session_record.user_id,
+            "game_recorded",
+            "Partie enregistrée".to_string(),
+        )
+        .await;
+        Ok(())
     }
 }

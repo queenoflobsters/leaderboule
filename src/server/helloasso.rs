@@ -27,8 +27,11 @@ use tokio::{
 };
 
 use crate::{
-    api::validation::normalize_email,
-    server::config::{self, HelloassoConfig},
+    api::{error::AppError, validation::normalize_email},
+    server::{
+        config::{self, HelloassoConfig},
+        error::HELLOASSO_SERVICE_UNAVAILABLE_MESSAGE,
+    },
 };
 
 const HELLOASSO_OAUTH_TOKEN_URL: &str = "https://api.helloasso.com/oauth2/token";
@@ -64,12 +67,9 @@ impl fmt::Display for HelloassoError {
     }
 }
 
-fn service_unavailable() -> ServerFnError {
-    ServerFnError::ServerError {
-        message: "Le service Helloasso est temporairement indisponible. Réessayez plus tard."
-            .to_string(),
-        code: 503,
-        details: None,
+fn service_unavailable() -> AppError {
+    AppError::ServiceUnavailable {
+        message: HELLOASSO_SERVICE_UNAVAILABLE_MESSAGE.to_string(),
     }
 }
 
@@ -114,7 +114,7 @@ async fn parse_json_response<T: DeserializeOwned>(
 }
 
 /// Retourne le client Helloasso configuré au démarrage.
-pub fn get() -> Result<&'static HelloassoClient, ServerFnError> {
+pub fn get() -> Result<&'static HelloassoClient, AppError> {
     let config = config::helloasso().ok_or_else(|| {
         warn!(
             operation = "helloasso::get",
@@ -170,14 +170,14 @@ pub struct HelloassoClient {
 }
 
 /// Retourne les information d'un utilisateur si il est présent dans la base de donnée
-pub async fn get_adherent(email: &str) -> Result<Option<PayerInfo>, ServerFnError> {
+pub async fn get_adherent(email: &str) -> Result<Option<PayerInfo>, AppError> {
     // TODO for faster login time, implement a helloasso hook to listen to new memberships
     // store them in a new database table a create a new account for them at every adhesion
     get()?.get_adherent(email).await
 }
 
 impl HelloassoClient {
-    async fn get_adherent(&self, email: &str) -> Result<Option<PayerInfo>, ServerFnError> {
+    async fn get_adherent(&self, email: &str) -> Result<Option<PayerInfo>, AppError> {
         let email = normalize_email(email);
         let access_token = self.get_access_token().await.map_err(|error| {
             tracing::warn!(
@@ -431,7 +431,6 @@ impl HelloassoResponse {
 mod tests {
     use std::sync::Mutex as StdMutex;
 
-    use dioxus::server::ServerFnError;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
@@ -530,13 +529,8 @@ mod tests {
             Err(error) => error,
         };
         match error {
-            ServerFnError::ServerError {
-                message,
-                code,
-                details,
-            } => {
-                assert_eq!(code, 503);
-                assert!(details.is_none());
+            AppError::ServiceUnavailable { message } => {
+                assert_eq!(message, HELLOASSO_SERVICE_UNAVAILABLE_MESSAGE);
                 assert!(message.contains("Helloasso"));
             }
             other => panic!("erreur inattendue : {other:?}"),

@@ -41,6 +41,24 @@ pub enum AppError {
     Internal,
 }
 
+impl AppError {
+    /// Vrai pour une session absente ou expirée : l'interface doit renvoyer
+    /// vers l'écran de connexion.
+    pub fn requires_login(&self) -> bool {
+        matches!(self, Self::Unauthenticated)
+    }
+
+    /// Vrai pour un accès interdit (garde de modération, etc.).
+    pub fn is_forbidden(&self) -> bool {
+        matches!(self, Self::Forbidden { .. })
+    }
+
+    /// Vrai pour une erreur transitoire réseau ou d'indisponibilité amont.
+    pub fn is_retryable(&self) -> bool {
+        matches!(self, Self::Network | Self::ServiceUnavailable { .. })
+    }
+}
+
 impl fmt::Display for AppError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -239,6 +257,29 @@ mod tests {
         for (error, expected) in cases {
             assert_eq!(error.as_status_code(), expected, "statut de {error:?}");
         }
+    }
+
+    #[test]
+    fn client_helpers_classify_login_forbidden_and_retryable_errors() {
+        assert!(AppError::Unauthenticated.requires_login());
+        assert!(!AppError::Internal.requires_login());
+
+        assert!(AppError::Forbidden {
+            message: "Accès refusé.".to_string(),
+        }
+        .is_forbidden());
+        assert!(!AppError::Unauthenticated.is_forbidden());
+
+        assert!(AppError::Network.is_retryable());
+        assert!(AppError::ServiceUnavailable {
+            message: "Service indisponible".to_string(),
+        }
+        .is_retryable());
+        assert!(!AppError::Validation {
+            field: None,
+            message: "Invalide".to_string(),
+        }
+        .is_retryable());
     }
 
     #[test]

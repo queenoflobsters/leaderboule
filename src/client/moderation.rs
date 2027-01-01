@@ -4,17 +4,20 @@
 //! serveur par `access::require_admin`. Le middleware HTTP ajoute une
 //! troisième barrière pour les appels directs aux server functions.
 
-use dioxus::{core::Task, prelude::*};
+use dioxus::{core::Task, prelude::*, router::Navigator};
 
 use crate::{
     api::{
         db::{current_user, global},
+        error::AppError,
         moderation::{
             self, ActivityEntry, GameEditInput, ModerationGamePlayer, ModerationGameSummary,
-            ModerationUserSummary, SanctionInput, UserStatsUpdate,
+            ModerationUserSummary, SanctionInput, UserStatsUpdate, MODERATION_GAME_PAGE_SIZE,
+            MODERATION_USER_PAGE_SIZE,
         },
         types::{SanctionKind, UserRole, UserStatus},
         utils,
+        validation::sanitize_username,
     },
     client::{
         components::{
@@ -27,14 +30,36 @@ use crate::{
     },
 };
 
+fn redirect_if_login_required(nav: Navigator, error: &AppError) {
+    if error.requires_login() {
+        nav.replace(Route::Login);
+    }
+}
+
 /// Garde de route côté client : un non-admin voit la 404.
 #[component]
 fn AdminOnly(children: Element) -> Element {
+    let nav = use_navigator();
     let access = use_server_future(current_user::get_access)?;
+    use_effect(move || {
+        if matches!(access(), Some(Err(error)) if error.requires_login()) {
+            nav.replace(Route::Login);
+        }
+    });
 
     match access() {
         Some(Ok(info)) if info.is_admin => rsx! { {children} },
-        Some(_) => rsx! { PageNotFound { segments: vec![] } },
+        Some(Ok(_)) => rsx! { PageNotFound { segments: vec![] } },
+        Some(Err(error)) if error.is_forbidden() => rsx! { PageNotFound { segments: vec![] } },
+        Some(Err(error)) if error.requires_login() => rsx! {
+            p { class: "abnormal-state-message", "Redirection vers la connexion..." }
+        },
+        Some(Err(error)) if error.is_retryable() => rsx! {
+            p { class: "abnormal-state-message", role: "alert", "{error}" }
+        },
+        Some(Err(error)) => rsx! {
+            p { class: "abnormal-state-message", role: "alert", "{error}" }
+        },
         None => rsx! {
             p { class: "abnormal-state-message", "Vérification des droits..." }
         },
@@ -181,6 +206,7 @@ fn UserList(
     refresh: ReadSignal<u64>,
     on_page_change: EventHandler<u64>,
 ) -> Element {
+    let nav = use_navigator();
     let users_resource = use_server_future(move || {
         let _ = refresh();
         let query = search_query();
@@ -188,19 +214,24 @@ fn UserList(
         let page = current_page();
         async move { moderation::moderation_list_users(query, status, page).await }
     })?;
+    use_effect(move || {
+        if let Some(Err(error)) = users_resource() {
+            redirect_if_login_required(nav, &error);
+        }
+    });
 
     match users_resource() {
         Some(Ok(user_page)) => rsx! {
             p { class: "moderation-count", "{user_page.total} compte(s)" }
             div { class: "moderation-user-list",
-                for user in user_page.users.iter() {
+                for user in user_page.items.iter() {
                     UserRow { key: "{user.id}", user: user.clone() }
                 }
             }
-            if user_page.users.is_empty() {
+            if user_page.items.is_empty() {
                 p { class: "abnormal-state-message", "Aucun utilisateur trouvé" }
             }
-            if user_page.total > 20 {
+            if user_page.total > MODERATION_USER_PAGE_SIZE {
                 PageSwitcher {
                     current_page: user_page.page,
                     current_page_change: move |value| on_page_change.call(value),
@@ -208,7 +239,7 @@ fn UserList(
             }
         },
         Some(Err(error)) => rsx! {
-            p { class: "abnormal-state-message", "Erreur : {error}" }
+            p { class: "abnormal-state-message", role: "alert", "{error.to_string()}" }
         },
         None => rsx! {
             p { class: "abnormal-state-message", "Chargement..." }
@@ -246,18 +277,24 @@ fn UserRow(user: ModerationUserSummary) -> Element {
 
 #[component]
 fn RecentAudit(refresh: ReadSignal<u64>) -> Element {
+    let nav = use_navigator();
     let audit_resource = use_server_future(move || {
         let _ = refresh();
         async move { moderation::moderation_recent_audit(0).await }
     })?;
+    use_effect(move || {
+        if let Some(Err(error)) = audit_resource() {
+            redirect_if_login_required(nav, &error);
+        }
+    });
 
     match audit_resource() {
-        Some(Ok(entries)) if entries.is_empty() => rsx! {},
-        Some(Ok(entries)) => rsx! {
+        Some(Ok(page)) if page.items.is_empty() => rsx! {},
+        Some(Ok(page)) => rsx! {
             section { class: "moderation-panel moderation-audit-panel",
                 h2 { "Dernières actions de modération" }
                 div { class: "moderation-timeline compact",
-                    for entry in entries.iter() {
+                    for entry in page.items.iter() {
                         div { class: "timeline-entry", key: "{entry.id}",
                             span { class: "timeline-dot moderation" }
                             div { class: "timeline-content",
@@ -275,7 +312,13 @@ fn RecentAudit(refresh: ReadSignal<u64>) -> Element {
                 }
             }
         },
-        _ => rsx! {},
+        Some(Err(error)) if error.requires_login() => rsx! {
+            p { class: "abnormal-state-message", "Redirection vers la connexion..." }
+        },
+        Some(Err(error)) => rsx! {
+            p { class: "abnormal-state-message", role: "alert", "{error.to_string()}" }
+        },
+        None => rsx! {},
     }
 }
 
@@ -290,11 +333,17 @@ fn UserInspector(user_id: String) -> Element {
     let refresh = use_signal(|| 0u64);
     let id_for_future = user_id.clone();
 
+    let nav = use_navigator();
     let detail_resource = use_server_future(move || {
         let _ = refresh();
         let id = id_for_future.clone();
         async move { moderation::moderation_get_user(id).await }
     })?;
+    use_effect(move || {
+        if let Some(Err(error)) = detail_resource() {
+            redirect_if_login_required(nav, &error);
+        }
+    });
 
     match detail_resource() {
         Some(Ok(detail)) => rsx! {
@@ -373,10 +422,13 @@ fn UserInspector(user_id: String) -> Element {
                 }
             }
         },
+        Some(Err(error)) if error.is_forbidden() => rsx! {
+            PageNotFound { segments: vec![] }
+        },
         Some(Err(error)) => rsx! {
             div { class: "moderation-container route-container",
                 Link { class: "back-link", to: Route::Moderation {}, "← Retour" }
-                p { class: "abnormal-state-message", "Erreur : {error}" }
+                p { class: "abnormal-state-message", role: "alert", "{error.to_string()}" }
             }
         },
         None => rsx! {
@@ -402,6 +454,7 @@ async fn apply_sanction_request(
     mut feedback: Signal<Option<(bool, String)>>,
     mut refresh: Signal<u64>,
     mut reason_signal: Signal<String>,
+    nav: Navigator,
 ) {
     let sanction = SanctionInput {
         kind,
@@ -422,13 +475,17 @@ async fn apply_sanction_request(
             )));
             refresh += 1;
         }
-        Err(error) => feedback.set(Some((false, error.to_string()))),
+        Err(error) => {
+            redirect_if_login_required(nav, &error);
+            feedback.set(Some((false, error.to_string())));
+        }
     }
     loading.set(false);
 }
 
 #[component]
 fn SanctionPanel(user: ModerationUserSummary, refresh: Signal<u64>) -> Element {
+    let nav = use_navigator();
     let mut reason = use_signal(String::new);
     let mut duration = use_signal(|| "24".to_string());
     let mut loading = use_signal(|| false);
@@ -453,6 +510,7 @@ fn SanctionPanel(user: ModerationUserSummary, refresh: Signal<u64>) -> Element {
                     feedback,
                     refresh,
                     reason,
+                    nav,
                 )
                 .await;
             });
@@ -475,6 +533,7 @@ fn SanctionPanel(user: ModerationUserSummary, refresh: Signal<u64>) -> Element {
                     feedback,
                     refresh,
                     reason,
+                    nav,
                 )
                 .await;
             });
@@ -493,7 +552,10 @@ fn SanctionPanel(user: ModerationUserSummary, refresh: Signal<u64>) -> Element {
                         feedback.set(Some((true, "Sanction levée.".to_string())));
                         refresh += 1;
                     }
-                    Err(error) => feedback.set(Some((false, error.to_string()))),
+                    Err(error) => {
+                        redirect_if_login_required(nav, &error);
+                        feedback.set(Some((false, error.to_string())));
+                    }
                 }
                 loading.set(false);
             });
@@ -569,6 +631,7 @@ fn SanctionPanel(user: ModerationUserSummary, refresh: Signal<u64>) -> Element {
 
 #[component]
 fn RolePanel(user: ModerationUserSummary, refresh: Signal<u64>) -> Element {
+    let nav = use_navigator();
     let mut loading = use_signal(|| false);
     let mut confirm = use_signal(|| false);
     let mut feedback = use_signal(|| Option::<(bool, String)>::None);
@@ -597,7 +660,10 @@ fn RolePanel(user: ModerationUserSummary, refresh: Signal<u64>) -> Element {
                     confirm.set(false);
                     refresh += 1;
                 }
-                Err(error) => feedback.set(Some((false, error.to_string()))),
+                Err(error) => {
+                    redirect_if_login_required(nav, &error);
+                    feedback.set(Some((false, error.to_string())));
+                }
             }
             loading.set(false);
         });
@@ -643,6 +709,7 @@ fn RolePanel(user: ModerationUserSummary, refresh: Signal<u64>) -> Element {
 
 #[component]
 fn StatsEditor(user: ModerationUserSummary, refresh: Signal<u64>) -> Element {
+    let nav = use_navigator();
     let mut elo = use_signal(|| user.elo);
     let mut best_elo = use_signal(|| user.best_elo);
     let mut games_played = use_signal(|| user.games_played);
@@ -701,7 +768,10 @@ fn StatsEditor(user: ModerationUserSummary, refresh: Signal<u64>) -> Element {
                     feedback.set(Some((true, "Statistiques enregistrées.".to_string())));
                     refresh += 1;
                 }
-                Err(error) => feedback.set(Some((false, error.to_string()))),
+                Err(error) => {
+                    redirect_if_login_required(nav, &error);
+                    feedback.set(Some((false, error.to_string())));
+                }
             }
             loading.set(false);
         });
@@ -769,11 +839,12 @@ fn StatsEditor(user: ModerationUserSummary, refresh: Signal<u64>) -> Element {
 
 #[component]
 fn UsernameEditor(user: ModerationUserSummary, refresh: Signal<u64>) -> Element {
+    let nav = use_navigator();
     let mut value = use_signal(|| user.username.clone());
     let mut loading = use_signal(|| false);
     let mut feedback = use_signal(|| Option::<(bool, String)>::None);
     let user_id = user.id.clone();
-    let sanitized = moderation::sanitize_username(&value());
+    let sanitized = sanitize_username(&value());
     let show_preview = !sanitized.is_empty() && sanitized != value();
 
     let sanitize = {
@@ -797,7 +868,10 @@ fn UsernameEditor(user: ModerationUserSummary, refresh: Signal<u64>) -> Element 
                     feedback.set(Some((true, "Nom d'utilisateur mis à jour.".to_string())));
                     refresh += 1;
                 }
-                Err(error) => feedback.set(Some((false, error.to_string()))),
+                Err(error) => {
+                    redirect_if_login_required(nav, &error);
+                    feedback.set(Some((false, error.to_string())));
+                }
             }
             loading.set(false);
         });
@@ -997,7 +1071,10 @@ fn PasswordResetPanel(
                     copied.set(false);
                     copy_failed.set(false);
                 }
-                Err(error) => feedback.set(Some((false, error.to_string()))),
+                Err(error) => {
+                    redirect_if_login_required(nav, &error);
+                    feedback.set(Some((false, error.to_string())));
+                }
             }
             loading.set(false);
             confirm.set(false);
@@ -1165,6 +1242,7 @@ fn ActivityTimeline(entries: Vec<ActivityEntry>) -> Element {
 
 #[component]
 fn GameAdminCard(game: ModerationGameSummary, refresh: Signal<u64>) -> Element {
+    let nav = use_navigator();
     let mut confirm_delete = use_signal(|| false);
     let mut loading = use_signal(|| false);
     let mut feedback = use_signal(|| Option::<(bool, String)>::None);
@@ -1191,7 +1269,10 @@ fn GameAdminCard(game: ModerationGameSummary, refresh: Signal<u64>) -> Element {
                     )));
                     refresh += 1;
                 }
-                Err(error) => feedback.set(Some((false, error.to_string()))),
+                Err(error) => {
+                    redirect_if_login_required(nav, &error);
+                    feedback.set(Some((false, error.to_string())));
+                }
             }
             loading.set(false);
             confirm_delete.set(false);
@@ -1333,25 +1414,31 @@ fn GameList(
     refresh: Signal<u64>,
     on_page_change: EventHandler<u64>,
 ) -> Element {
+    let nav = use_navigator();
     let games_resource = use_server_future(move || {
         let _ = refresh();
         let query = search_query();
         let page = current_page();
         async move { moderation::moderation_list_games(query, page).await }
     })?;
+    use_effect(move || {
+        if let Some(Err(error)) = games_resource() {
+            redirect_if_login_required(nav, &error);
+        }
+    });
 
     match games_resource() {
         Some(Ok(game_page)) => rsx! {
             p { class: "moderation-count", "{game_page.total} partie(s)" }
             div { class: "moderation-game-list",
-                for game in game_page.games.iter() {
+                for game in game_page.items.iter() {
                     GameAdminCard { key: "{game.id}", game: game.clone(), refresh }
                 }
             }
-            if game_page.games.is_empty() {
+            if game_page.items.is_empty() {
                 p { class: "abnormal-state-message", "Aucune partie trouvée" }
             }
-            if game_page.total > 12 {
+            if game_page.total > MODERATION_GAME_PAGE_SIZE {
                 PageSwitcher {
                     current_page: game_page.page,
                     current_page_change: move |value| on_page_change.call(value),
@@ -1359,7 +1446,7 @@ fn GameList(
             }
         },
         Some(Err(error)) => rsx! {
-            p { class: "abnormal-state-message", "Erreur : {error}" }
+            p { class: "abnormal-state-message", role: "alert", "{error.to_string()}" }
         },
         None => rsx! {
             p { class: "abnormal-state-message", "Chargement..." }
@@ -1375,20 +1462,29 @@ pub fn ModerationGamePage(game_id: String) -> Element {
 
 #[component]
 fn GameEditor(game_id: String) -> Element {
+    let nav = use_navigator();
     let id_for_future = game_id.clone();
     let game_resource = use_server_future(move || {
         let id = id_for_future.clone();
         async move { moderation::moderation_get_game(id).await }
     })?;
+    use_effect(move || {
+        if let Some(Err(error)) = game_resource() {
+            redirect_if_login_required(nav, &error);
+        }
+    });
 
     match game_resource() {
         Some(Ok(game)) => rsx! {
             GameEditorForm { key: "{game.id}", game }
         },
+        Some(Err(error)) if error.is_forbidden() => rsx! {
+            PageNotFound { segments: vec![] }
+        },
         Some(Err(error)) => rsx! {
             div { class: "moderation-container route-container",
                 Link { class: "back-link", to: Route::ModerationGames {}, "← Retour aux parties" }
-                p { class: "abnormal-state-message", "Erreur : {error}" }
+                p { class: "abnormal-state-message", role: "alert", "{error.to_string()}" }
             }
         },
         None => rsx! {
@@ -1474,7 +1570,10 @@ fn GameEditorForm(game: ModerationGameSummary) -> Element {
                     Ok(()) => {
                         nav.push(Route::ModerationGames);
                     }
-                    Err(error) => feedback.set(Some((false, error.to_string()))),
+                    Err(error) => {
+                        redirect_if_login_required(nav, &error);
+                        feedback.set(Some((false, error.to_string())));
+                    }
                 }
                 loading.set(false);
             });
@@ -1496,7 +1595,10 @@ fn GameEditorForm(game: ModerationGameSummary) -> Element {
                     Ok(()) => {
                         nav.push(Route::ModerationGames);
                     }
-                    Err(error) => feedback.set(Some((false, error.to_string()))),
+                    Err(error) => {
+                        redirect_if_login_required(nav, &error);
+                        feedback.set(Some((false, error.to_string())));
+                    }
                 }
                 loading.set(false);
             });

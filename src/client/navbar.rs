@@ -11,11 +11,19 @@ use dioxus::prelude::*;
 
 #[component]
 pub fn Navbar() -> Element {
+    let nav = use_navigator();
     let access_hook = use_server_future(current_user::get_access)?;
+    use_effect(move || {
+        if let Some(Err(error)) = access_hook() {
+            if error.requires_login() {
+                nav.replace(Route::Login);
+            }
+        }
+    });
     let access = match access_hook() {
         Some(Ok(access)) => access,
-        Some(Err(e)) => AccessInfo {
-            username: format!("ERREUR: {}", e),
+        Some(Err(error)) => AccessInfo {
+            username: error.to_string(),
             ..Default::default()
         },
         None => AccessInfo {

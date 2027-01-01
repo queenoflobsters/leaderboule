@@ -5,9 +5,12 @@ use crate::{
         db::current_user::{self, GameSearchItem},
         utils,
     },
-    client::components::{
-        icons::{IconArrowDown, IconArrowUp},
-        page_switcher::PageSwitcher,
+    client::{
+        components::{
+            icons::{IconArrowDown, IconArrowUp},
+            page_switcher::PageSwitcher,
+        },
+        route::Route,
     },
 };
 
@@ -34,21 +37,29 @@ pub fn History() -> Element {
 
 #[component]
 fn GameList(current_page: ReadSignal<u64>) -> Element {
+    let nav = use_navigator();
     let cards_resource = use_server_future(move || {
         let p = current_page();
         async move { current_user::get_game_history(p).await }
     })?;
+    use_effect(move || {
+        if let Some(Err(error)) = cards_resource() {
+            if error.requires_login() {
+                nav.replace(Route::Login);
+            }
+        }
+    });
     match cards_resource() {
-        Some(Ok(game_card)) if game_card.is_empty() => rsx! {
+        Some(Ok(page)) if page.items.is_empty() => rsx! {
             p { class: "abnormal-state-message", "Aucune partie jouée"}
         },
-        Some(Ok(game_card)) => rsx! {
-            for game in &game_card {{
+        Some(Ok(page)) => rsx! {
+            for game in &page.items {{
                 rsx! { GameCard { key: "{game.played_at}", game: game.clone() }}
             }}
         },
-        Some(Err(e)) => rsx! {
-            p { class: "abnormal-state-message", "Oulah... Erreur :\n{e}" }
+        Some(Err(error)) => rsx! {
+            p { class: "abnormal-state-message", role: "alert", "{error}" }
         },
         None => rsx! {
             p { class: "abnormal-state-message", "Patience..." }

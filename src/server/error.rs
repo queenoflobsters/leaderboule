@@ -3,31 +3,17 @@
 //! Les détails techniques (SQL, HTTP amont, Argon2…) restent dans les journaux
 //! serveur et ne traversent jamais la frontière client.
 
-use std::ops::Deref;
+use std::{fmt, ops::Deref};
 
 use dioxus::logger::tracing;
-use dioxus::server::ServerFnError;
 use sea_orm::{DbErr, RuntimeErr, SqlErr};
 
-use crate::api::error::AppError;
+use crate::{api::error::AppError, server::config::ConfigError};
 
-const SERVICE_UNAVAILABLE_MESSAGE: &str =
+pub(crate) const HELLOASSO_SERVICE_UNAVAILABLE_MESSAGE: &str =
     "Le service Helloasso est temporairement indisponible. Réessayez plus tard.";
-const GENERIC_UNAVAILABLE_MESSAGE: &str =
+const GENERIC_SERVICE_UNAVAILABLE_MESSAGE: &str =
     "Le service est temporairement indisponible. Réessayez plus tard.";
-
-/// Messages de validation connus, produits par les helpers serveur actuels.
-/// Tout autre message 400 est considéré comme non fiable et remplacé par
-/// `AppError::Internal` au lieu d'être relayé au client.
-const SAFE_VALIDATION_MESSAGES: &[&str] = &[
-    "Identifiant invalide",
-    "Page invalide",
-    "Recherche trop longue (100 caractères maximum)",
-];
-
-fn is_safe_validation_message(message: &str) -> bool {
-    SAFE_VALIDATION_MESSAGES.contains(&message)
-}
 
 /// Journalise une erreur PostgreSQL avec un contexte structuré, sans SQL brut
 /// ni PII (type d'erreur, SQLSTATE ou contrainte uniquement).
@@ -39,30 +25,39 @@ pub(crate) fn log_db_error(operation: &'static str, error: &DbErr) {
     );
 }
 
-/// Journalise un avertissement de server function structuré sans texte brut.
-pub(crate) fn log_server_fn_warning(operation: &'static str, error: &ServerFnError) {
+/// Journalise une erreur applicative sans exposer son message ni de PII.
+pub(crate) fn log_app_warning(operation: &'static str, error: &AppError) {
     tracing::warn!(
         operation,
-        cause = %describe_server_fn_error(error),
+        cause = describe_app_error(error),
         "Erreur serveur"
     );
 }
 
-/// Résume une erreur de server function sans exposer son message brut.
-pub(crate) fn describe_server_fn_error(error: &ServerFnError) -> String {
+/// Résumé technique sûr d'une `AppError` pour les journaux serveur.
+pub(crate) fn describe_app_error(error: &AppError) -> &'static str {
     match error {
-        ServerFnError::ServerError { code, .. } => format!("erreur serveur (code {code})"),
-        ServerFnError::Request(_) => "erreur de requête".to_string(),
-        ServerFnError::StreamError(_) => "erreur de flux de réponse".to_string(),
-        ServerFnError::Registration(_) => "erreur d'enregistrement".to_string(),
-        ServerFnError::UnsupportedRequestMethod(_) => "méthode HTTP non supportée".to_string(),
-        ServerFnError::MiddlewareError(_) => "erreur de middleware".to_string(),
-        ServerFnError::Deserialization(_) => "erreur de désérialisation".to_string(),
-        ServerFnError::Serialization(_) => "erreur de sérialisation".to_string(),
-        ServerFnError::Args(_) => "arguments invalides".to_string(),
-        ServerFnError::MissingArg(_) => "argument manquant".to_string(),
-        ServerFnError::Response(_) => "erreur de réponse".to_string(),
+        AppError::Validation { .. } => "erreur de validation",
+        AppError::InvalidCredentials { .. } => "identifiants invalides",
+        AppError::Unauthenticated => "authentification requise",
+        AppError::Forbidden { .. } => "accès refusé",
+        AppError::NotFound { .. } => "ressource introuvable",
+        AppError::Conflict { .. } => "conflit",
+        AppError::RateLimited { .. } => "trop de requêtes",
+        AppError::ServiceUnavailable { .. } => "service indisponible",
+        AppError::Network => "erreur réseau",
+        AppError::Internal => "erreur interne",
     }
+}
+
+/// Journalise une cause interne après rédaction et renvoie l'erreur générique.
+pub(crate) fn log_internal_error(operation: &'static str, cause: impl fmt::Display) -> AppError {
+    tracing::error!(
+        operation,
+        cause = %redact_log_message(&cause.to_string()),
+        "Erreur interne"
+    );
+    AppError::Internal
 }
 
 impl From<DbErr> for AppError {
@@ -80,73 +75,30 @@ impl From<reqwest::Error> for AppError {
             "Erreur HTTP amont"
         );
         AppError::ServiceUnavailable {
-            message: GENERIC_UNAVAILABLE_MESSAGE.to_string(),
+            message: GENERIC_SERVICE_UNAVAILABLE_MESSAGE.to_string(),
         }
     }
 }
 
-/// Journalise une erreur de server function côté serveur et la convertit en
-/// `AppError` sans exposer son texte brut au client.
-pub fn sanitize_server_fn_error(operation: &'static str, error: ServerFnError) -> AppError {
-    match error {
-        ServerFnError::ServerError {
-            code: 400,
-            message,
-            details: None,
-        } if is_safe_validation_message(&message) => {
-            tracing::warn!(
-                operation,
-                code = 400,
-                cause = %redact_log_message(&message),
-                "Requête invalide"
-            );
-            AppError::Validation {
-                field: None,
-                message,
-            }
-        }
-        ServerFnError::ServerError {
-            code: 503, message, ..
-        } => {
-            tracing::warn!(
-                operation,
-                code = 503,
-                cause = %redact_log_message(&message),
-                "Service indisponible"
-            );
-            AppError::ServiceUnavailable {
-                message: SERVICE_UNAVAILABLE_MESSAGE.to_string(),
-            }
-        }
-        other => {
-            log_server_error(operation, &other);
-            AppError::from(other)
-        }
+impl From<argon2::password_hash::Error> for AppError {
+    fn from(_error: argon2::password_hash::Error) -> Self {
+        tracing::error!(
+            operation = "argon2",
+            cause = "erreur argon2",
+            "Erreur de hachage de mot de passe"
+        );
+        AppError::Internal
     }
 }
 
-fn log_server_error(operation: &'static str, error: &ServerFnError) {
-    match error {
-        ServerFnError::ServerError {
-            code,
-            message,
-            details,
-        } => {
-            tracing::error!(
-                operation,
-                code = *code,
-                has_details = details.is_some(),
-                cause = %redact_log_message(message),
-                "Erreur serveur"
-            );
-        }
-        other => {
-            tracing::error!(
-                operation,
-                cause = %redact_log_message(&other.to_string()),
-                "Erreur serveur"
-            );
-        }
+impl From<ConfigError> for AppError {
+    fn from(error: ConfigError) -> Self {
+        tracing::error!(
+            operation = "config",
+            cause = %error,
+            "Erreur de configuration serveur"
+        );
+        AppError::Internal
     }
 }
 
@@ -233,11 +185,9 @@ fn describe_reqwest_error(error: &reqwest::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        describe_db_error, describe_reqwest_error, describe_server_fn_error, redact_log_message,
-        sanitize_server_fn_error,
+        describe_app_error, describe_db_error, describe_reqwest_error, redact_log_message,
     };
-    use crate::api::error::AppError;
-    use dioxus::server::ServerFnError;
+    use crate::{api::error::AppError, server::config::ConfigError};
     use sea_orm::{DbErr, RuntimeErr};
 
     #[test]
@@ -260,49 +210,21 @@ mod tests {
     }
 
     #[test]
-    fn server_fn_internal_error_is_sanitized() {
-        let raw = "Execution Error: SELECT secret FROM sessions";
-        let converted = sanitize_server_fn_error("test", ServerFnError::new(raw));
+    fn argon2_error_conversion_is_internal_without_source_details() {
+        let phc_error = argon2::PasswordHash::new("pas-un-hash-argon2")
+            .expect_err("format PHC invalide attendu");
+        let error = argon2::password_hash::Error::from(phc_error);
+        let converted = AppError::from(error);
         assert_eq!(converted, AppError::Internal);
-        assert!(!converted.to_string().contains("SELECT"));
+        assert!(!converted.to_string().contains("argon2"));
     }
 
     #[test]
-    fn server_fn_validation_error_keeps_only_allowlisted_domain_messages() {
-        for message in [
-            "Identifiant invalide",
-            "Page invalide",
-            "Recherche trop longue (100 caractères maximum)",
-        ] {
-            let converted = sanitize_server_fn_error(
-                "test",
-                ServerFnError::ServerError {
-                    message: message.to_string(),
-                    code: 400,
-                    details: None,
-                },
-            );
-            assert_eq!(
-                converted,
-                AppError::Validation {
-                    field: None,
-                    message: message.to_string(),
-                }
-            );
-        }
-
-        let raw = "Failed to deserialize query string for /api/login: missing field `email`";
-        let converted = sanitize_server_fn_error(
-            "test",
-            ServerFnError::ServerError {
-                message: raw.to_string(),
-                code: 400,
-                details: None,
-            },
-        );
+    fn config_error_conversion_is_internal_without_source_details() {
+        let error = ConfigError::MissingDatabaseUrl;
+        let converted = AppError::from(error);
         assert_eq!(converted, AppError::Internal);
-        assert!(!converted.to_string().contains("deserialize"));
-        assert!(!converted.to_string().contains("email"));
+        assert!(!converted.to_string().contains("DATABASE_URL"));
     }
 
     #[test]
@@ -318,36 +240,59 @@ mod tests {
     }
 
     #[test]
-    fn server_fn_warning_summary_omits_raw_message_and_pii() {
-        let raw = "Execution Error: SELECT secret FROM users WHERE email = 'secret@example.com'";
-        let summary = describe_server_fn_error(&ServerFnError::new(raw));
-        assert_eq!(summary, "erreur serveur (code 500)");
-        assert!(!summary.contains("SELECT"));
-        assert!(!summary.contains("secret@example.com"));
-
-        let args = ServerFnError::Args("secret@example.com".to_string());
-        assert_eq!(describe_server_fn_error(&args), "arguments invalides");
-    }
-
-    #[test]
-    fn server_fn_service_unavailable_uses_canonical_message() {
-        let converted = sanitize_server_fn_error(
-            "test",
-            ServerFnError::ServerError {
-                message: "raw upstream detail".to_string(),
-                code: 503,
-                details: None,
-            },
-        );
-        assert_eq!(
-            converted,
-            AppError::ServiceUnavailable {
-                message:
-                    "Le service Helloasso est temporairement indisponible. Réessayez plus tard."
-                        .to_string(),
-            }
-        );
-        assert!(!converted.to_string().contains("raw"));
+    fn describe_app_error_labels_all_variants_without_messages() {
+        let cases = [
+            (
+                AppError::Validation {
+                    field: None,
+                    message: "secret detail".to_string(),
+                },
+                "erreur de validation",
+            ),
+            (
+                AppError::InvalidCredentials {
+                    message: "secret detail".to_string(),
+                },
+                "identifiants invalides",
+            ),
+            (AppError::Unauthenticated, "authentification requise"),
+            (
+                AppError::Forbidden {
+                    message: "secret detail".to_string(),
+                },
+                "accès refusé",
+            ),
+            (
+                AppError::NotFound {
+                    message: "secret detail".to_string(),
+                },
+                "ressource introuvable",
+            ),
+            (
+                AppError::Conflict {
+                    message: "secret detail".to_string(),
+                },
+                "conflit",
+            ),
+            (
+                AppError::RateLimited {
+                    retry_after_secs: Some(30),
+                },
+                "trop de requêtes",
+            ),
+            (
+                AppError::ServiceUnavailable {
+                    message: "secret detail".to_string(),
+                },
+                "service indisponible",
+            ),
+            (AppError::Network, "erreur réseau"),
+            (AppError::Internal, "erreur interne"),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(describe_app_error(&error), expected);
+            assert!(!describe_app_error(&error).contains("secret"));
+        }
     }
 
     #[tokio::test]

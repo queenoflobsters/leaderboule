@@ -26,14 +26,22 @@ fn hard_reload() {
 
 #[component]
 pub fn Account() -> Element {
+    let nav = use_navigator();
     let profile_hook = use_server_future(current_user::get_profile)?;
     let mut error_msg = use_signal(String::new);
+    use_effect(move || {
+        if let Some(Err(error)) = profile_hook() {
+            if error.requires_login() {
+                nav.replace(Route::Login);
+            }
+        }
+    });
     let profile = match profile_hook() {
         Some(Ok(profile)) => profile,
-        Some(Err(e)) => {
-            error_msg.set(e.to_string());
+        Some(Err(error)) => {
+            error_msg.set(error.to_string());
             UserProfile {
-                username: "ERREUR".to_string(),
+                username: String::new(),
                 ..Default::default()
             }
         }

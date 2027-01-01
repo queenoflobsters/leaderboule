@@ -1,19 +1,22 @@
 use dioxus::logger::tracing::warn;
-use dioxus::server::ServerFnError;
 use sea_orm::{
-    sea_query::LockType, ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait,
-    DatabaseConnection, DatabaseTransaction, DbBackend, EntityTrait, FromQueryResult,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, Statement, TransactionTrait,
+    sea_query::{LockType, Value},
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction,
+    DbBackend, EntityTrait, FromQueryResult, QueryFilter, QueryOrder, QuerySelect, Set, Statement,
+    TransactionTrait,
 };
 use uuid::Uuid;
 
 use crate::{
     api::{
+        error::AppError,
         moderation::{
-            ActivityEntry, IssuedTemporaryPassword, ModerationUserDetail, ModerationUserPage,
-            UserStatsUpdate,
+            ActivityEntry, IssuedTemporaryPassword, ModerationUserDetail, ModerationUserSummary,
+            UserStatsUpdate, MODERATION_USER_PAGE_SIZE,
         },
+        pagination::Page,
         types::UserStatus,
+        validation::{validate_page, validate_search_query},
     },
     server::{
         audit,
@@ -24,11 +27,9 @@ use crate::{
 };
 
 use super::{
-    activity_label, audit_label, finish_transaction, games::games_for_user,
-    generate_temporary_password, invalid_id, not_found, summary,
+    activity_label, audit_label, conflict, finish_transaction, games::games_for_user,
+    generate_temporary_password, invalid_user_id, not_found, summary, validation,
 };
-
-const USER_PAGE_SIZE: u64 = 20;
 
 /// Liste paginée des utilisateurs, avec recherche nom/email et filtre d'état.
 pub async fn list_users(
@@ -36,52 +37,110 @@ pub async fn list_users(
     search: String,
     status: Option<UserStatus>,
     page: u64,
-) -> Result<ModerationUserPage, ServerFnError> {
-    let mut query = user::Entity::find();
+) -> Result<Page<ModerationUserSummary>, AppError> {
     let search = search.trim();
-    db::validate_search_query(search)?;
-    db::validate_page(page)?;
+    validate_search_query(search)?;
+    validate_page(page)?;
+    let conn = db::get().await?;
+    let pattern = format!("%{}%", db::escape_like(search));
+    let offset = page.saturating_mul(MODERATION_USER_PAGE_SIZE) as i64;
 
-    if !search.is_empty() {
-        let pattern = format!("%{}%", db::escape_like(search));
-        query = query.filter(
-            Condition::any()
-                .add(user::Column::Username.ilike(pattern.clone()))
-                .add(user::Column::Email.ilike(pattern)),
-        );
-    }
+    // Le filtre d'état n'est ajouté que lorsqu'il est demandé : un
+    // `($3::text IS NULL OR status = $3)` ne serait pas indexable avec un plan
+    // générique PostgreSQL (`users_status_idx`).
+    let mut page_values: Vec<Value> = vec![search.to_string().into(), pattern.clone().into()];
+    let status_filter = match status {
+        Some(status) => {
+            page_values.push(status.into());
+            " AND status = $3"
+        }
+        None => "",
+    };
+    let limit_param = page_values.len() + 1;
+    let offset_param = page_values.len() + 2;
+    page_values.push((MODERATION_USER_PAGE_SIZE as i64).into());
+    page_values.push(offset.into());
+    let page_sql = format!(
+        r#"
+        SELECT
+            id,
+            email,
+            username,
+            member_since,
+            elo,
+            best_elo,
+            games_played,
+            games_won,
+            role,
+            status,
+            suspended_until,
+            status_reason,
+            moderated_at,
+            moderated_by,
+            COUNT(*) OVER () AS total
+        FROM users
+        WHERE ($1 = '' OR username ILIKE $2 OR email ILIKE $2){status_filter}
+        ORDER BY member_since DESC, username ASC
+        LIMIT ${limit_param} OFFSET ${offset_param}
+        "#
+    );
 
-    if let Some(status) = status {
-        query = query.filter(user::Column::Status.eq(status));
-    }
+    let rows = UserListRow::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        page_sql,
+        page_values,
+    ))
+    .all(conn)
+    .await
+    .map_err(db::db_err)?;
 
-    let total = query
-        .clone()
-        .count(db::get().await?)
-        .await
-        .map_err(db::db_err)?;
-    let users = query
-        .order_by_desc(user::Column::MemberSince)
-        .order_by_asc(user::Column::Username)
-        .offset(page.saturating_mul(USER_PAGE_SIZE))
-        .limit(USER_PAGE_SIZE)
-        .all(db::get().await?)
-        .await
-        .map_err(db::db_err)?;
+    // `COUNT(*) OVER ()` est calculé dans la même requête (même instantané
+    // PostgreSQL) que les lignes de la page : `total` et `items` restent
+    // cohérents. Le COUNT séparé n'est exécuté que pour une page vide (page
+    // hors bornes ou résultat vide) afin de renvoyer le total réel.
+    let total = match rows.first() {
+        Some(row) => row.total.max(0) as u64,
+        None => {
+            let mut count_values: Vec<Value> = vec![search.to_string().into(), pattern.into()];
+            let status_filter = match status {
+                Some(status) => {
+                    count_values.push(status.into());
+                    " AND status = $3"
+                }
+                None => "",
+            };
+            let count_sql = format!(
+                r#"
+                SELECT COUNT(*) AS total
+                FROM users
+                WHERE ($1 = '' OR username ILIKE $2 OR email ILIKE $2){status_filter}
+                "#
+            );
+            let total_row = conn
+                .query_one_raw(Statement::from_sql_and_values(
+                    DbBackend::Postgres,
+                    count_sql,
+                    count_values,
+                ))
+                .await
+                .map_err(db::db_err)?;
+            match total_row {
+                Some(row) => row.try_get::<i64>("", "total").map_err(db::db_err)?.max(0) as u64,
+                None => 0,
+            }
+        }
+    };
 
-    Ok(ModerationUserPage {
-        users: users.iter().map(summary).collect(),
-        total,
-        page,
-    })
+    let items = rows.into_iter().map(|row| summary(&row.user)).collect();
+    Ok(Page::new(items, page, total))
 }
 
 /// Détail complet d'un utilisateur : profil, activité et parties.
 pub async fn get_user_detail(
     actor: &user::Model,
     user_id: String,
-) -> Result<ModerationUserDetail, ServerFnError> {
-    let user_id = Uuid::parse_str(&user_id).map_err(|_| invalid_id())?;
+) -> Result<ModerationUserDetail, AppError> {
+    let user_id = Uuid::parse_str(&user_id).map_err(|_| invalid_user_id())?;
     let db = db::get().await?;
 
     let user = user::Entity::find_by_id(user_id)
@@ -200,7 +259,7 @@ pub async fn update_stats(
     actor: &user::Model,
     user_id: String,
     update: UserStatsUpdate,
-) -> Result<Result<(), String>, ServerFnError> {
+) -> Result<(), AppError> {
     let db = db::get().await?;
     update_stats_with_db(db, actor, user_id, update).await
 }
@@ -211,28 +270,27 @@ pub(crate) async fn update_stats_with_db(
     actor: &user::Model,
     user_id: String,
     update: UserStatsUpdate,
-) -> Result<Result<(), String>, ServerFnError> {
+) -> Result<(), AppError> {
     let Ok(user_id) = Uuid::parse_str(&user_id) else {
-        return Ok(Err("Identifiant utilisateur invalide".to_string()));
+        return Err(invalid_user_id());
     };
 
     if update.elo < 0 {
-        return Ok(Err("L'Elo ne peut pas être négatif".to_string()));
+        return Err(validation("L'Elo ne peut pas être négatif"));
     }
     if update.games_played < 0 {
-        return Ok(Err(
-            "Le nombre de parties jouées ne peut pas être négatif".to_string()
+        return Err(validation(
+            "Le nombre de parties jouées ne peut pas être négatif",
         ));
     }
     if update.games_won < 0 || update.games_won > update.games_played {
-        return Ok(Err(
-            "Le nombre de victoires doit être compris entre 0 et le nombre de parties jouées"
-                .to_string(),
+        return Err(validation(
+            "Le nombre de victoires doit être compris entre 0 et le nombre de parties jouées",
         ));
     }
     if update.best_elo < update.elo {
-        return Ok(Err(
-            "Le record d'Elo doit être supérieur ou égal à l'Elo actuel".to_string(),
+        return Err(validation(
+            "Le record d'Elo doit être supérieur ou égal à l'Elo actuel",
         ));
     }
 
@@ -246,7 +304,7 @@ async fn update_stats_in_tx(
     actor: &user::Model,
     user_id: Uuid,
     update: UserStatsUpdate,
-) -> Result<Result<(), String>, ServerFnError> {
+) -> Result<(), AppError> {
     // `FOR NO KEY UPDATE` sérialise les modifications tout en restant
     // compatible avec le `FOR KEY SHARE` des clés étrangères (`audit_logs`),
     // évitant un interblocage entre deux mises à jour réciproques.
@@ -256,7 +314,7 @@ async fn update_stats_in_tx(
         .await
         .map_err(db::db_err)?
     else {
-        return Ok(Err("Utilisateur introuvable".to_string()));
+        return Err(not_found("Utilisateur introuvable"));
     };
 
     let details = format!(
@@ -296,7 +354,7 @@ async fn update_stats_in_tx(
     )
     .await?;
 
-    Ok(Ok(()))
+    Ok(())
 }
 
 /// Force le nom d'utilisateur, sans demander son mot de passe à la cible.
@@ -304,7 +362,7 @@ pub async fn change_username(
     actor: &user::Model,
     user_id: String,
     new_username: String,
-) -> Result<Result<String, String>, ServerFnError> {
+) -> Result<String, AppError> {
     let db = db::get().await?;
     change_username_with_db(db, actor, user_id, new_username).await
 }
@@ -315,20 +373,13 @@ pub(crate) async fn change_username_with_db(
     actor: &user::Model,
     user_id: String,
     new_username: String,
-) -> Result<Result<String, String>, ServerFnError> {
+) -> Result<String, AppError> {
     let Ok(user_id) = Uuid::parse_str(&user_id) else {
-        return Ok(Err("Identifiant utilisateur invalide".to_string()));
+        return Err(invalid_user_id());
     };
-    let trimmed = match crate::server::auth::account::check_username_validity_with_conn(
-        db,
-        &new_username,
-        user_id,
-    )
-    .await?
-    {
-        Ok(username) => username,
-        Err(error) => return Ok(Err(error)),
-    };
+    let trimmed =
+        crate::server::auth::account::check_username_validity_with_conn(db, &new_username, user_id)
+            .await?;
 
     let transaction = db.begin().await.map_err(db::db_err)?;
     let outcome = change_username_in_tx(&transaction, actor, user_id, trimmed).await;
@@ -340,7 +391,7 @@ async fn change_username_in_tx(
     actor: &user::Model,
     user_id: Uuid,
     trimmed: String,
-) -> Result<Result<String, String>, ServerFnError> {
+) -> Result<String, AppError> {
     // `FOR NO KEY UPDATE` fige le nom lu pour l'audit et reste compatible avec
     // les `FOR KEY SHARE` des clés étrangères (`audit_logs`).
     let Some(target) = user::Entity::find_by_id(user_id)
@@ -349,7 +400,7 @@ async fn change_username_in_tx(
         .await
         .map_err(db::db_err)?
     else {
-        return Ok(Err("Utilisateur introuvable".to_string()));
+        return Err(not_found("Utilisateur introuvable"));
     };
 
     let old_username = target.username.clone();
@@ -363,7 +414,7 @@ async fn change_username_in_tx(
 
     if let Err(error) = updated {
         if db::is_unique_constraint_violation(&error, "users_username_unique") {
-            return Ok(Err("Ce nom d'utilisateur est déjà utilisé".to_string()));
+            return Err(conflict("Ce nom d'utilisateur est déjà utilisé"));
         }
         return Err(db::db_err(error));
     }
@@ -379,7 +430,7 @@ async fn change_username_in_tx(
     )
     .await?;
 
-    Ok(Ok(trimmed))
+    Ok(trimmed)
 }
 
 /// Réinitialise le mot de passe d'un utilisateur avec un mot de passe temporaire.
@@ -390,7 +441,7 @@ async fn change_username_in_tx(
 pub async fn reset_password(
     actor: &user::Model,
     user_id: String,
-) -> Result<Result<IssuedTemporaryPassword, String>, ServerFnError> {
+) -> Result<IssuedTemporaryPassword, AppError> {
     let db = db::get().await?;
     reset_password_with_db(db, actor, user_id).await
 }
@@ -399,9 +450,9 @@ pub(crate) async fn reset_password_with_db(
     db: &DatabaseConnection,
     actor: &user::Model,
     user_id: String,
-) -> Result<Result<IssuedTemporaryPassword, String>, ServerFnError> {
+) -> Result<IssuedTemporaryPassword, AppError> {
     let Ok(user_id) = Uuid::parse_str(&user_id) else {
-        return Ok(Err("Identifiant utilisateur invalide".to_string()));
+        return Err(invalid_user_id());
     };
 
     // Vérifie l'existence de la cible avant de générer et hacher le mot de passe
@@ -412,7 +463,7 @@ pub(crate) async fn reset_password_with_db(
         .map_err(db::db_err)?
         .is_none()
     {
-        return Ok(Err("Utilisateur introuvable".to_string()));
+        return Err(not_found("Utilisateur introuvable"));
     }
 
     let temporary_password = generate_temporary_password();
@@ -421,13 +472,9 @@ pub(crate) async fn reset_password_with_db(
     let outcome = reset_password_in_tx(&transaction, actor, user_id, &password_hash).await;
 
     match outcome {
-        Ok(Ok(())) => {
+        Ok(()) => {
             transaction.commit().await.map_err(db::db_err)?;
-            Ok(Ok(IssuedTemporaryPassword { temporary_password }))
-        }
-        Ok(Err(message)) => {
-            transaction.rollback().await.map_err(db::db_err)?;
-            Ok(Err(message))
+            Ok(IssuedTemporaryPassword { temporary_password })
         }
         Err(error) => {
             if let Err(rollback_error) = transaction.rollback().await {
@@ -447,13 +494,13 @@ async fn reset_password_in_tx(
     actor: &user::Model,
     user_id: Uuid,
     password_hash: &str,
-) -> Result<Result<(), String>, ServerFnError> {
+) -> Result<(), AppError> {
     let Some(target) = user::Entity::find_by_id(user_id)
         .one(transaction)
         .await
         .map_err(db::db_err)?
     else {
-        return Ok(Err("Utilisateur introuvable".to_string()));
+        return Err(not_found("Utilisateur introuvable"));
     };
 
     transaction
@@ -492,7 +539,14 @@ async fn reset_password_in_tx(
     )
     .await?;
 
-    Ok(Ok(()))
+    Ok(())
+}
+
+#[derive(FromQueryResult)]
+struct UserListRow {
+    #[sea_orm(nested)]
+    user: user::Model,
+    total: i64,
 }
 
 #[derive(FromQueryResult)]

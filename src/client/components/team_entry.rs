@@ -7,7 +7,10 @@ use dioxus::{core::Task, prelude::*};
 
 use crate::{
     api::db::global::{self, UserSearchItem},
-    client::components::icons::{IconClose, IconMinus, IconPlus},
+    client::{
+        components::icons::{IconClose, IconMinus, IconPlus},
+        route::Route,
+    },
 };
 
 /// Score maximal d'une partie de pétanque.
@@ -195,10 +198,18 @@ fn PlayerSearchBox(
     search_query: ReadSignal<String>,
     on_pick: EventHandler<UserSearchItem>,
 ) -> Element {
+    let nav = use_navigator();
     let results_resource = use_server_future(move || {
         let query = search_query();
         async move { global::search_user(query).await }
     })?;
+    use_effect(move || {
+        if let Some(Err(error)) = results_resource() {
+            if error.requires_login() {
+                nav.replace(Route::Login);
+            }
+        }
+    });
 
     match results_resource() {
         Some(Ok(players)) if players.is_empty() => rsx! {
@@ -213,8 +224,8 @@ fn PlayerSearchBox(
                 }
             }
         },
-        Some(Err(err)) => rsx! {
-            p { class: "form-error", role: "alert", "{err}" }
+        Some(Err(error)) => rsx! {
+            p { class: "form-error", role: "alert", "{error}" }
         },
         None => rsx! {
             p { class: "abnormal-state-message", "Patience..." }

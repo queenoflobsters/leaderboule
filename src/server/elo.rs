@@ -1,9 +1,6 @@
 use std::cmp::Ordering;
-use std::collections::HashSet;
 
 use uuid::Uuid;
-
-use crate::api::db::global::GameSendItem;
 
 pub const DEFAULT_ELO: u64 = 400;
 
@@ -65,41 +62,6 @@ pub struct UserWithElo {
     pub elo: u64,
     /// Nombre de parties jouées avant la partie en cours de calcul.
     pub games_played: u64,
-}
-
-/// Vérifie si la partie est valide.
-pub fn verify_game(game_item: &GameSendItem) -> Result<(), String> {
-    if game_item.left_score > 13 || game_item.right_score > 13 {
-        return Err("Le score maximum est de 13.".to_string());
-    }
-
-    if game_item.left_score == game_item.right_score {
-        return Err("Les deux équipes doivent avoir un score différent".to_string());
-    }
-
-    if std::cmp::max(game_item.left_score, game_item.right_score) < 3 {
-        return Err("Le score minimum pour gagner est de 3".to_string());
-    }
-
-    let mut seen = HashSet::new();
-    let has_duplicates = game_item
-        .left_team
-        .iter()
-        .chain(game_item.right_team.iter())
-        .any(|item| !seen.insert(item));
-    if has_duplicates {
-        return Err("Un joueur ne peut pas apparaître deux fois dans une partie".to_string());
-    }
-
-    if game_item.left_team.is_empty() || game_item.right_team.is_empty() {
-        return Err("Les deux équipes doivent contenir au moins un joueur".to_string());
-    }
-
-    if game_item.left_team.len() > 6 || game_item.right_team.len() > 6 {
-        return Err("La taille maximum d'une équipe est de six personnes".to_string());
-    }
-
-    Ok(())
 }
 
 /// Calcule les variations d'Elo de tous les participants.
@@ -354,20 +316,6 @@ mod tests {
         }
     }
 
-    fn game(
-        left_score: u64,
-        right_score: u64,
-        left_team: &[&str],
-        right_team: &[&str],
-    ) -> GameSendItem {
-        GameSendItem {
-            left_score,
-            right_score,
-            left_team: left_team.iter().map(|name| (*name).to_string()).collect(),
-            right_team: right_team.iter().map(|name| (*name).to_string()).collect(),
-        }
-    }
-
     fn deltas(
         left_score: u64,
         right_score: u64,
@@ -378,100 +326,6 @@ mod tests {
             .into_iter()
             .map(|update| update.elo_change)
             .collect()
-    }
-
-    #[test]
-    fn verify_game_accepts_valid_games() {
-        assert_eq!(verify_game(&game(13, 8, &["alice"], &["bob"])), Ok(()));
-        assert_eq!(verify_game(&game(3, 0, &["alice"], &["bob"])), Ok(()));
-        assert_eq!(
-            verify_game(&game(
-                10,
-                3,
-                &["a", "b", "c", "d", "e", "f"],
-                &["g", "h", "i", "j", "k", "l"],
-            )),
-            Ok(())
-        );
-    }
-
-    #[test]
-    fn verify_game_rejects_scores_above_13() {
-        let expected = "Le score maximum est de 13.";
-        assert_eq!(
-            verify_game(&game(14, 8, &["alice"], &["bob"])).unwrap_err(),
-            expected
-        );
-        assert_eq!(
-            verify_game(&game(8, 14, &["alice"], &["bob"])).unwrap_err(),
-            expected
-        );
-    }
-
-    #[test]
-    fn verify_game_rejects_tied_scores() {
-        assert_eq!(
-            verify_game(&game(8, 8, &["alice"], &["bob"])).unwrap_err(),
-            "Les deux équipes doivent avoir un score différent"
-        );
-    }
-
-    #[test]
-    fn verify_game_rejects_winner_below_3() {
-        let expected = "Le score minimum pour gagner est de 3";
-        assert_eq!(
-            verify_game(&game(2, 1, &["alice"], &["bob"])).unwrap_err(),
-            expected
-        );
-        assert_eq!(
-            verify_game(&game(2, 0, &["alice"], &["bob"])).unwrap_err(),
-            expected
-        );
-    }
-
-    #[test]
-    fn verify_game_rejects_duplicate_players() {
-        let expected = "Un joueur ne peut pas apparaître deux fois dans une partie";
-        assert_eq!(
-            verify_game(&game(13, 8, &["alice", "alice"], &["bob"])).unwrap_err(),
-            expected
-        );
-        assert_eq!(
-            verify_game(&game(13, 8, &["alice"], &["bob", "bob"])).unwrap_err(),
-            expected
-        );
-        assert_eq!(
-            verify_game(&game(13, 8, &["alice"], &["alice"])).unwrap_err(),
-            expected
-        );
-    }
-
-    #[test]
-    fn verify_game_rejects_empty_teams() {
-        let expected = "Les deux équipes doivent contenir au moins un joueur";
-        assert_eq!(
-            verify_game(&game(13, 8, &[], &["bob"])).unwrap_err(),
-            expected
-        );
-        assert_eq!(
-            verify_game(&game(13, 8, &["alice"], &[])).unwrap_err(),
-            expected
-        );
-    }
-
-    #[test]
-    fn verify_game_rejects_teams_larger_than_six() {
-        let expected = "La taille maximum d'une équipe est de six personnes";
-        let seven = ["a", "b", "c", "d", "e", "f", "g"];
-        let one = ["h"];
-        assert_eq!(
-            verify_game(&game(13, 8, &seven, &one)).unwrap_err(),
-            expected
-        );
-        assert_eq!(
-            verify_game(&game(13, 8, &one, &seven)).unwrap_err(),
-            expected
-        );
     }
 
     #[test]

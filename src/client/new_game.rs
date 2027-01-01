@@ -32,17 +32,17 @@ pub fn NewGame() -> Element {
         };
         spawn(async move {
             match db::global::register_game(game).await {
-                Ok(Ok(())) => {
+                Ok(()) => {
                     submit_button_msg.set("Partie enregistrée !".to_string());
                     nav.push(Route::History);
                 }
-                Ok(Err(e)) => {
+                Err(error) if error.requires_login() => {
                     submit_button_msg.set("Valider".to_string());
-                    error_msg.set(e);
+                    nav.replace(Route::Login);
                 }
-                Err(e) => {
+                Err(error) => {
                     submit_button_msg.set("Valider".to_string());
-                    error_msg.set(e.to_string());
+                    error_msg.set(error.to_string());
                 }
             }
             submit_loading.set(false)

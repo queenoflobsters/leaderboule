@@ -1,27 +1,42 @@
 //! Classement, recherche et rang des joueurs.
 
-use dioxus::server::ServerFnError;
 use sea_orm::{
-    ColumnTrait, DbBackend, EntityTrait, FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder,
-    QuerySelect, Statement,
+    ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, FromQueryResult, PaginatorTrait,
+    QueryFilter, QueryOrder, QuerySelect, Statement,
 };
 
 use crate::{
-    api::db::global::{LeaderboardSortMethod, LeaderboardUserCard, UserSearchItem},
+    api::{
+        db::global::{
+            LeaderboardSortMethod, LeaderboardUserCard, UserSearchItem, LEADERBOARD_PAGE_SIZE,
+        },
+        error::AppError,
+        pagination::Page,
+        validation::{validate_page, validate_search_query},
+    },
     server::{
-        db::{db_err, escape_like, get, validate_page, validate_search_query},
+        db::{db_err, escape_like, get},
         entities::user,
     },
 };
-
-const USER_PAGE_SIZE: u64 = 8;
 
 /// Parle avec la base de données et récupère les infos sur les utilisateurs.
 pub async fn get_leaderboard_cards(
     search_query: String,
     sort_method: LeaderboardSortMethod,
     current_page: u64,
-) -> Result<Vec<LeaderboardUserCard>, ServerFnError> {
+) -> Result<Page<LeaderboardUserCard>, AppError> {
+    let conn = get().await?;
+    get_leaderboard_cards_with_conn(conn, search_query, sort_method, current_page).await
+}
+
+/// Variante explicite de `get_leaderboard_cards` sur une connexion fournie.
+pub(crate) async fn get_leaderboard_cards_with_conn(
+    conn: &impl ConnectionTrait,
+    search_query: String,
+    sort_method: LeaderboardSortMethod,
+    current_page: u64,
+) -> Result<Page<LeaderboardUserCard>, AppError> {
     validate_search_query(&search_query)?;
     validate_page(current_page)?;
 
@@ -48,7 +63,7 @@ pub async fn get_leaderboard_cards(
                 RANK() OVER (ORDER BY elo DESC) AS rank
             FROM users
         )
-        SELECT * FROM ranked_users
+        SELECT *, COUNT(*) OVER () AS total FROM ranked_users
         WHERE ($1 = '' OR username ILIKE $2)
         ORDER BY {sort_clause}
         LIMIT $3 OFFSET $4
@@ -56,23 +71,53 @@ pub async fn get_leaderboard_cards(
     );
 
     let pattern = format!("%{}%", escape_like(&search_query));
-    let offset = current_page.saturating_mul(USER_PAGE_SIZE) as i64;
+    let offset = current_page.saturating_mul(LEADERBOARD_PAGE_SIZE) as i64;
 
     let rows = LeaderboardRow::find_by_statement(Statement::from_sql_and_values(
         DbBackend::Postgres,
         sql,
         [
-            search_query.into(),
-            pattern.into(),
-            (USER_PAGE_SIZE as i64).into(),
+            search_query.clone().into(),
+            pattern.clone().into(),
+            (LEADERBOARD_PAGE_SIZE as i64).into(),
             offset.into(),
         ],
     ))
-    .all(get().await?)
+    .all(conn)
     .await
     .map_err(db_err)?;
 
-    Ok(rows
+    // `COUNT(*) OVER ()` est calculé dans la même requête (même instantané
+    // PostgreSQL) que les lignes de la page : `total` et `items` restent
+    // cohérents. Le COUNT séparé n'est exécuté que pour une page vide (page
+    // hors bornes ou résultat vide) afin de renvoyer le total réel.
+    let total = match rows.first() {
+        Some(row) => row.total.max(0) as u64,
+        None => {
+            let total_row = if search_query.is_empty() {
+                conn.query_one_raw(Statement::from_string(
+                    DbBackend::Postgres,
+                    "SELECT COUNT(*) AS total FROM users".to_string(),
+                ))
+                .await
+                .map_err(db_err)?
+            } else {
+                conn.query_one_raw(Statement::from_sql_and_values(
+                    DbBackend::Postgres,
+                    "SELECT COUNT(*) AS total FROM users WHERE username ILIKE $1",
+                    [pattern.into()],
+                ))
+                .await
+                .map_err(db_err)?
+            };
+            match total_row {
+                Some(row) => row.try_get::<i64>("", "total").map_err(db_err)?.max(0) as u64,
+                None => 0,
+            }
+        }
+    };
+
+    let items = rows
         .into_iter()
         .map(|row| LeaderboardUserCard {
             username: row.username,
@@ -84,7 +129,9 @@ pub async fn get_leaderboard_cards(
             win_ratio: row.win_ratio as f32,
             rank: Some(row.rank.max(1) as u64),
         })
-        .collect())
+        .collect();
+
+    Ok(Page::new(items, current_page, total))
 }
 
 #[derive(FromQueryResult)]
@@ -97,11 +144,12 @@ struct LeaderboardRow {
     games_lost: i64,
     win_ratio: f64,
     rank: i64,
+    total: i64,
 }
 
 /// Recherche un utilisateur dans la base de données.
-/// Retourne une liste de `USER_PAGE_SIZE` utilisateurs qui correspondent à la recherche.
-pub async fn search_user(search_query: &str) -> Result<Vec<UserSearchItem>, ServerFnError> {
+/// Retourne une liste de `LEADERBOARD_PAGE_SIZE` utilisateurs qui correspondent à la recherche.
+pub async fn search_user(search_query: &str) -> Result<Vec<UserSearchItem>, AppError> {
     validate_search_query(search_query)?;
     let pattern = format!("%{}%", escape_like(search_query));
 
@@ -111,7 +159,7 @@ pub async fn search_user(search_query: &str) -> Result<Vec<UserSearchItem>, Serv
         .column(user::Column::Elo)
         .filter(user::Column::Username.ilike(pattern))
         .order_by_desc(user::Column::Elo)
-        .limit(USER_PAGE_SIZE)
+        .limit(LEADERBOARD_PAGE_SIZE)
         .into_tuple::<(String, i64)>()
         .all(get().await?)
         .await
@@ -127,7 +175,7 @@ pub async fn search_user(search_query: &str) -> Result<Vec<UserSearchItem>, Serv
 }
 
 /// Retourne le classement à partir de l'elo, il n'y a que besoin de l'elo.
-pub async fn get_elo_rank(elo: u64) -> Result<u64, ServerFnError> {
+pub async fn get_elo_rank(elo: u64) -> Result<u64, AppError> {
     let higher_count = user::Entity::find()
         .filter(user::Column::Elo.gt(elo as i64))
         .count(get().await?)
@@ -135,4 +183,105 @@ pub async fn get_elo_rank(elo: u64) -> Result<u64, ServerFnError> {
         .map_err(db_err)?;
 
     Ok(higher_count + 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use sea_orm::{ActiveModelTrait, Set};
+    use uuid::Uuid;
+
+    use crate::{
+        api::{
+            db::global::LeaderboardSortMethod,
+            types::{UserRole, UserStatus},
+        },
+        server::{entities::user, test_support::TestDatabase},
+    };
+
+    use super::get_leaderboard_cards_with_conn;
+
+    async fn seed_user(database: &TestDatabase, username: &str, elo: i64) {
+        user::ActiveModel {
+            id: Set(Uuid::now_v7()),
+            email: Set(format!("{username}@example.com")),
+            username: Set(username.to_string()),
+            member_since: Set(0),
+            elo: Set(elo),
+            games_played: Set(0),
+            games_won: Set(0),
+            role: Set(UserRole::User),
+            status: Set(UserStatus::Active),
+            suspended_until: Set(None),
+            status_reason: Set(None),
+            moderated_at: Set(None),
+            moderated_by: Set(None),
+            ..Default::default()
+        }
+        .insert(&database.connection)
+        .await
+        .expect("insertion utilisateur de test impossible");
+    }
+
+    #[tokio::test]
+    async fn leaderboard_totals_keep_search_and_out_of_range_pages_consistent() {
+        let Some(database) = TestDatabase::create_migrated().await else {
+            return;
+        };
+        seed_user(&database, "alice", 500).await;
+        seed_user(&database, "alicia", 400).await;
+        seed_user(&database, "bob", 300).await;
+
+        let page = get_leaderboard_cards_with_conn(
+            &database.connection,
+            "ali".to_string(),
+            LeaderboardSortMethod::Elo,
+            0,
+        )
+        .await
+        .expect("classement filtré impossible");
+        assert_eq!(page.page, 0);
+        assert_eq!(page.total, 2);
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].username, "alice");
+        assert_eq!(page.items[1].username, "alicia");
+        assert_eq!(page.items[0].rank, Some(1));
+        assert_eq!(page.items[1].rank, Some(2));
+
+        let all = get_leaderboard_cards_with_conn(
+            &database.connection,
+            String::new(),
+            LeaderboardSortMethod::Elo,
+            0,
+        )
+        .await
+        .expect("classement complet impossible");
+        assert_eq!(all.total, 3);
+        assert_eq!(all.items.len(), 3);
+
+        let out_of_range_search = get_leaderboard_cards_with_conn(
+            &database.connection,
+            "ali".to_string(),
+            LeaderboardSortMethod::Elo,
+            99,
+        )
+        .await
+        .expect("classement filtré hors bornes impossible");
+        assert!(out_of_range_search.items.is_empty());
+        assert_eq!(out_of_range_search.total, 2);
+        assert_eq!(out_of_range_search.page, 99);
+
+        let out_of_range_all = get_leaderboard_cards_with_conn(
+            &database.connection,
+            String::new(),
+            LeaderboardSortMethod::Elo,
+            99,
+        )
+        .await
+        .expect("classement hors bornes impossible");
+        assert!(out_of_range_all.items.is_empty());
+        assert_eq!(out_of_range_all.total, 3);
+        assert_eq!(out_of_range_all.page, 99);
+
+        database.cleanup().await;
+    }
 }

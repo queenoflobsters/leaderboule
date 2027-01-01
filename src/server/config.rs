@@ -2,7 +2,7 @@
 
 use std::{collections::HashSet, fmt, sync::OnceLock, time::Duration};
 
-use crate::api::validation::normalize_email;
+use crate::api::validation::{is_valid_email, normalize_email};
 
 const DATABASE_URL_ENV: &str = "DATABASE_URL";
 const PUBLIC_ORIGIN_ENV: &str = "PUBLIC_ORIGIN";
@@ -233,7 +233,8 @@ impl AdminEmailsConfig {
             if normalized.is_empty() {
                 continue;
             }
-            if !is_valid_admin_email(&normalized) {
+            // `ADMIN_EMAILS` conserve la validation ASCII stricte historique.
+            if !is_valid_email(&normalized) || !normalized.is_ascii() {
                 return Err(ConfigError::InvalidAdminEmails);
             }
             emails.insert(normalized);
@@ -342,31 +343,6 @@ fn parse_pool_timeout(
 ) -> Result<Duration, ConfigError> {
     let secs = parse_pool_u32(get_env, name, default.as_secs() as u32, false)?;
     Ok(Duration::from_secs(u64::from(secs)))
-}
-
-fn is_valid_admin_email(email: &str) -> bool {
-    if email
-        .chars()
-        .any(|character| character.is_whitespace() || character.is_control())
-    {
-        return false;
-    }
-    let Some((local, domain)) = email.split_once('@') else {
-        return false;
-    };
-    if local.is_empty() || domain.is_empty() || domain.contains('@') {
-        return false;
-    }
-    let valid_local = local.chars().all(|character| {
-        character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '+' | '-')
-    }) && !local.starts_with('.')
-        && !local.ends_with('.')
-        && !local.contains("..");
-    valid_local
-        && domain.contains('.')
-        && !domain.starts_with('.')
-        && !domain.ends_with('.')
-        && !domain.contains("..")
 }
 
 /// Erreur de configuration bloquante pour le démarrage.
@@ -963,6 +939,7 @@ mod tests {
             "admin@example..com",
             "admin@.example.com",
             "admin@example.com.",
+            "élise@example.fr",
         ] {
             assert_eq!(
                 AdminEmailsConfig::parse(raw).err(),

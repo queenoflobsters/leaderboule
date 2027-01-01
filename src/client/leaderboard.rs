@@ -1,9 +1,12 @@
 use crate::{
     api::db::global::{self, LeaderboardSortMethod, LeaderboardUserCard},
-    client::components::{
-        icons::{IconBrokenHeart, IconHash, IconPercent, IconTotal, IconTrophy},
-        page_switcher::PageSwitcher,
-        search_banner::SearchBanner,
+    client::{
+        components::{
+            icons::{IconBrokenHeart, IconHash, IconPercent, IconTotal, IconTrophy},
+            page_switcher::PageSwitcher,
+            search_banner::SearchBanner,
+        },
+        route::Route,
     },
 };
 use dioxus::prelude::*;
@@ -55,6 +58,7 @@ fn UserCardsList(
     sort_method: ReadSignal<LeaderboardSortMethod>,
     refresh_count: ReadSignal<u64>,
 ) -> Element {
+    let nav = use_navigator();
     let cards_resource = use_server_future(move || {
         let _ = refresh_count();
         let q = search_query();
@@ -62,19 +66,26 @@ fn UserCardsList(
         let p = current_page();
         async move { global::get_leaderboard_cards(q, s, p).await }
     })?;
+    use_effect(move || {
+        if let Some(Err(error)) = cards_resource() {
+            if error.requires_login() {
+                nav.replace(Route::Login);
+            }
+        }
+    });
     let do_podium = search_query().is_empty() && current_page() == 0;
     match cards_resource() {
-        Some(Ok(user_card)) if user_card.is_empty() => rsx! {
+        Some(Ok(page)) if page.items.is_empty() => rsx! {
             p { class: "abnormal-state-message", "Aucun joueur trouvé"}
         },
-        Some(Ok(user_perfs)) => rsx! {
-            for (i, user) in user_perfs.iter().enumerate() {{
+        Some(Ok(page)) => rsx! {
+            for (i, user) in page.items.iter().enumerate() {{
                 let use_index = if do_podium { Some(i) } else { None };
                 rsx! {UserCard { key: "{user.username}", use_index, user: user.clone() }}
             }}
         },
-        Some(Err(e)) => rsx! {
-            p { class: "abnormal-state-message", "Oulah... Erreur :\n{e}" }
+        Some(Err(error)) => rsx! {
+            p { class: "abnormal-state-message", role: "alert", "{error}" }
         },
         None => rsx! {
             p { class: "abnormal-state-message", "Patience..." }

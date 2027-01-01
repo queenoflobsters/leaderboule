@@ -8,7 +8,6 @@ edition = "2021"
 
 [dependencies]
 dioxus = { version = "=0.7.10", features = ["router", "fullstack"] }
-reqwest = { version = "0.13.6", features  = ["json", "form", "query"] }
 serde = { version = "1.0.230", features = ["derive"]}
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -24,6 +23,7 @@ wasm-bindgen = "0.2"
 gloo-timers = { version = "0.4.1", features = ["futures"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+reqwest = { version = "0.13.6", features  = ["json", "form", "query"] }
 sea-orm = { version = "2.0.4", default-features = false, features = [
     "macros",
     "runtime-tokio-rustls",

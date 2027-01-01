@@ -1,13 +1,16 @@
 //! Écriture des journaux d'activité et d'audit.
 
-use dioxus::server::ServerFnError;
 use sea_orm::{ActiveModelTrait, ConnectionTrait, Set};
 use uuid::Uuid;
 
-use crate::server::{
-    db,
-    entities::{activity_log, audit_log, user},
-    utils,
+use crate::{
+    api::error::AppError,
+    server::{
+        db,
+        entities::{activity_log, audit_log, user},
+        error::log_app_warning,
+        utils,
+    },
 };
 
 /// Enregistre une action de modération dans le journal d'audit.
@@ -24,7 +27,7 @@ pub async fn record_audit<C: ConnectionTrait>(
     target_username: Option<String>,
     target_game_id: Option<Uuid>,
     details: String,
-) -> Result<(), ServerFnError> {
+) -> Result<(), AppError> {
     audit_log::ActiveModel {
         id: Set(Uuid::now_v7()),
         actor_id: Set(Some(actor.id)),
@@ -49,7 +52,7 @@ pub async fn log_activity<C: ConnectionTrait>(
     user_id: Uuid,
     kind: &str,
     description: String,
-) -> Result<(), ServerFnError> {
+) -> Result<(), AppError> {
     activity_log::ActiveModel {
         id: Set(Uuid::now_v7()),
         user_id: Set(user_id),
@@ -73,7 +76,7 @@ pub async fn log_activity_best_effort_with_conn<C: ConnectionTrait>(
     description: String,
 ) {
     if let Err(error) = log_activity(conn, user_id, kind, description).await {
-        crate::server::error::log_server_fn_warning("audit::log_activity", &error);
+        log_app_warning("audit::log_activity", &error);
     }
 }
 
@@ -82,8 +85,6 @@ pub async fn log_activity_best_effort_with_conn<C: ConnectionTrait>(
 pub async fn log_activity_best_effort(user_id: Uuid, kind: &str, description: String) {
     match db::get().await {
         Ok(db) => log_activity_best_effort_with_conn(db, user_id, kind, description).await,
-        Err(error) => {
-            crate::server::error::log_server_fn_warning("audit::log_activity", &error);
-        }
+        Err(error) => log_app_warning("audit::log_activity", &error),
     }
 }

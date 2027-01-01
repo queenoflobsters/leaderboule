@@ -66,7 +66,7 @@ fn main() {
         let content = tokio::fs::read_to_string("public/landing.html")
             .await
             .unwrap_or_else(|_| String::from(
-                "<h1>Oulah... Y'a un gros problème</h1><p>J'ai pas trouvé la page d'accueil frero</p>"
+                "<h1>Page d'accueil indisponible</h1><p>Le contenu de la page d'accueil est introuvable.</p>"
             ));
         Html(content)
     }

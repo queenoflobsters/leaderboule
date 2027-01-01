@@ -1,9 +1,22 @@
 use crate::api::{
     auth::{self, LoginOutcome},
+    error::AppError,
     validation::normalize_email,
 };
 use crate::client::route::Route;
 use dioxus::prelude::*;
+
+fn login_error_message(error: AppError) -> String {
+    match error {
+        AppError::InvalidCredentials { message }
+        | AppError::Validation { message, .. }
+        | AppError::Forbidden { message }
+        | AppError::NotFound { message }
+        | AppError::Conflict { message }
+        | AppError::ServiceUnavailable { message } => message,
+        other => other.to_string(),
+    }
+}
 
 #[component]
 pub fn Login() -> Element {
@@ -43,8 +56,8 @@ pub fn Login() -> Element {
                     error_msg.set(None);
                     requiring_change.set(true);
                 }
-                Err(err) => {
-                    error_msg.set(Some(err.to_string()));
+                Err(error) => {
+                    error_msg.set(Some(login_error_message(error)));
                 }
             }
             is_loading.set(false);
@@ -78,8 +91,8 @@ pub fn Login() -> Element {
                     confirm_password.set(String::new());
                     nav.push(Route::Leaderboard);
                 }
-                Err(err) => {
-                    error_msg.set(Some(err.to_string()));
+                Err(error) => {
+                    error_msg.set(Some(login_error_message(error)));
                 }
             }
             is_loading.set(false);

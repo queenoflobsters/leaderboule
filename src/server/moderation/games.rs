@@ -1,19 +1,21 @@
 use std::collections::HashMap;
 
-use dioxus::server::ServerFnError;
 use sea_orm::{
     sea_query::LockType, ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    DatabaseTransaction, DbBackend, EntityTrait, FromQueryResult, QueryFilter, QueryOrder,
-    QuerySelect, Set, Statement, TransactionTrait,
+    DatabaseTransaction, DbBackend, EntityTrait, FromQueryResult, JoinType, QueryFilter,
+    QueryOrder, QuerySelect, RelationTrait, Set, Statement, TransactionTrait,
 };
 use uuid::Uuid;
 
 use crate::{
     api::{
         db::global::GameSendItem,
+        error::AppError,
         moderation::{
-            GameEditInput, ModerationGamePage, ModerationGamePlayer, ModerationGameSummary,
+            GameEditInput, ModerationGamePlayer, ModerationGameSummary, MODERATION_GAME_PAGE_SIZE,
         },
+        pagination::Page,
+        validation::{validate_edited_game, validate_page, validate_search_query},
     },
     server::{
         audit, db,
@@ -22,16 +24,14 @@ use crate::{
     },
 };
 
-use super::{finish_transaction, invalid_id, not_found};
-
-const GAME_PAGE_SIZE: u64 = 12;
+use super::{finish_transaction, invalid_game_id, not_found, validation};
 
 /// Liste paginée des parties, recherche par joueur ou identifiant exact.
 pub async fn list_games(
     _actor: &user::Model,
     search: String,
     page: u64,
-) -> Result<ModerationGamePage, ServerFnError> {
+) -> Result<Page<ModerationGameSummary>, AppError> {
     let db = db::get().await?;
     list_games_with_conn(db, search, page).await
 }
@@ -41,13 +41,13 @@ pub(crate) async fn list_games_with_conn(
     conn: &impl ConnectionTrait,
     search: String,
     page: u64,
-) -> Result<ModerationGamePage, ServerFnError> {
+) -> Result<Page<ModerationGameSummary>, AppError> {
     let search = search.trim();
-    db::validate_search_query(search)?;
-    db::validate_page(page)?;
+    validate_search_query(search)?;
+    validate_page(page)?;
     let pattern = format!("%{}%", db::escape_like(search));
     let game_id_filter = Uuid::parse_str(search).ok();
-    let offset = page.saturating_mul(GAME_PAGE_SIZE) as i64;
+    let offset = page.saturating_mul(MODERATION_GAME_PAGE_SIZE) as i64;
 
     let rows = GameListRow::find_by_statement(Statement::from_sql_and_values(
         DbBackend::Postgres,
@@ -57,7 +57,8 @@ pub(crate) async fn list_games_with_conn(
             g.won_score,
             g.lost_score,
             g.played_at,
-            u.username AS recorded_by
+            u.username AS recorded_by,
+            COUNT(*) OVER () AS total
         FROM games g
         JOIN users u ON u.id = g.recorded_by
         WHERE (
@@ -78,7 +79,7 @@ pub(crate) async fn list_games_with_conn(
             search.to_string().into(),
             pattern.clone().into(),
             game_id_filter.into(),
-            (GAME_PAGE_SIZE as i64).into(),
+            (MODERATION_GAME_PAGE_SIZE as i64).into(),
             offset.into(),
         ],
     ))
@@ -86,49 +87,58 @@ pub(crate) async fn list_games_with_conn(
     .await
     .map_err(db::db_err)?;
 
-    let total_row = conn
-        .query_one_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            r#"
-            SELECT COUNT(*) AS total
-            FROM games g
-            JOIN users u ON u.id = g.recorded_by
-            WHERE (
-                $1 = ''
-                OR u.username ILIKE $2
-                OR g.id = $3
-                OR EXISTS (
-                    SELECT 1
-                    FROM game_players gp
-                    JOIN users pu ON pu.id = gp.user_id
-                    WHERE gp.game_id = g.id AND pu.username ILIKE $2
-                )
-            )
-            "#,
-            [
-                search.to_string().into(),
-                pattern.into(),
-                game_id_filter.into(),
-            ],
-        ))
-        .await
-        .map_err(db::db_err)?;
-    let total = match total_row {
-        Some(row) => row.try_get::<i64>("", "total").map_err(db::db_err)?.max(0) as u64,
-        None => 0,
+    // `COUNT(*) OVER ()` est calculé dans la même requête (même instantané
+    // PostgreSQL) que les lignes de la page : `total` et `items` restent
+    // cohérents. Le COUNT séparé n'est exécuté que pour une page vide (page
+    // hors bornes ou résultat vide) afin de renvoyer le total réel.
+    let total = match rows.first() {
+        Some(row) => row.total.max(0) as u64,
+        None => {
+            let total_row = conn
+                .query_one_raw(Statement::from_sql_and_values(
+                    DbBackend::Postgres,
+                    r#"
+                    SELECT COUNT(*) AS total
+                    FROM games g
+                    JOIN users u ON u.id = g.recorded_by
+                    WHERE (
+                        $1 = ''
+                        OR u.username ILIKE $2
+                        OR g.id = $3
+                        OR EXISTS (
+                            SELECT 1
+                            FROM game_players gp
+                            JOIN users pu ON pu.id = gp.user_id
+                            WHERE gp.game_id = g.id AND pu.username ILIKE $2
+                        )
+                    )
+                    "#,
+                    [
+                        search.to_string().into(),
+                        pattern.into(),
+                        game_id_filter.into(),
+                    ],
+                ))
+                .await
+                .map_err(db::db_err)?;
+            match total_row {
+                Some(row) => row.try_get::<i64>("", "total").map_err(db::db_err)?.max(0) as u64,
+                None => 0,
+            }
+        }
     };
-    let games =
+    let items =
         assemble_game_summaries(conn, rows.into_iter().map(GameSummaryRow::from).collect()).await?;
 
-    Ok(ModerationGamePage { games, total, page })
+    Ok(Page::new(items, page, total))
 }
 
 /// Récupère une partie avec ses participants pour l'éditeur.
 pub async fn get_game(
     _actor: &user::Model,
     game_id: String,
-) -> Result<ModerationGameSummary, ServerFnError> {
-    let game_id = Uuid::parse_str(&game_id).map_err(|_| invalid_id())?;
+) -> Result<ModerationGameSummary, AppError> {
+    let game_id = Uuid::parse_str(&game_id).map_err(|_| invalid_game_id())?;
     let db = db::get().await?;
 
     let row = GameSummaryRow::find_by_statement(Statement::from_sql_and_values(
@@ -158,10 +168,7 @@ pub async fn get_game(
 /// Les effets de l'ancienne partie sont d'abord annulés pour tous les joueurs,
 /// puis la nouvelle version est calculée et appliquée. Le tout dans une seule
 /// transaction avec verrouillage des lignes utilisateurs concernées.
-pub async fn update_game(
-    actor: &user::Model,
-    input: GameEditInput,
-) -> Result<Result<(), String>, ServerFnError> {
+pub async fn update_game(actor: &user::Model, input: GameEditInput) -> Result<(), AppError> {
     let db = db::get().await?;
     update_game_with_db(db, actor, input).await
 }
@@ -171,20 +178,10 @@ pub(crate) async fn update_game_with_db(
     db: &DatabaseConnection,
     actor: &user::Model,
     input: GameEditInput,
-) -> Result<Result<(), String>, ServerFnError> {
+) -> Result<(), AppError> {
     let Ok(game_id) = Uuid::parse_str(&input.game_id) else {
-        return Ok(Err("Identifiant de partie invalide".to_string()));
+        return Err(invalid_game_id());
     };
-
-    if input.won_score <= input.lost_score {
-        return Ok(Err(
-            "Le score de l'équipe gagnante doit être supérieur à celui de l'équipe perdante"
-                .to_string(),
-        ));
-    }
-    if input.won_score < 3 {
-        return Ok(Err("Le score minimum pour gagner est de 3".to_string()));
-    }
 
     let sent_game = GameSendItem {
         left_score: input.won_score,
@@ -192,9 +189,7 @@ pub(crate) async fn update_game_with_db(
         left_team: input.winning_team.clone(),
         right_team: input.losing_team.clone(),
     };
-    if let Err(e) = elo::verify_game(&sent_game) {
-        return Ok(Err(e));
-    }
+    validate_edited_game(&sent_game)?;
 
     let transaction = db.begin().await.map_err(db::db_err)?;
     let outcome = update_game_in_tx(&transaction, actor, game_id, input).await;
@@ -206,14 +201,14 @@ async fn update_game_in_tx(
     actor: &user::Model,
     game_id: Uuid,
     input: GameEditInput,
-) -> Result<Result<(), String>, ServerFnError> {
+) -> Result<(), AppError> {
     let Some(old_game) = game::Entity::find_by_id(game_id)
         .lock_exclusive()
         .one(transaction)
         .await
         .map_err(db::db_err)?
     else {
-        return Ok(Err("Partie introuvable".to_string()));
+        return Err(not_found("Partie introuvable"));
     };
 
     let old_players = game_player::Entity::find()
@@ -222,16 +217,12 @@ async fn update_game_in_tx(
         .await
         .map_err(db::db_err)?;
 
-    let [initial_winning_users, initial_losing_users] = match db::map_usernames_with_conn(
+    let [initial_winning_users, initial_losing_users] = db::map_usernames_with_conn(
         transaction,
         input.winning_team.clone(),
         input.losing_team.clone(),
     )
-    .await?
-    {
-        Ok(teams) => teams,
-        Err(e) => return Ok(Err(e)),
-    };
+    .await?;
 
     let mut affected_ids: Vec<Uuid> = old_players.iter().map(|player| player.user_id).collect();
     for player in initial_winning_users
@@ -246,7 +237,7 @@ async fn update_game_in_tx(
     affected_ids.dedup();
 
     if affected_ids.is_empty() {
-        return Ok(Err("La partie doit contenir au moins un joueur".to_string()));
+        return Err(validation("La partie doit contenir au moins un joueur"));
     }
 
     // Verrouille les lignes utilisateurs en ordre d'identifiant croissant pour
@@ -262,22 +253,19 @@ async fn update_game_in_tx(
         .map_err(db::db_err)?;
 
     if locked_users.len() != affected_ids.len() {
-        return Ok(Err(
-            "Un ou plusieurs joueurs n'existent plus dans la base de données".to_string(),
+        return Err(not_found(
+            "Un ou plusieurs joueurs n'existent plus dans la base de données",
         ));
     }
 
     // Re-résout les pseudonymes sous verrou : un renommage concurrent entre la
     // première résolution et le verrouillage ne doit pas appliquer la partie au
     // mauvais utilisateur.
-    let [winning_users, losing_users] = match db::split_teams(
+    let [winning_users, losing_users] = db::split_teams(
         input.winning_team.clone(),
         input.losing_team.clone(),
         locked_users,
-    ) {
-        Ok(teams) => teams,
-        Err(e) => return Ok(Err(e)),
-    };
+    )?;
 
     // 1. Annuler l'ancienne partie.
     for player in &old_players {
@@ -315,8 +303,8 @@ async fn update_game_in_tx(
 
     if winning_with_elo.len() != winning_users.len() || losing_with_elo.len() != losing_users.len()
     {
-        return Ok(Err(
-            "Un ou plusieurs joueurs n'existent plus dans la base de données".to_string(),
+        return Err(not_found(
+            "Un ou plusieurs joueurs n'existent plus dans la base de données",
         ));
     }
 
@@ -380,14 +368,11 @@ async fn update_game_in_tx(
     )
     .await?;
 
-    Ok(Ok(()))
+    Ok(())
 }
 
 /// Supprime une partie et annule ses effets sur l'Elo et les compteurs.
-pub async fn delete_game(
-    actor: &user::Model,
-    game_id: String,
-) -> Result<Result<(), String>, ServerFnError> {
+pub async fn delete_game(actor: &user::Model, game_id: String) -> Result<(), AppError> {
     let db = db::get().await?;
     delete_game_with_db(db, actor, game_id).await
 }
@@ -397,9 +382,9 @@ pub(crate) async fn delete_game_with_db(
     db: &DatabaseConnection,
     actor: &user::Model,
     game_id: String,
-) -> Result<Result<(), String>, ServerFnError> {
+) -> Result<(), AppError> {
     let Ok(game_id) = Uuid::parse_str(&game_id) else {
-        return Ok(Err("Identifiant de partie invalide".to_string()));
+        return Err(invalid_game_id());
     };
 
     let transaction = db.begin().await.map_err(db::db_err)?;
@@ -411,14 +396,14 @@ async fn delete_game_in_tx(
     transaction: &DatabaseTransaction,
     actor: &user::Model,
     game_id: Uuid,
-) -> Result<Result<(), String>, ServerFnError> {
+) -> Result<(), AppError> {
     let Some(game_record) = game::Entity::find_by_id(game_id)
         .lock_exclusive()
         .one(transaction)
         .await
         .map_err(db::db_err)?
     else {
-        return Ok(Err("Partie introuvable".to_string()));
+        return Err(not_found("Partie introuvable"));
     };
 
     let players = game_player::Entity::find()
@@ -441,8 +426,8 @@ async fn delete_game_in_tx(
         .map_err(db::db_err)?;
 
     if locked_users.len() != user_ids.len() {
-        return Ok(Err(
-            "Un ou plusieurs joueurs n'existent plus dans la base de données".to_string(),
+        return Err(not_found(
+            "Un ou plusieurs joueurs n'existent plus dans la base de données",
         ));
     }
 
@@ -473,7 +458,7 @@ async fn delete_game_in_tx(
     )
     .await?;
 
-    Ok(Ok(()))
+    Ok(())
 }
 
 /// Annule les effets d'une participation : Elo, parties jouées et victoires.
@@ -481,11 +466,11 @@ async fn delete_game_in_tx(
 /// `games_won` est borné par le nouveau `games_played` pour rester valide même
 /// si un administrateur a édité les statistiques à la main entre-temps.
 async fn reverse_game_effect(
-    conn: &impl sea_orm::ConnectionTrait,
+    conn: &impl ConnectionTrait,
     user_id: Uuid,
     elo_change: i64,
     won: bool,
-) -> Result<(), ServerFnError> {
+) -> Result<(), AppError> {
     conn.execute_raw(Statement::from_sql_and_values(
         DbBackend::Postgres,
         r#"
@@ -508,11 +493,11 @@ async fn reverse_game_effect(
 
 /// Applique les effets d'une nouvelle participation.
 async fn apply_game_effect(
-    conn: &impl sea_orm::ConnectionTrait,
+    conn: &impl ConnectionTrait,
     user_id: Uuid,
     elo_change: i64,
     won: bool,
-) -> Result<(), ServerFnError> {
+) -> Result<(), AppError> {
     conn.execute_raw(Statement::from_sql_and_values(
         DbBackend::Postgres,
         r#"
@@ -535,7 +520,7 @@ pub(super) async fn games_for_user(
     conn: &impl ConnectionTrait,
     user_id: Uuid,
     limit: u64,
-) -> Result<Vec<ModerationGameSummary>, ServerFnError> {
+) -> Result<Vec<ModerationGameSummary>, AppError> {
     let rows = GameSummaryRow::find_by_statement(Statement::from_sql_and_values(
         DbBackend::Postgres,
         r#"
@@ -560,33 +545,38 @@ pub(super) async fn games_for_user(
 async fn assemble_game_summaries(
     conn: &impl ConnectionTrait,
     rows: Vec<GameSummaryRow>,
-) -> Result<Vec<ModerationGameSummary>, ServerFnError> {
+) -> Result<Vec<ModerationGameSummary>, AppError> {
     if rows.is_empty() {
         return Ok(Vec::new());
     }
 
     let game_ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
     let participants = game_player::Entity::find()
-        .find_also_related(user::Entity)
+        .select_only()
+        .column(game_player::Column::GameId)
+        .column(game_player::Column::EloChange)
+        .column(game_player::Column::Won)
+        .column_as(user::Column::Id, "user_id")
+        .column_as(user::Column::Username, "username")
+        .column_as(user::Column::Elo, "elo")
+        .join(JoinType::InnerJoin, game_player::Relation::User.def())
         .filter(game_player::Column::GameId.is_in(game_ids))
+        .into_tuple::<(Uuid, i64, bool, Uuid, String, i64)>()
         .all(conn)
         .await
         .map_err(db::db_err)?;
 
     let mut players_by_game: HashMap<Uuid, Vec<ModerationGamePlayer>> = HashMap::new();
-    for (participation, user) in participants {
-        let Some(user) = user else {
-            continue;
-        };
+    for (game_id, elo_change, won, user_id, username, elo) in participants {
         players_by_game
-            .entry(participation.game_id)
+            .entry(game_id)
             .or_default()
             .push(ModerationGamePlayer {
-                user_id: user.id.to_string(),
-                username: user.username,
-                elo: user.elo,
-                elo_change: participation.elo_change,
-                won: participation.won,
+                user_id: user_id.to_string(),
+                username,
+                elo,
+                elo_change,
+                won,
             });
     }
 
@@ -623,6 +613,7 @@ struct GameListRow {
     lost_score: i64,
     played_at: i64,
     recorded_by: String,
+    total: i64,
 }
 
 impl From<GameListRow> for GameSummaryRow {

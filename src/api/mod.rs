@@ -10,6 +10,9 @@ pub mod error;
 /// Interface de modération
 pub mod moderation;
 
+/// Contrat de pagination partagé
+pub mod pagination;
+
 /// Types métier partagés
 pub mod types;
 

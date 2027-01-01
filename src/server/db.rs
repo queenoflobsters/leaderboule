@@ -1,15 +1,15 @@
 use std::{fmt, ops::Deref, time::Duration};
 
-use dioxus::{logger::tracing::warn, server::ServerFnError};
+use dioxus::logger::tracing::warn;
 use sea_orm::{
     ColumnTrait, ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbErr, EntityTrait,
-    QueryFilter, QuerySelect, RuntimeErr, SqlErr,
+    QueryFilter, RuntimeErr, SqlErr,
 };
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 use crate::{
-    api::{db::current_user::UserProfile, validation::normalize_email},
+    api::{db::current_user::UserProfile, error::AppError, validation::normalize_email},
     server::{config, entities::user, migrations},
 };
 
@@ -40,36 +40,8 @@ impl std::error::Error for InitError {}
 /// Référence à la base de données.
 pub static DB: OnceCell<DatabaseConnection> = OnceCell::const_new();
 
-const MAX_SEARCH_QUERY_CHARS: usize = 100;
-const MAX_PAGE: u64 = 10_000;
 /// Intervalle fixe entre deux purges des sessions expirées.
 const SESSION_CLEANUP_INTERVAL: Duration = Duration::from_secs(60 * 60);
-
-fn invalid_input(message: &str) -> ServerFnError {
-    ServerFnError::ServerError {
-        message: message.to_string(),
-        code: 400,
-        details: None,
-    }
-}
-
-/// Refuse une recherche trop longue pour éviter les requêtes démesurées.
-pub(crate) fn validate_search_query(search_query: &str) -> Result<(), ServerFnError> {
-    if search_query.chars().count() > MAX_SEARCH_QUERY_CHARS {
-        return Err(invalid_input(&format!(
-            "Recherche trop longue ({MAX_SEARCH_QUERY_CHARS} caractères maximum)"
-        )));
-    }
-    Ok(())
-}
-
-/// Borne le numéro de page pour éviter les offsets négatifs ou démesurés.
-pub(crate) fn validate_page(page: u64) -> Result<(), ServerFnError> {
-    if page > MAX_PAGE {
-        return Err(invalid_input("Page invalide"));
-    }
-    Ok(())
-}
 
 /// Options du pool applicatif PostgreSQL construites depuis la configuration validée.
 pub(crate) fn pool_connect_options(
@@ -141,7 +113,7 @@ enum SessionCleanupOutcome {
 /// Exécute un tick de nettoyage des sessions expirées avec la connexion
 /// fournie (ou son absence), sans jamais paniquer.
 async fn run_session_cleanup_tick(
-    connection: Result<&DatabaseConnection, ServerFnError>,
+    connection: Result<&DatabaseConnection, AppError>,
 ) -> SessionCleanupOutcome {
     match connection {
         Ok(db) => match crate::server::auth::session::delete_expired_with_conn(db).await {
@@ -158,7 +130,7 @@ async fn run_session_cleanup_tick(
         Err(error) => {
             warn!(
                 operation = "session_cleanup",
-                cause = %error,
+                cause = %crate::server::error::describe_app_error(&error),
                 "Base indisponible pour le nettoyage des sessions expirées"
             );
             SessionCleanupOutcome::Unavailable
@@ -186,22 +158,22 @@ fn spawn_session_cleanup() {
 /// Retourne la connexion globale, déjà initialisée au démarrage.
 ///
 /// Ne déclenche jamais d'initialisation paresseuse.
-pub async fn get() -> Result<&'static DatabaseConnection, ServerFnError> {
-    DB.get().ok_or_else(|| ServerFnError::ServerError {
-        message: "Base de données non initialisée".to_string(),
-        code: 500,
-        details: None,
+pub async fn get() -> Result<&'static DatabaseConnection, AppError> {
+    DB.get().ok_or_else(|| {
+        dioxus::logger::tracing::error!(
+            operation = "db::get",
+            cause = "base de données non initialisée",
+            "Erreur PostgreSQL"
+        );
+        AppError::Internal
     })
 }
 
-/// Convertit une erreur SeaORM en erreur de server function.
-///
-/// Journalise le contexte structuré (SQLSTATE/contrainte) sans SQL brut ni PII ;
-/// le texte brut reste dans `ServerFnError` pour les appelants non migrés
-/// jusqu'à la Phase 4.
-pub fn db_err(error: DbErr) -> ServerFnError {
+/// Convertit une erreur SeaORM en `AppError::Internal` après journalisation
+/// structurée (SQLSTATE/contrainte, sans SQL brut ni PII).
+pub fn db_err(error: DbErr) -> AppError {
     crate::server::error::log_db_error("database", &error);
-    ServerFnError::new(error.to_string())
+    AppError::Internal
 }
 
 /// Détecte une violation d'unicité PostgreSQL typée sur la contrainte nommée,
@@ -223,9 +195,17 @@ pub(crate) fn is_unique_constraint_violation(error: &DbErr, constraint: &str) ->
 }
 
 /// Récupère un utilisateur par son identifiant.
-pub async fn get_user(user_id: Uuid) -> Result<Option<user::Model>, ServerFnError> {
+pub async fn get_user(user_id: Uuid) -> Result<Option<user::Model>, AppError> {
+    get_user_with_conn(get().await?, user_id).await
+}
+
+/// Variante explicite de `get_user` pour les connexions/transactions.
+pub(crate) async fn get_user_with_conn(
+    conn: &impl ConnectionTrait,
+    user_id: Uuid,
+) -> Result<Option<user::Model>, AppError> {
     user::Entity::find_by_id(user_id)
-        .one(get().await?)
+        .one(conn)
         .await
         .map_err(db_err)
 }
@@ -235,7 +215,7 @@ pub async fn get_user(user_id: Uuid) -> Result<Option<user::Model>, ServerFnErro
 /// Façade historique conservée ; les appelants avec connexion explicite
 /// utilisent `get_user_by_email_with_conn`.
 #[allow(dead_code)]
-pub async fn get_user_by_email(email: &str) -> Result<Option<user::Model>, ServerFnError> {
+pub async fn get_user_by_email(email: &str) -> Result<Option<user::Model>, AppError> {
     get_user_by_email_with_conn(get().await?, email).await
 }
 
@@ -243,7 +223,7 @@ pub async fn get_user_by_email(email: &str) -> Result<Option<user::Model>, Serve
 pub(crate) async fn get_user_by_email_with_conn(
     conn: &impl ConnectionTrait,
     email: &str,
-) -> Result<Option<user::Model>, ServerFnError> {
+) -> Result<Option<user::Model>, AppError> {
     let email = normalize_email(email);
     user::Entity::find()
         .filter(user::Column::Email.eq(email.as_str()))
@@ -252,23 +232,8 @@ pub(crate) async fn get_user_by_email_with_conn(
         .map_err(db_err)
 }
 
-/// Récupère le nom d'utilisateur d'un utilisateur.
-pub async fn get_username(user_id: Uuid) -> Result<Option<String>, ServerFnError> {
-    user::Entity::find_by_id(user_id)
-        .select_only()
-        .column(user::Column::Username)
-        .into_tuple::<String>()
-        .one(get().await?)
-        .await
-        .map_err(db_err)
-}
-
-/// Récupère le profil complet d'un utilisateur pour la page Mon Compte.
-pub async fn get_profile(user_id: Uuid) -> Result<UserProfile, ServerFnError> {
-    let user = get_user(user_id)
-        .await?
-        .ok_or_else(|| ServerFnError::new("Utilisateur introuvable"))?;
-
+/// Construit le profil complet d'un utilisateur déjà chargé pour la page Mon Compte.
+pub async fn profile_for_user(user: user::Model) -> Result<UserProfile, AppError> {
     let games_lost = user.games_lost();
     let win_ratio = user.win_ratio();
     let rank = get_elo_rank(user.elo as u64).await?;
@@ -285,6 +250,16 @@ pub async fn get_profile(user_id: Uuid) -> Result<UserProfile, ServerFnError> {
         win_ratio,
         rank: Some(rank),
     })
+}
+
+/// Récupère le profil complet d'un utilisateur pour la page Mon Compte.
+#[allow(dead_code)]
+pub async fn get_profile(user_id: Uuid) -> Result<UserProfile, AppError> {
+    let user = get_user(user_id).await?.ok_or_else(|| AppError::NotFound {
+        message: "Utilisateur introuvable".to_string(),
+    })?;
+
+    profile_for_user(user).await
 }
 
 /// Échappe les caractères spéciaux d'un motif `LIKE`/`ILIKE`.
@@ -307,6 +282,7 @@ mod tests {
     use crate::{
         api::{
             db::global::GameSendItem,
+            error::AppError,
             types::{UserRole, UserStatus},
         },
         server::{
@@ -316,9 +292,7 @@ mod tests {
         },
     };
 
-    use super::{
-        config::PoolConfig, escape_like, pool_connect_options, validate_page, validate_search_query,
-    };
+    use super::{config::PoolConfig, escape_like, pool_connect_options};
 
     async fn seed_user(database: &TestDatabase, username: &str, elo: i64) -> Uuid {
         let user_id = Uuid::now_v7();
@@ -444,23 +418,6 @@ mod tests {
         assert_eq!(escape_like("\\%_"), "\\\\\\%\\_");
     }
 
-    #[test]
-    fn search_query_length_is_bounded() {
-        assert!(validate_search_query("").is_ok());
-        assert!(validate_search_query(&"a".repeat(100)).is_ok());
-        assert!(validate_search_query(&"é".repeat(100)).is_ok());
-        assert!(validate_search_query(&"a".repeat(101)).is_err());
-        assert!(validate_search_query(&"é".repeat(101)).is_err());
-    }
-
-    #[test]
-    fn page_number_is_bounded() {
-        assert!(validate_page(0).is_ok());
-        assert!(validate_page(10_000).is_ok());
-        assert!(validate_page(10_001).is_err());
-        assert!(validate_page(u64::MAX).is_err());
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn register_game_enforces_cooldown_under_concurrency() {
         let Some(database) = TestDatabase::create_migrated().await else {
@@ -512,14 +469,14 @@ mod tests {
             .rollback()
             .await
             .expect("libération du verrou témoin");
-        let first = first.await.expect("tâche 1").expect("appel 1");
-        let second = second.await.expect("tâche 2").expect("appel 2");
+        let first = first.await.expect("tâche 1");
+        let second = second.await.expect("tâche 2");
         let outcomes = [first, second];
         assert_eq!(outcomes.iter().filter(|result| result.is_ok()).count(), 1);
         assert_eq!(
             outcomes
                 .iter()
-                .filter(|result| matches!(result, Err(message) if message.contains("Tu pourras entrer une nouvelle partie")))
+                .filter(|result| matches!(result, Err(AppError::Conflict { message }) if message.contains("Tu pourras entrer une nouvelle partie")))
                 .count(),
             1
         );
@@ -603,13 +560,12 @@ mod tests {
             .rollback()
             .await
             .expect("libération du verrou témoin");
-        let result = result
-            .expect("le refus doit précéder le verrouillage des joueurs")
-            .expect("appel register_game impossible");
-        assert_eq!(
+        let result = result.expect("le refus doit précéder le verrouillage des joueurs");
+        assert!(matches!(
             result,
-            Err("L'utilisateur entrant la partie doit jouer".to_string())
-        );
+            Err(AppError::Validation { message, .. })
+                if message == "L'utilisateur entrant la partie doit jouer"
+        ));
 
         assert_eq!(
             game::Entity::find()
@@ -640,13 +596,7 @@ mod tests {
         let outcome = super::run_session_cleanup_tick(Ok(&database.connection)).await;
         assert_eq!(outcome, super::SessionCleanupOutcome::Deleted(1));
 
-        let unavailable =
-            super::run_session_cleanup_tick(Err(dioxus::server::ServerFnError::ServerError {
-                message: "Base de données non initialisée".to_string(),
-                code: 500,
-                details: None,
-            }))
-            .await;
+        let unavailable = super::run_session_cleanup_tick(Err(AppError::Internal)).await;
         assert_eq!(unavailable, super::SessionCleanupOutcome::Unavailable);
 
         database.cleanup().await;
@@ -705,8 +655,8 @@ mod tests {
             .rollback()
             .await
             .expect("libération du verrou témoin");
-        let first = first.await.expect("tâche 1").expect("appel 1");
-        let second = second.await.expect("tâche 2").expect("appel 2");
+        let first = first.await.expect("tâche 1");
+        let second = second.await.expect("tâche 2");
         assert_eq!(first, Ok(()));
         assert_eq!(second, Ok(()));
 
@@ -784,9 +734,26 @@ mod tests {
         let history = super::get_game_history_with_conn(&database.connection, user_id, 0)
             .await
             .expect("historique impossible");
-        assert_eq!(history.len(), 2);
-        assert_eq!(history[0].lost_score, 2);
-        assert_eq!(history[1].lost_score, 8);
+        assert_eq!(history.page, 0);
+        assert_eq!(history.total, 2);
+        assert_eq!(history.items.len(), 2);
+        assert_eq!(history.items[0].lost_score, 2);
+        assert_eq!(history.items[1].lost_score, 8);
+
+        let out_of_range = super::get_game_history_with_conn(&database.connection, user_id, 99)
+            .await
+            .expect("historique hors bornes impossible");
+        assert!(out_of_range.items.is_empty());
+        assert_eq!(out_of_range.total, 2);
+        assert_eq!(out_of_range.page, 99);
+
+        let empty_user_id = seed_user(&database, "history-empty", 400).await;
+        let empty_history =
+            super::get_game_history_with_conn(&database.connection, empty_user_id, 0)
+                .await
+                .expect("historique vide impossible");
+        assert!(empty_history.items.is_empty());
+        assert_eq!(empty_history.total, 0);
 
         database.cleanup().await;
     }

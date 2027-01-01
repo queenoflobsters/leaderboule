@@ -7,21 +7,17 @@
 //! `ADMIN_EMAILS` reçoivent le rôle admin effectif et ne peuvent pas être
 //! rétrogradés ni sanctionnés tant qu'ils y figurent.
 
-use dioxus::server::ServerFnError;
-use sea_orm::{ActiveModelTrait, ConnectionTrait, Set};
+use sea_orm::{sea_query::Expr, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter};
 use uuid::Uuid;
 
 use crate::{
-    api::{types::UserStatus, utils::format_date_and_hour},
+    api::{error::AppError, types::UserStatus, utils::format_date_and_hour},
     server::{auth::session, config, db, entities::user, utils},
 };
 
-/// Erreur HTTP 403 utilisée par toutes les server functions de modération.
-pub fn forbidden(message: impl ToString) -> ServerFnError {
-    ServerFnError::ServerError {
-        message: message.to_string(),
-        code: 403,
-        details: None,
+fn forbidden(message: impl Into<String>) -> AppError {
+    AppError::Forbidden {
+        message: message.into(),
     }
 }
 
@@ -97,9 +93,8 @@ pub fn sanction_message(user: &user::Model) -> String {
 /// Réactive automatiquement une suspension arrivée à échéance.
 ///
 /// Retourne `None` si le compte est banni ou encore suspendu.
-pub async fn refresh_sanction_state(
-    user: user::Model,
-) -> Result<Option<user::Model>, ServerFnError> {
+#[allow(dead_code)] // façade historique conservée ; les appelants utilisent la variante explicite
+pub async fn refresh_sanction_state(user: user::Model) -> Result<Option<user::Model>, AppError> {
     let db = db::get().await?;
     refresh_sanction_state_with_conn(db, user).await
 }
@@ -108,27 +103,40 @@ pub async fn refresh_sanction_state(
 pub async fn refresh_sanction_state_with_conn(
     conn: &impl ConnectionTrait,
     user: user::Model,
-) -> Result<Option<user::Model>, ServerFnError> {
+) -> Result<Option<user::Model>, AppError> {
     match user.status {
         UserStatus::Active => Ok(Some(user)),
         UserStatus::Suspended => {
             let now = utils::current_time_secs() as i64;
             let expired = user.suspended_until.is_some_and(|until| until <= now);
-            if expired {
-                let updated = user::ActiveModel {
-                    id: Set(user.id),
-                    status: Set(UserStatus::Active),
-                    suspended_until: Set(None),
-                    status_reason: Set(None),
-                    ..Default::default()
-                }
-                .update(conn)
+            if !expired {
+                return Ok(None);
+            }
+
+            // Réactivation conditionnelle : ne jamais écraser un bannissement
+            // ou une nouvelle suspension posée concurremment.
+            user::Entity::update_many()
+                .col_expr(user::Column::Status, Expr::value(UserStatus::Active))
+                .col_expr(
+                    user::Column::SuspendedUntil,
+                    Expr::value(Option::<i64>::None),
+                )
+                .col_expr(
+                    user::Column::StatusReason,
+                    Expr::value(Option::<String>::None),
+                )
+                .filter(user::Column::Id.eq(user.id))
+                .filter(user::Column::Status.eq(UserStatus::Suspended))
+                .filter(user::Column::SuspendedUntil.lte(now))
+                .exec(conn)
                 .await
                 .map_err(db::db_err)?;
-                Ok(Some(updated))
-            } else {
-                Ok(None)
-            }
+
+            let refreshed = user::Entity::find_by_id(user.id)
+                .one(conn)
+                .await
+                .map_err(db::db_err)?;
+            Ok(refreshed.filter(|current| current.status == UserStatus::Active))
         }
         UserStatus::Banned => Ok(None),
     }
@@ -141,62 +149,75 @@ pub async fn refresh_sanction_state_with_conn(
 pub(crate) async fn prepare_login_user_with_conn(
     conn: &impl ConnectionTrait,
     user: user::Model,
-) -> Result<Result<user::Model, String>, ServerFnError> {
+) -> Result<user::Model, AppError> {
     let original = user.clone();
     let Some(user) = refresh_sanction_state_with_conn(conn, user).await? else {
-        return Ok(Err(sanction_message(&original)));
+        return Err(forbidden(sanction_message(&original)));
     };
-
-    Ok(Ok(user))
-}
-
-/// Vérifie qu'un compte peut se connecter.
-pub async fn prepare_login(user_id: Uuid) -> Result<Result<(), String>, ServerFnError> {
-    let db = db::get().await?;
-    let Some(user) = db::get_user(user_id).await? else {
-        return Ok(Err("Compte introuvable".to_string()));
-    };
-
-    let result = prepare_login_user_with_conn(db, user).await?;
-    Ok(result.map(|_| ()))
-}
-
-/// Récupère l'utilisateur courant et exige le rôle admin.
-///
-/// Toute server function de modération commence par cet appel. En cas
-/// d'absence de session, de compte sanctionné ou de rôle insuffisant, une
-/// erreur 403 est renvoyée au client.
-pub async fn require_admin() -> Result<user::Model, ServerFnError> {
-    let Some(session_record) = session::get_from_extension() else {
-        return Err(forbidden("Authentification requise"));
-    };
-
-    let Some(user) = db::get_user(session_record.user_id).await? else {
-        return Err(forbidden("Compte introuvable"));
-    };
-
-    let Some(user) = refresh_sanction_state(user).await? else {
-        return Err(forbidden("Compte suspendu ou banni"));
-    };
-
-    if !is_admin(&user) {
-        return Err(forbidden("Accès réservé aux administrateurs"));
-    }
 
     Ok(user)
 }
 
-/// Version booléenne utilisée par le middleware HTTP.
-pub async fn is_admin_user_id(user_id: Uuid) -> Result<bool, ServerFnError> {
+/// Vérifie qu'un compte peut se connecter.
+pub async fn prepare_login(user_id: Uuid) -> Result<(), AppError> {
+    let db = db::get().await?;
     let Some(user) = db::get_user(user_id).await? else {
-        return Ok(false);
+        return Err(forbidden("Compte introuvable"));
     };
 
-    if !is_active(&user) {
-        return Ok(false);
-    }
+    prepare_login_user_with_conn(db, user).await?;
+    Ok(())
+}
 
-    Ok(is_admin(&user))
+/// Autorise un utilisateur déjà chargé à accéder à la modération.
+pub(crate) fn authorize_admin_with(
+    user: Option<&user::Model>,
+    admin_emails: Option<&config::AdminEmailsConfig>,
+) -> Result<(), AppError> {
+    let Some(user) = user else {
+        return Err(AppError::Unauthenticated);
+    };
+    if !is_active(user) {
+        return Err(forbidden("Compte suspendu ou banni"));
+    }
+    if !effective_admin_with(user, admin_emails).0 {
+        return Err(forbidden("Accès réservé aux administrateurs"));
+    }
+    Ok(())
+}
+
+/// Récupère l'utilisateur courant et exige le rôle admin.
+///
+/// Toute server function de modération commence par cet appel. Le middleware
+/// HTTP a déjà chargé et mis en cache l'utilisateur validé dans les extensions
+/// de la requête ; en son absence (appel direct), l'utilisateur est rechargé
+/// depuis la base. Le contrôle `is_admin` est toujours refait ici
+/// (défense en profondeur).
+pub async fn require_admin() -> Result<user::Model, AppError> {
+    let session_record = session::require_from_extension()?;
+
+    let cached_user =
+        session::get_user_from_extension().filter(|user| user.id == session_record.user_id);
+
+    let user = match cached_user {
+        Some(user) => user,
+        None => {
+            let db = db::get().await?;
+            let Some(user) = db::get_user_with_conn(db, session_record.user_id).await? else {
+                return Err(forbidden("Compte introuvable"));
+            };
+            let original = user.clone();
+            let user = match refresh_sanction_state_with_conn(db, user).await? {
+                Some(user) => user,
+                None => return Err(forbidden(sanction_message(&original))),
+            };
+            session::ensure_session_credentials_valid_with_conn(db, user.id).await?;
+            user
+        }
+    };
+
+    authorize_admin_with(Some(&user), config::admin_emails())?;
+    Ok(user)
 }
 
 #[cfg(test)]
@@ -205,11 +226,17 @@ mod tests {
     use uuid::Uuid;
 
     use crate::{
-        api::types::{UserRole, UserStatus},
+        api::{
+            error::AppError,
+            types::{UserRole, UserStatus},
+        },
         server::{config::AdminEmailsConfig, entities::user, test_support::TestDatabase},
     };
 
-    use super::{is_admin_with_env_admins, is_env_admin_with, prepare_login_user_with_conn};
+    use super::{
+        authorize_admin_with, is_admin_with_env_admins, is_env_admin_with,
+        prepare_login_user_with_conn,
+    };
 
     fn user_model(role: UserRole, email: &str) -> user::Model {
         user::Model {
@@ -266,6 +293,50 @@ mod tests {
         assert!(!is_env_admin_with(Some(&removed), &persisted.email));
     }
 
+    #[test]
+    fn admin_authorization_maps_unauthenticated_and_forbidden_classes() {
+        let listed = admin_emails("env-admin@example.com");
+        let regular = user_model(UserRole::User, "user@example.com");
+        let env_admin = user_model(UserRole::User, "env-admin@example.com");
+        let persisted_admin = user_model(UserRole::Admin, "admin@example.com");
+        let suspended_admin = {
+            let mut model = persisted_admin.clone();
+            model.status = UserStatus::Suspended;
+            model.suspended_until = Some(4_000_000_000);
+            model
+        };
+
+        assert_eq!(
+            authorize_admin_with(None, Some(&listed)),
+            Err(AppError::Unauthenticated)
+        );
+        assert!(matches!(
+            authorize_admin_with(Some(&regular), Some(&listed)),
+            Err(AppError::Forbidden { message }) if message == "Accès réservé aux administrateurs"
+        ));
+        assert!(matches!(
+            authorize_admin_with(Some(&suspended_admin), Some(&listed)),
+            Err(AppError::Forbidden { message }) if message == "Compte suspendu ou banni"
+        ));
+        assert_eq!(
+            authorize_admin_with(Some(&env_admin), Some(&listed)),
+            Ok(())
+        );
+        assert_eq!(
+            authorize_admin_with(Some(&persisted_admin), Some(&listed)),
+            Ok(())
+        );
+    }
+
+    #[tokio::test]
+    async fn require_admin_without_request_is_unauthenticated() {
+        assert_eq!(
+            super::require_admin().await,
+            Err(AppError::Unauthenticated),
+            "sans session dans la requête, la modération doit refuser en Unauthenticated"
+        );
+    }
+
     #[tokio::test]
     async fn login_check_does_not_persist_env_admin_role_or_reactivate_suspended_user() {
         let Some(database) = TestDatabase::create_migrated().await else {
@@ -303,8 +374,7 @@ mod tests {
 
         let outcome = prepare_login_user_with_conn(&database.connection, user)
             .await
-            .expect("contrôle de connexion impossible")
-            .expect("connexion autorisée");
+            .expect("contrôle de connexion impossible");
         assert_eq!(outcome.role, UserRole::User);
 
         let stored = user::Entity::find_by_id(user_id)
@@ -330,10 +400,11 @@ mod tests {
             .expect("lecture utilisateur impossible")
             .expect("utilisateur introuvable");
 
-        let outcome = prepare_login_user_with_conn(&database.connection, suspended)
-            .await
-            .expect("contrôle de connexion impossible");
-        assert!(matches!(outcome, Err(message) if message.contains("suspendu")));
+        let outcome = prepare_login_user_with_conn(&database.connection, suspended).await;
+        assert!(matches!(
+            outcome,
+            Err(AppError::Forbidden { message }) if message.contains("suspendu")
+        ));
 
         let stored = user::Entity::find_by_id(user_id)
             .one(&database.connection)
