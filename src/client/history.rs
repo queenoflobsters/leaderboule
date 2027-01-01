@@ -1,14 +1,11 @@
 use dioxus::prelude::*;
 
 use crate::{
-    api::{
-        db::current_user::{self, GameSearchItem},
-        utils,
-    },
+    api::db::current_user,
     client::{
         components::{
             feedback::{Feedback, FeedbackMessage},
-            icons::{IconArrowDown, IconArrowUp},
+            game_card::{GameCard, GameCardPlayer, GameCardVariant},
             page_switcher::PageSwitcher,
         },
         route::Route,
@@ -59,7 +56,28 @@ fn GameList(current_page: ReadSignal<u64>) -> Element {
         },
         Some(Ok(page)) => rsx! {
             for game in &page.items {{
-                rsx! { GameCard { key: "{game.played_at}", game: game.clone() }}
+                let winning_players = game
+                    .won_players
+                    .iter()
+                    .map(|player| GameCardPlayer::new(player.username.clone(), player.elo_change))
+                    .collect::<Vec<_>>();
+                let losing_players = game
+                    .lost_players
+                    .iter()
+                    .map(|player| GameCardPlayer::new(player.username.clone(), player.elo_change))
+                    .collect::<Vec<_>>();
+                rsx! {
+                    GameCard {
+                        key: "{game.played_at}",
+                        won_score: game.won_score,
+                        lost_score: game.lost_score,
+                        played_at: game.played_at,
+                        winning_players,
+                        losing_players,
+                        own_elo_change: Some(game.elo_change),
+                        variant: GameCardVariant::History,
+                    }
+                }
             }}
         },
         Some(Err(error)) => rsx! {
@@ -68,62 +86,5 @@ fn GameList(current_page: ReadSignal<u64>) -> Element {
         None => rsx! {
             Feedback { message: Some(FeedbackMessage::loading("Patience...")) }
         },
-    }
-}
-
-#[component]
-fn GameCard(game: GameSearchItem) -> Element {
-    let played_at_str = utils::format_date_and_hour(game.played_at);
-    let self_elo_change_class = if game.elo_change > 0 {
-        "elo gain cool-glow"
-    } else {
-        "elo loss cool-glow"
-    };
-    rsx! {
-        div { class: "game-card",
-            div { class: "game-card-banner",
-                div { class: "game-card-elo-change {self_elo_change_class}",
-                    if game.elo_change > 0 {
-                        IconArrowUp {}
-                    } else {
-                        IconArrowDown {}
-                    }
-                    "{game.elo_change}"
-                }
-                div { class: "game-card-score",
-                    "{game.won_score}  -  {game.lost_score}"
-                }
-                div { class: "game-card-time",
-                    "{played_at_str}"
-                }
-            }
-            div { class: "game-card-players-list",
-                for p in &game.won_players {
-                    {rsx! {
-                        // div { class: "players-entry won",
-                        div { class: "players-entry",
-                            div { "{p.username}" }
-                            div { class: "players-elo-change elo gain cool-glow",
-                                IconArrowUp {}
-                                "{p.elo_change}"
-                            }
-                        }
-                    }}
-                }
-                hr { class: "players-list-separator" }
-                for p in &game.lost_players {
-                    {rsx! {
-                        // div { class: "players-entry lost",
-                        div { class: "players-entry",
-                            div {  "{p.username}" }
-                            div { class: "players-elo-change elo loss cool-glow",
-                                IconArrowDown {}
-                                "{p.elo_change}"
-                            }
-                        }
-                    }}
-                }
-            }
-        }
     }
 }

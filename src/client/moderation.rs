@@ -4,7 +4,7 @@
 //! serveur par `access::require_admin`. Le middleware HTTP ajoute une
 //! troisième barrière pour les appels directs aux server functions.
 
-use dioxus::{core::Task, prelude::*, router::Navigator};
+use dioxus::{prelude::*, router::Navigator};
 
 use crate::{
     api::{
@@ -24,12 +24,17 @@ use crate::{
             confirm_action::ConfirmAction,
             feedback::{Feedback, FeedbackMessage},
             filter_button::FilterButton,
-            icons::{IconReload, IconShield},
+            game_card::{GameCard, GameCardPlayer, GameCardVariant},
+            icons::IconShield,
+            page_header::PageHeader,
             page_switcher::PageSwitcher,
+            refresh_button::RefreshButton,
+            search_input::SearchInput,
             stat_tile::{StatTile, StatVariant},
             team_entry::TeamEntry,
             user_badges::{EnvAdminBadge, RoleBadge, StatusBadge},
         },
+        hooks::use_debounced_search,
         page_not_found::PageNotFound,
         route::Route,
     },
@@ -88,60 +93,36 @@ fn ModerationDashboard() -> Element {
     // La valeur affichée dans l'input est immédiate ; la requête serveur,
     // elle, est déclenchée après le debounce. Cela évite de faire suspendre
     // tout le tableau de bord (et donc de perdre le champ de recherche).
-    let mut search_input = use_signal(String::new);
-    let mut search_query = use_signal(String::new);
-    let mut debounce_task = use_signal(|| None::<Task>);
     let mut status_filter = use_signal(|| Option::<UserStatus>::None);
     let mut current_page = use_signal(|| 0u64);
     let mut refresh = use_signal(|| 0u64);
-
-    let on_search = move |evt: Event<FormData>| {
-        let value = evt.value();
-        search_input.set(value.clone());
-        if let Some(task) = debounce_task.take() {
-            task.cancel();
-        }
-        let task = spawn(async move {
-            #[cfg(target_arch = "wasm32")]
-            gloo_timers::future::TimeoutFuture::new(300).await;
-            current_page.set(0);
-            search_query.set(value);
-        });
-        debounce_task.set(Some(task));
-    };
+    let on_search_change = use_callback(move |_: String| current_page.set(0));
+    let mut search = use_debounced_search(on_search_change);
+    let search_query = search.query();
 
     rsx! {
         div { class: "moderation-container route-container",
-            header { class: "moderation-header",
-                div {
-                    h1 { class: "moderation-title",
-                        IconShield { class: "icon moderation-title-icon".to_string() }
-                        "Modération"
-                    }
-                    p { class: "moderation-subtitle",
-                        "Inspectez les comptes, corrigez les statistiques et gérez les parties."
-                    }
-                }
-                div { class: "moderation-header-actions",
+            PageHeader {
+                title: "Modération".to_string(),
+                subtitle: Some(
+                    "Inspectez les comptes, corrigez les statistiques et gérez les parties."
+                        .to_string(),
+                ),
+                icon: Some(rsx! { IconShield {} }),
+                actions: Some(rsx! {
                     Link { class: "important-button", to: Route::ModerationGames {}, "Voir les parties" }
-                    button {
-                        class: "moderation-icon-button",
-                        r#type: "button",
-                        aria_label: "Rafraîchir",
-                        onclick: move |_| refresh += 1,
-                        IconReload {}
-                    }
-                }
+                    RefreshButton { onclick: move |_| refresh += 1 }
+                }),
             }
 
             div { class: "moderation-toolbar",
-                input {
-                    class: "search-input moderation-search",
-                    r#type: "search",
-                    placeholder: "Rechercher par nom ou email...",
-                    aria_label: "Rechercher un utilisateur",
-                    value: "{search_input}",
-                    oninput: on_search,
+                SearchInput {
+                    class: "moderation-search".to_string(),
+                    value: search.value(),
+                    placeholder: "Rechercher par nom ou email...".to_string(),
+                    aria_label: "Rechercher un utilisateur".to_string(),
+                    on_input: move |value| search.set_input(value),
+                    on_clear: move |_| search.clear(),
                 }
                 div { class: "moderation-filters",
                     FilterButton {
@@ -1298,10 +1279,23 @@ fn GameAdminCard(game: ModerationGameSummary, refresh: Signal<u64>) -> Element {
     let mut loading = use_signal(|| false);
     let mut feedback = use_signal(|| Option::<FeedbackMessage>::None);
     let game_id = game.id.clone();
-    let winners: Vec<&ModerationGamePlayer> =
-        game.players.iter().filter(|player| player.won).collect();
-    let losers: Vec<&ModerationGamePlayer> =
-        game.players.iter().filter(|player| !player.won).collect();
+    let winning_players = game
+        .players
+        .iter()
+        .filter(|player| player.won)
+        .map(|player| GameCardPlayer::new(player.username.clone(), player.elo_change))
+        .collect::<Vec<_>>();
+    let losing_players = game
+        .players
+        .iter()
+        .filter(|player| !player.won)
+        .map(|player| GameCardPlayer::new(player.username.clone(), player.elo_change))
+        .collect::<Vec<_>>();
+    let recorded_by = game.recorded_by.clone();
+    let header_id = short_id(&game.id);
+    let edit_route = Route::ModerationGame {
+        game_id: game.id.clone(),
+    };
 
     let delete = move |_| {
         let game_id = game_id.clone();
@@ -1324,58 +1318,40 @@ fn GameAdminCard(game: ModerationGameSummary, refresh: Signal<u64>) -> Element {
         });
     };
 
+    let actions = rsx! {
+        Link {
+            class: "important-button",
+            to: edit_route,
+            "Modifier"
+        }
+        ConfirmAction {
+            armed: confirm_delete,
+            label: "Supprimer".to_string(),
+            confirm_label: "Confirmer".to_string(),
+            class: "important-button warning-button".to_string(),
+            confirm_class: "important-button danger-button".to_string(),
+            disabled: loading(),
+            on_confirm: delete,
+        }
+    };
+    let footer = feedback().map(|message| {
+        rsx! {
+            Feedback { message: Some(message) }
+        }
+    });
+
     rsx! {
-        article { class: "moderation-game-card",
-            div { class: "moderation-game-head",
-                div {
-                    span { class: "moderation-game-score", "{game.won_score} - {game.lost_score}" }
-                    span { class: "moderation-meta",
-                        "{utils::format_date_and_hour(game.played_at)} · par {game.recorded_by}"
-                    }
-                    span { class: "moderation-game-id", "#{short_id(&game.id)}" }
-                }
-                div { class: "moderation-game-actions",
-                    Link {
-                        class: "important-button",
-                        to: Route::ModerationGame { game_id: game.id.clone() },
-                        "Modifier"
-                    }
-                    ConfirmAction {
-                        armed: confirm_delete,
-                        label: "Supprimer".to_string(),
-                        confirm_label: "Confirmer".to_string(),
-                        class: "important-button warning-button".to_string(),
-                        confirm_class: "important-button danger-button".to_string(),
-                        disabled: loading(),
-                        on_confirm: delete,
-                    }
-                }
-            }
-            div { class: "moderation-game-teams",
-                div { class: "moderation-team won",
-                    span { class: "moderation-team-title", "Gagnants" }
-                    div { class: "moderation-chips",
-                        for player in winners.iter() {
-                            span { class: "moderation-chip won", key: "{player.user_id}",
-                                "{player.username}"
-                                span { class: "chip-elo", "{player.elo_change:+}" }
-                            }
-                        }
-                    }
-                }
-                div { class: "moderation-team lost",
-                    span { class: "moderation-team-title", "Perdants" }
-                    div { class: "moderation-chips",
-                        for player in losers.iter() {
-                            span { class: "moderation-chip lost", key: "{player.user_id}",
-                                "{player.username}"
-                                span { class: "chip-elo", "{player.elo_change:+}" }
-                            }
-                        }
-                    }
-                }
-            }
-            Feedback { message: feedback() }
+        GameCard {
+            won_score: game.won_score.max(0) as u64,
+            lost_score: game.lost_score.max(0) as u64,
+            played_at: game.played_at,
+            winning_players,
+            losing_players,
+            recorded_by: Some(recorded_by),
+            header_id: Some(header_id),
+            actions: Some(actions),
+            footer,
+            variant: GameCardVariant::Moderation,
         }
     }
 }
@@ -1388,53 +1364,33 @@ pub fn ModerationGames() -> Element {
 
 #[component]
 fn GamesDashboard() -> Element {
-    let mut search_input = use_signal(String::new);
-    let mut search_query = use_signal(String::new);
-    let mut debounce_task = use_signal(|| None::<Task>);
     let mut current_page = use_signal(|| 0u64);
     let mut refresh = use_signal(|| 0u64);
-
-    let on_search = move |evt: Event<FormData>| {
-        let value = evt.value();
-        search_input.set(value.clone());
-        if let Some(task) = debounce_task.take() {
-            task.cancel();
-        }
-        let task = spawn(async move {
-            #[cfg(target_arch = "wasm32")]
-            gloo_timers::future::TimeoutFuture::new(300).await;
-            current_page.set(0);
-            search_query.set(value);
-        });
-        debounce_task.set(Some(task));
-    };
+    let on_search_change = use_callback(move |_: String| current_page.set(0));
+    let mut search = use_debounced_search(on_search_change);
+    let search_query = search.query();
 
     rsx! {
         div { class: "moderation-container route-container",
             Link { class: "back-link", to: Route::Moderation {}, "← Retour à la modération" }
-            header { class: "moderation-header",
-                div {
-                    h1 { class: "moderation-title", "Parties" }
-                    p { class: "moderation-subtitle",
-                        "Recherchez une partie par joueur ou identifiant, puis corrigez-la."
-                    }
-                }
-                button {
-                    class: "moderation-icon-button",
-                    r#type: "button",
-                    aria_label: "Rafraîchir",
-                    onclick: move |_| refresh += 1,
-                    IconReload {}
-                }
+            PageHeader {
+                title: "Parties".to_string(),
+                subtitle: Some(
+                    "Recherchez une partie par joueur ou identifiant, puis corrigez-la."
+                        .to_string(),
+                ),
+                actions: Some(rsx! {
+                    RefreshButton { onclick: move |_| refresh += 1 }
+                }),
             }
 
-            input {
-                class: "search-input moderation-search",
-                r#type: "search",
-                placeholder: "Rechercher un joueur ou une partie...",
-                aria_label: "Rechercher une partie",
-                value: "{search_input}",
-                oninput: on_search,
+            SearchInput {
+                class: "moderation-search".to_string(),
+                value: search.value(),
+                placeholder: "Rechercher un joueur ou une partie...".to_string(),
+                aria_label: "Rechercher une partie".to_string(),
+                on_input: move |value| search.set_input(value),
+                on_clear: move |_| search.clear(),
             }
 
             SuspenseBoundary {
@@ -1645,13 +1601,13 @@ fn GameEditorForm(game: ModerationGameSummary) -> Element {
     rsx! {
         div { class: "moderation-container route-container",
             Link { class: "back-link", to: Route::ModerationGames {}, "← Retour aux parties" }
-            header { class: "moderation-header",
-                div {
-                    h1 { class: "moderation-title", "Éditer la partie" }
-                    p { class: "moderation-subtitle",
-                        "Partie #{short_id(&game.id)} · enregistrée le {utils::format_date_and_hour(game.played_at)}"
-                    }
-                }
+            PageHeader {
+                title: "Éditer la partie".to_string(),
+                subtitle: Some(format!(
+                    "Partie #{} · enregistrée le {}",
+                    short_id(&game.id),
+                    utils::format_date_and_hour(game.played_at)
+                )),
             }
 
             div { class: "moderation-warning",

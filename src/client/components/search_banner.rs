@@ -1,10 +1,14 @@
-use dioxus::{core::Task, prelude::*};
+use dioxus::prelude::*;
 
 use crate::{
     api::db::global::LeaderboardSortMethod,
-    client::components::{
-        action_button::ActionButton,
-        icons::{IconReload, IconSort},
+    client::{
+        components::{
+            action_button::ActionButton,
+            icons::{IconReload, IconSort},
+            search_input::SearchInput,
+        },
+        hooks::use_debounced_search,
     },
 };
 
@@ -16,29 +20,17 @@ pub fn SearchBanner(
     on_refresh: EventHandler<()>,
 ) -> Element {
     let mut show_sort_menu = use_signal(|| false);
-    let mut debounce_task = use_signal(|| None::<Task>);
+    let mut search = use_debounced_search(on_search);
     let sort_active = current_sort_method != LeaderboardSortMethod::Elo;
-    let on_input = move |evt: Event<FormData>| {
-        let new_val = evt.value();
-        if let Some(task) = debounce_task.take() {
-            task.cancel();
-        }
-        let task = spawn(async move {
-            #[cfg(target_arch = "wasm32")]
-            gloo_timers::future::TimeoutFuture::new(300).await;
-            on_search.call(new_val);
-        });
-        debounce_task.set(Some(task));
-    };
     rsx! {
         div { class: "search-banner",
             div { class: "banner",
-                input {
-                    class: "search-input",
-                    r#type: "search",
-                    placeholder: "Rechercher...",
-                    aria_label: "Rechercher un joueur",
-                    oninput: on_input,
+                SearchInput {
+                    value: search.value(),
+                    placeholder: "Rechercher...".to_string(),
+                    aria_label: "Rechercher un joueur".to_string(),
+                    on_input: move |value| search.set_input(value),
+                    on_clear: move |_| search.clear(),
                 }
 
                 button {

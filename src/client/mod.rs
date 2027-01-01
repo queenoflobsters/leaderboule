@@ -6,6 +6,9 @@
 /// Les composants
 pub mod components;
 
+/// Hooks partagés (recherche débouncée, etc.)
+pub mod hooks;
+
 /// Gêrant le routing
 pub mod route;
 

@@ -3,7 +3,7 @@
 //! Composant partagé entre la saisie d'une nouvelle partie et l'édition d'une
 //! partie en modération.
 
-use dioxus::{core::Task, prelude::*};
+use dioxus::prelude::*;
 
 use crate::{
     api::db::global::{self, UserSearchItem},
@@ -11,7 +11,9 @@ use crate::{
         components::{
             feedback::{Feedback, FeedbackMessage},
             icons::{IconClose, IconMinus, IconPlus},
+            search_input::SearchInput,
         },
+        hooks::use_debounced_search,
         route::Route,
     },
 };
@@ -92,28 +94,14 @@ fn PlayerSelector(
     members: Signal<Vec<UserSearchItem>>,
     #[props(default)] other_members: Option<Signal<Vec<UserSearchItem>>>,
 ) -> Element {
-    let mut search_input = use_signal(String::new);
-    let mut search_query = use_signal(String::new);
-    let mut debounce_task = use_signal(|| None::<Task>);
+    let on_search_change = use_callback(|_: String| {});
+    let mut search = use_debounced_search(on_search_change);
+    let search_query = search.query();
     let mut error = use_signal(|| Option::<String>::None);
 
-    let on_input = move |evt: Event<FormData>| {
-        let value = evt.value();
-        search_input.set(value.clone());
-        error.set(None);
-        if let Some(task) = debounce_task.take() {
-            task.cancel();
-        }
-        let task = spawn(async move {
-            #[cfg(target_arch = "wasm32")]
-            gloo_timers::future::TimeoutFuture::new(300).await;
-            search_query.set(value);
-        });
-        debounce_task.set(Some(task));
-    };
-
     let on_clear = move |_| {
-        reset_search(search_input, search_query, debounce_task, error);
+        search.clear();
+        error.set(None);
     };
 
     let on_pick = move |item: UserSearchItem| {
@@ -135,27 +123,21 @@ fn PlayerSelector(
             return;
         }
         members.write().push(item);
-        reset_search(search_input, search_query, debounce_task, error);
+        search.clear();
+        error.set(None);
     };
 
     rsx! {
         div { class: "player-selector-container",
-            div { class: "player-selector-banner",
-                input {
-                    class: "player-selector-search-bar",
-                    r#type: "search",
-                    placeholder: "Rechercher...",
-                    aria_label: "Rechercher un joueur",
-                    value: "{search_input}",
-                    oninput: on_input,
-                }
-                button {
-                    class: "player-selector-clear",
-                    r#type: "button",
-                    aria_label: "Effacer la recherche",
-                    onclick: on_clear,
-                    IconClose {}
-                }
+            SearchInput {
+                value: search.value(),
+                placeholder: "Rechercher...".to_string(),
+                aria_label: "Rechercher un joueur".to_string(),
+                on_input: move |value| {
+                    search.set_input(value);
+                    error.set(None);
+                },
+                on_clear,
             }
 
             if let Some(message) = error() {
@@ -181,21 +163,6 @@ fn PlayerSelector(
             }
         }
     }
-}
-
-/// Réinitialise le champ de recherche, la requête débouncée et le message d'erreur.
-fn reset_search(
-    mut search_input: Signal<String>,
-    mut search_query: Signal<String>,
-    mut debounce_task: Signal<Option<Task>>,
-    mut error: Signal<Option<String>>,
-) {
-    if let Some(task) = debounce_task.take() {
-        task.cancel();
-    }
-    search_input.set(String::new());
-    search_query.set(String::new());
-    error.set(None);
 }
 
 #[component]

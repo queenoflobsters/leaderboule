@@ -8,6 +8,7 @@ use crate::client::{
     components::{
         feedback::{Feedback, FeedbackMessage},
         icons::{IconAccount, IconBook, IconHamburger, IconLeaderboard, IconPen, IconShield},
+        nav_link::NavLink,
     },
     route::Route,
 };
@@ -275,49 +276,40 @@ pub fn Navbar() -> Element {
                         }
                     }
                     div { class: "links-container normal-routes",
-                        Link {
-                            class: "link-entry",
+                        NavLink {
                             to: Route::Leaderboard {},
-                            active_class: "active-route",
+                            icon: rsx! { IconLeaderboard {} },
+                            label: Route::Leaderboard.title().to_string(),
                             onclick: on_link_click,
-                            IconLeaderboard {}
-                            {Route::Leaderboard.title()}
                         }
-                        Link {
-                            class: "link-entry",
+                        NavLink {
                             to: Route::NewGame {},
-                            active_class: "active-route",
+                            icon: rsx! { IconPen {} },
+                            label: Route::NewGame.title().to_string(),
                             onclick: on_link_click,
-                            IconPen {}
-                            {Route::NewGame.title()}
                         }
-                        Link {
-                            class: "link-entry",
+                        NavLink {
                             to: Route::History {},
-                            active_class: "active-route",
+                            icon: rsx! { IconBook {} },
+                            label: Route::History.title().to_string(),
                             onclick: on_link_click,
-                            IconBook {}
-                            {Route::History.title()}
                         }
                         { if is_admin { rsx! {
-                            Link {
-                                class: "link-entry admin-link",
+                            NavLink {
+                                class: "link-entry admin-link".to_string(),
                                 to: Route::Moderation {},
-                                active_class: "active-route",
+                                icon: rsx! { IconShield {} },
+                                label: Route::Moderation.title().to_string(),
                                 onclick: on_link_click,
-                                IconShield {}
-                                {Route::Moderation.title()}
                             }
                         }} else { rsx! {} } }
                     }
                     div { class: "links-container account-route",
-                        Link {
-                            class: "link-entry",
+                        NavLink {
                             to: Route::Account {},
-                            active_class: "active-route",
+                            icon: rsx! { IconAccount {} },
+                            label: username.clone(),
                             onclick: on_link_click,
-                            IconAccount {}
-                            "{username}"
                         }
                         match access_state {
                             Some(Ok(_)) => rsx! {},

@@ -12,11 +12,26 @@ pub mod feedback;
 /// Bouton de filtre
 pub mod filter_button;
 
+/// Carte de partie et ligne de joueur partagées
+pub mod game_card;
+
+/// Lien de navigation de la barre latérale
+pub mod nav_link;
+
+/// En-tête de page partagé
+pub mod page_header;
+
 /// Pour tourner les pages
 pub mod page_switcher;
 
+/// Bouton d'icône pour rafraîchir une liste
+pub mod refresh_button;
+
 /// Barre pour la recherche et le tri
 pub mod search_banner;
+
+/// Champ de recherche partagé avec bouton d'effacement
+pub mod search_input;
 
 /// Carte de statistique partagée
 pub mod stat_tile;
