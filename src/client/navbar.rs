@@ -3,15 +3,13 @@ use std::{cell::Cell, rc::Rc};
 #[cfg(all(target_arch = "wasm32", feature = "web"))]
 use std::cell::RefCell;
 
-use crate::{
-    api::db::current_user::AccessInfo,
-    client::{
-        access::use_access_context,
-        components::icons::{
-            IconAccount, IconBook, IconHamburger, IconLeaderboard, IconPen, IconShield,
-        },
-        route::Route,
+use crate::client::{
+    access::use_access_context,
+    components::{
+        feedback::{Feedback, FeedbackMessage},
+        icons::{IconAccount, IconBook, IconHamburger, IconLeaderboard, IconPen, IconShield},
     },
+    route::Route,
 };
 use dioxus::prelude::*;
 
@@ -150,19 +148,11 @@ mod browser {
 #[component]
 pub fn Navbar() -> Element {
     let access_context = use_access_context()?;
-    let access = match access_context.current() {
-        Some(Ok(access)) => access,
-        Some(Err(error)) => AccessInfo {
-            username: error.to_string(),
-            ..Default::default()
-        },
-        None => AccessInfo {
-            username: "Chargement...".to_string(),
-            ..Default::default()
-        },
+    let access_state = access_context.current();
+    let (username, is_admin) = match &access_state {
+        Some(Ok(access)) => (access.username.clone(), access.is_admin),
+        _ => ("Mon compte".to_string(), false),
     };
-    let username = access.username.clone();
-    let is_admin = access.is_admin;
     let mut is_open = use_signal(|| false);
     let is_mobile = use_signal(|| {
         #[cfg(all(target_arch = "wasm32", feature = "web"))]
@@ -327,7 +317,22 @@ pub fn Navbar() -> Element {
                             active_class: "active-route",
                             onclick: on_link_click,
                             IconAccount {}
-                            {username}
+                            "{username}"
+                        }
+                        match access_state {
+                            Some(Ok(_)) => rsx! {},
+                            Some(Err(error)) => rsx! {
+                                Feedback {
+                                    class: "sidebar-feedback".to_string(),
+                                    message: Some(error.into()),
+                                }
+                            },
+                            None => rsx! {
+                                Feedback {
+                                    class: "sidebar-feedback".to_string(),
+                                    message: Some(FeedbackMessage::loading("Chargement...")),
+                                }
+                            },
                         }
                     }
                 }

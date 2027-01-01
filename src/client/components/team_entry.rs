@@ -8,7 +8,10 @@ use dioxus::{core::Task, prelude::*};
 use crate::{
     api::db::global::{self, UserSearchItem},
     client::{
-        components::icons::{IconClose, IconMinus, IconPlus},
+        components::{
+            feedback::{Feedback, FeedbackMessage},
+            icons::{IconClose, IconMinus, IconPlus},
+        },
         route::Route,
     },
 };
@@ -156,13 +159,15 @@ fn PlayerSelector(
             }
 
             if let Some(message) = error() {
-                p { class: "form-error", role: "alert", "{message}" }
+                Feedback { message: Some(FeedbackMessage::error(message)) }
             }
 
             if !search_query().trim().is_empty() {
                 div { class: "player-selector-search-box",
                     SuspenseBoundary {
-                        fallback: |_| rsx! { p { class: "abnormal-state-message", "Patience..." } },
+                        fallback: |_| rsx! {
+                            Feedback { message: Some(FeedbackMessage::loading("Patience...")) }
+                        },
                         PlayerSearchBox {
                             search_query,
                             on_pick,
@@ -213,7 +218,7 @@ fn PlayerSearchBox(
 
     match results_resource() {
         Some(Ok(players)) if players.is_empty() => rsx! {
-            p { class: "abnormal-state-message", "Aucun joueur trouvé" }
+            Feedback { message: Some(FeedbackMessage::info("Aucun joueur trouvé")) }
         },
         Some(Ok(players)) => rsx! {
             for item in players {
@@ -225,10 +230,10 @@ fn PlayerSearchBox(
             }
         },
         Some(Err(error)) => rsx! {
-            p { class: "form-error", role: "alert", "{error}" }
+            Feedback { message: Some(error.into()) }
         },
         None => rsx! {
-            p { class: "abnormal-state-message", "Patience..." }
+            Feedback { message: Some(FeedbackMessage::loading("Patience...")) }
         },
     }
 }
@@ -261,7 +266,7 @@ fn SelectedPlayersBox(members: Signal<Vec<UserSearchItem>>) -> Element {
     let current = members();
     if current.is_empty() {
         return rsx! {
-            p { class: "abnormal-state-message", "Équipe vide" }
+            Feedback { message: Some(FeedbackMessage::info("Équipe vide")) }
         };
     }
 

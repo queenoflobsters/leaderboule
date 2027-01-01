@@ -10,9 +10,10 @@ use crate::{
     },
     client::{
         access::AccessContext,
-        components::icons::{
-            IconAccount, IconBrokenHeart, IconHash, IconMonitor, IconMoon, IconPercent, IconSun,
-            IconTotal, IconTrophy,
+        components::{
+            feedback::{Feedback, FeedbackMessage},
+            icons::{IconAccount, IconMonitor, IconMoon, IconSun},
+            stat_tile::{StatAccent, StatIcon, StatTile, StatVariant},
         },
         route::Route,
         theme::{self, ThemeMode},
@@ -25,7 +26,7 @@ pub fn Account() -> Element {
         SuspenseBoundary {
             fallback: |_| rsx! {
                 div { class: "account-container route-container",
-                    p { class: "abnormal-state-message", "Chargement..." }
+                    Feedback { message: Some(FeedbackMessage::loading("Chargement...")) }
                 }
             },
             AccountContent {}
@@ -95,7 +96,7 @@ fn AccountContent() -> Element {
                 ThemeSwitcher {}
 
                 if !error_msg().is_empty() {
-                    p { class: "error-message", role: "alert", "{error_msg()}" }
+                    Feedback { message: Some(FeedbackMessage::error(error_msg())) }
                 }
 
                 Management { error_msg, email: profile.email.clone(), refresh }
@@ -104,16 +105,16 @@ fn AccountContent() -> Element {
         Some(Err(error)) => {
             let requires_login = error.requires_login();
             let message = if requires_login {
-                "Redirection vers la connexion...".to_string()
+                FeedbackMessage::loading("Redirection vers la connexion...")
             } else {
-                error.to_string()
+                FeedbackMessage::error(error.to_string())
             };
             rsx! {
                 div { class: "account-container route-container",
                     h1 { class: "username-title", "Mon compte" }
-                    p { class: "abnormal-state-message", role: "alert", "{message}" }
+                    Feedback { message: Some(message) }
                     if !error_msg().is_empty() {
-                        p { class: "error-message", role: "alert", "{error_msg()}" }
+                        Feedback { message: Some(FeedbackMessage::error(error_msg())) }
                     }
                     if !requires_login {
                         button {
@@ -139,7 +140,7 @@ fn AccountContent() -> Element {
         }
         None => rsx! {
             div { class: "account-container route-container",
-                p { class: "abnormal-state-message", "Chargement..." }
+                Feedback { message: Some(FeedbackMessage::loading("Chargement...")) }
             }
         },
     }
@@ -165,40 +166,61 @@ fn AccountTitle(username: String, member_since: u64) -> Element {
 fn ProfileStats(profile: UserProfile) -> Element {
     rsx! {
         div { class: "profile-container stats-container",
-            span { class: "primary-stat",
-                span { class: "stat-title", "Elo"}
-                span { class: "stat-elo cool-glow", "{profile.elo}"}
+            StatTile {
+                label: "Elo".to_string(),
+                value: profile.elo.to_string(),
+                variant: StatVariant::Primary,
+                accent: StatAccent::Elo,
+                glow: true,
             }
-            span { class: "secondary-stat",
-                span { class: "stat-title", "Record  "}
-                span { class: "stat-elo cool-glow", "{profile.best_elo}"}
+            StatTile {
+                label: "Record".to_string(),
+                value: profile.best_elo.to_string(),
+                variant: StatVariant::Secondary,
+                accent: StatAccent::Elo,
+                glow: true,
             }
-            span { class: "secondary-stat",
-                span { class: "stat-title", "Classement"}
-                IconHash { class: "stat-rank cool-glow icon".to_string() }
-                span { class: "stat-rank cool-glow", "{profile.rank.unwrap_or(0)}" }
+            StatTile {
+                label: "Classement".to_string(),
+                value: profile.rank.unwrap_or(0).to_string(),
+                variant: StatVariant::Secondary,
+                icon: Some(StatIcon::Rank),
+                accent: StatAccent::Rank,
+                glow: true,
             }
         }
         div { class: "profile-container stats-container",
-            span { class: "primary-stat",
-                span { class: "stat-title", "Parties jouées" }
-                IconTotal { class: "icon stat-games-played cool-glow".to_string() }
-                span { class : "stat-games-played cool-glow", "{profile.games_played}" }
+            StatTile {
+                label: "Parties jouées".to_string(),
+                value: profile.games_played.to_string(),
+                variant: StatVariant::Primary,
+                icon: Some(StatIcon::GamesPlayed),
+                accent: StatAccent::GamesPlayed,
+                glow: true,
             }
-            span { class: "secondary-stat",
-                span { class: "stat-title", "Gagnées"}
-                IconTrophy { class: "icon stat-games-won cool-glow".to_string() }
-                span { class: "stat-games-won cool-glow", "{profile.games_won}" }
+            StatTile {
+                label: "Gagnées".to_string(),
+                value: profile.games_won.to_string(),
+                variant: StatVariant::Secondary,
+                icon: Some(StatIcon::GamesWon),
+                accent: StatAccent::GamesWon,
+                glow: true,
             }
-            span { class: "secondary-stat",
-                span { class: "stat-title", "Perdues"}
-                IconBrokenHeart { class: "icon stat-games-lost cool-glow".to_string() }
-                span { class: "stat-games-lost cool-glow", "{profile.games_lost}" }
+            StatTile {
+                label: "Perdues".to_string(),
+                value: profile.games_lost.to_string(),
+                variant: StatVariant::Secondary,
+                icon: Some(StatIcon::GamesLost),
+                accent: StatAccent::GamesLostAccent,
+                glow: true,
             }
-            span { class: "secondary-stat",
-                span { class: "stat-title", "Ratio"}
-                IconPercent { class: "icon stat-win-ratio cool-glow".to_string() }
-                span { class: "stat-win-ratio cool-glow", "{profile.win_ratio:.1}" }
+            StatTile {
+                label: "Ratio".to_string(),
+                value: format!("{:.1}", profile.win_ratio),
+                variant: StatVariant::Secondary,
+                icon: Some(StatIcon::WinRatio),
+                accent: StatAccent::WinRatio,
+                glow: true,
             }
         }
     }
@@ -350,7 +372,7 @@ fn UsernameChanger(refresh: Signal<u64>) -> Element {
                     },
                 }
                 if let Some(error) = form_error() {
-                    p { class: "form-error", role: "alert", "{error}" }
+                    Feedback { message: Some(FeedbackMessage::error(error)) }
                 }
                 button { class: "important-button",
                     r#type: "button",
@@ -363,7 +385,7 @@ fn UsernameChanger(refresh: Signal<u64>) -> Element {
     } else {
         rsx! {
             if let Some(success) = form_success() {
-                p { class: "form-success", role: "status", "{success}" }
+                Feedback { message: Some(FeedbackMessage::success(success)) }
             }
             button { class: "important-button",
                 r#type: "button",
@@ -442,7 +464,7 @@ fn PasswordChanger() -> Element {
                     },
                 }
                 if let Some(error) = form_error() {
-                    p { class: "form-error", role: "alert", "{error}" }
+                    Feedback { message: Some(FeedbackMessage::error(error)) }
                 }
                 button { class: "important-button",
                     r#type: "button",
@@ -455,7 +477,7 @@ fn PasswordChanger() -> Element {
     } else {
         rsx! {
             if let Some(success) = form_success() {
-                p { class: "form-success", role: "status", "{success}" }
+                Feedback { message: Some(FeedbackMessage::success(success)) }
             }
             button { class: "important-button",
                 r#type: "button",

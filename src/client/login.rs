@@ -3,7 +3,10 @@ use crate::api::{
     error::AppError,
     validation::normalize_email,
 };
-use crate::client::route::Route;
+use crate::client::{
+    components::feedback::{Feedback, FeedbackMessage},
+    route::Route,
+};
 use dioxus::prelude::*;
 
 fn login_error_message(error: AppError) -> String {
@@ -161,7 +164,7 @@ pub fn Login() -> Element {
                     }
 
                     if let Some(err) = error_msg() {
-                        p { class: "error-message", role: "alert", "{err}" }
+                        Feedback { message: Some(FeedbackMessage::error(err)) }
                     }
 
                     button { class: "forgot-password-button",
@@ -218,7 +221,7 @@ pub fn Login() -> Element {
                     }
 
                     if let Some(err) = error_msg() {
-                        p { class: "error-message", role: "alert", "{err}" }
+                        Feedback { message: Some(FeedbackMessage::error(err)) }
                     }
 
                     button { class: "forgot-password-button",

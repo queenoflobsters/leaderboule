@@ -7,6 +7,7 @@ use crate::{
     },
     client::{
         components::{
+            feedback::{Feedback, FeedbackMessage},
             icons::{IconArrowDown, IconArrowUp},
             page_switcher::PageSwitcher,
         },
@@ -23,7 +24,9 @@ pub fn History() -> Element {
             h1 { "Historique" }
 
             SuspenseBoundary {
-                fallback: |_| rsx! { p { class: "abnormal-state-message", "Patience..." } },
+                fallback: |_| rsx! {
+                    Feedback { message: Some(FeedbackMessage::loading("Patience...")) }
+                },
                 GameList { current_page }
 
             }
@@ -52,7 +55,7 @@ fn GameList(current_page: ReadSignal<u64>) -> Element {
     });
     match cards_resource() {
         Some(Ok(page)) if page.items.is_empty() => rsx! {
-            p { class: "abnormal-state-message", "Aucune partie jouée"}
+            Feedback { message: Some(FeedbackMessage::info("Aucune partie jouée")) }
         },
         Some(Ok(page)) => rsx! {
             for game in &page.items {{
@@ -60,10 +63,10 @@ fn GameList(current_page: ReadSignal<u64>) -> Element {
             }}
         },
         Some(Err(error)) => rsx! {
-            p { class: "abnormal-state-message", role: "alert", "{error}" }
+            Feedback { message: Some(error.into()) }
         },
         None => rsx! {
-            p { class: "abnormal-state-message", "Patience..." }
+            Feedback { message: Some(FeedbackMessage::loading("Patience...")) }
         },
     }
 }

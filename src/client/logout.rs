@@ -1,6 +1,12 @@
 use dioxus::prelude::*;
 
-use crate::{api::auth, client::route::Route};
+use crate::{
+    api::auth,
+    client::{
+        components::feedback::{Feedback, FeedbackMessage},
+        route::Route,
+    },
+};
 
 #[component]
 pub fn Logout() -> Element {
@@ -31,7 +37,7 @@ pub fn Logout() -> Element {
         div { class: "abnormal-state-message",
             p { "Voulez-vous vraiment vous déconnecter ?" }
             if let Some(err) = error() {
-                p { class: "error-message", role: "alert", "{err}" }
+                Feedback { message: Some(FeedbackMessage::error(err)) }
             }
             button {
                 class: "important-button",

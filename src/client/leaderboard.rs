@@ -2,9 +2,10 @@ use crate::{
     api::db::global::{self, LeaderboardSortMethod, LeaderboardUserCard},
     client::{
         components::{
-            icons::{IconBrokenHeart, IconHash, IconPercent, IconTotal, IconTrophy},
+            feedback::{Feedback, FeedbackMessage},
             page_switcher::PageSwitcher,
             search_banner::SearchBanner,
+            stat_tile::{StatAccent, StatIcon, StatTile, StatVariant},
         },
         route::Route,
     },
@@ -39,7 +40,9 @@ pub fn Leaderboard() -> Element {
 
             div { class: "cards",
                 SuspenseBoundary {
-                    fallback: |_| rsx! { p { class: "abnormal-state-message", "Patience..." } },
+                    fallback: |_| rsx! {
+                        Feedback { message: Some(FeedbackMessage::loading("Patience...")) }
+                    },
                     UserCardsList { search_query, sort_method, current_page, refresh_count,  }
                 }
             }
@@ -77,7 +80,7 @@ fn UserCardsList(
     let do_podium = search_query().is_empty() && current_page() == 0;
     match cards_resource() {
         Some(Ok(page)) if page.items.is_empty() => rsx! {
-            p { class: "abnormal-state-message", "Aucun joueur trouvé"}
+            Feedback { message: Some(FeedbackMessage::info("Aucun joueur trouvé")) }
         },
         Some(Ok(page)) => rsx! {
             for (i, user) in page.items.iter().enumerate() {{
@@ -86,10 +89,10 @@ fn UserCardsList(
             }}
         },
         Some(Err(error)) => rsx! {
-            p { class: "abnormal-state-message", role: "alert", "{error}" }
+            Feedback { message: Some(error.into()) }
         },
         None => rsx! {
-            p { class: "abnormal-state-message", "Patience..." }
+            Feedback { message: Some(FeedbackMessage::loading("Patience...")) }
         },
     }
 }
@@ -108,26 +111,43 @@ fn UserCard(use_index: Option<usize>, user: LeaderboardUserCard) -> Element {
             div { class: "player-username", "{user.username}" }
             div { class: "player-elo", "{user.elo}" }
             div { class: "player-stats",
-                span { class: "stat-container games-won",
-                    IconTrophy {}
-                    "{user.games_won}"
+                StatTile {
+                    label: "Gagnées".to_string(),
+                    value: user.games_won.to_string(),
+                    icon: Some(StatIcon::GamesWon),
+                    accent: StatAccent::GamesWon,
+                    variant: StatVariant::Compact,
                 }
-                span { class: "stat-container games-lost",
-                    IconBrokenHeart {}
-                    "{user.games_lost}"
+                StatTile {
+                    label: "Perdues".to_string(),
+                    value: user.games_lost.to_string(),
+                    icon: Some(StatIcon::GamesLost),
+                    accent: StatAccent::GamesLost,
+                    variant: StatVariant::Compact,
                 }
-                span { class: "stat-container games-played",
-                    IconTotal {}
-                    "{user.games_played}"
+                StatTile {
+                    label: "Parties jouées".to_string(),
+                    value: user.games_played.to_string(),
+                    icon: Some(StatIcon::GamesPlayed),
+                    accent: StatAccent::GamesPlayed,
+                    variant: StatVariant::Compact,
                 }
-                span { class: "stat-container ratio",
-                    IconPercent {}
-                    "{user.win_ratio:.1}"
+                StatTile {
+                    label: "Ratio de victoires".to_string(),
+                    value: format!("{:.1}", user.win_ratio),
+                    icon: Some(StatIcon::WinRatio),
+                    accent: StatAccent::WinRatioMuted,
+                    variant: StatVariant::Compact,
                 }
             }
             div { class : "player-rank",
-                IconHash {}
-                "{user.rank.unwrap_or(0)}"
+                StatTile {
+                    label: "Classement".to_string(),
+                    value: user.rank.unwrap_or(0).to_string(),
+                    icon: Some(StatIcon::Rank),
+                    accent: StatAccent::RankMuted,
+                    variant: StatVariant::Compact,
+                }
             }
         }
     }

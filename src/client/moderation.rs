@@ -21,9 +21,14 @@ use crate::{
     },
     client::{
         components::{
+            confirm_action::ConfirmAction,
+            feedback::{Feedback, FeedbackMessage},
+            filter_button::FilterButton,
             icons::{IconReload, IconShield},
             page_switcher::PageSwitcher,
+            stat_tile::{StatTile, StatVariant},
             team_entry::TeamEntry,
+            user_badges::{EnvAdminBadge, RoleBadge, StatusBadge},
         },
         page_not_found::PageNotFound,
         route::Route,
@@ -54,32 +59,17 @@ fn AdminOnly(children: Element) -> Element {
             PageNotFound { segments: vec![], animated: false }
         },
         Some(Err(error)) if error.requires_login() => rsx! {
-            p { class: "abnormal-state-message", "Redirection vers la connexion..." }
+            Feedback { message: Some(FeedbackMessage::loading("Redirection vers la connexion...")) }
         },
         Some(Err(error)) if error.is_retryable() => rsx! {
-            p { class: "abnormal-state-message", role: "alert", "{error}" }
+            Feedback { message: Some(error.into()) }
         },
         Some(Err(error)) => rsx! {
-            p { class: "abnormal-state-message", role: "alert", "{error}" }
+            Feedback { message: Some(error.into()) }
         },
         None => rsx! {
-            p { class: "abnormal-state-message", "Vérification des droits..." }
+            Feedback { message: Some(FeedbackMessage::loading("Vérification des droits...")) }
         },
-    }
-}
-
-fn status_class(status: UserStatus) -> &'static str {
-    match status {
-        UserStatus::Active => "badge status-active",
-        UserStatus::Suspended => "badge status-suspended",
-        UserStatus::Banned => "badge status-banned",
-    }
-}
-
-fn role_class(role: UserRole) -> &'static str {
-    match role {
-        UserRole::Admin => "badge role-admin",
-        UserRole::User => "badge role-user",
     }
 }
 
@@ -154,35 +144,33 @@ fn ModerationDashboard() -> Element {
                     oninput: on_search,
                 }
                 div { class: "moderation-filters",
-                    button {
-                        class: if status_filter().is_none() { "filter-button active" } else { "filter-button" },
-                        r#type: "button",
+                    FilterButton {
+                        label: "Tous".to_string(),
+                        active: status_filter().is_none(),
                         onclick: move |_| { current_page.set(0); status_filter.set(None); },
-                        "Tous"
                     }
-                    button {
-                        class: if status_filter() == Some(UserStatus::Active) { "filter-button active" } else { "filter-button" },
-                        r#type: "button",
+                    FilterButton {
+                        label: "Actifs".to_string(),
+                        active: status_filter() == Some(UserStatus::Active),
                         onclick: move |_| { current_page.set(0); status_filter.set(Some(UserStatus::Active)); },
-                        "Actifs"
                     }
-                    button {
-                        class: if status_filter() == Some(UserStatus::Suspended) { "filter-button active" } else { "filter-button" },
-                        r#type: "button",
+                    FilterButton {
+                        label: "Suspendus".to_string(),
+                        active: status_filter() == Some(UserStatus::Suspended),
                         onclick: move |_| { current_page.set(0); status_filter.set(Some(UserStatus::Suspended)); },
-                        "Suspendus"
                     }
-                    button {
-                        class: if status_filter() == Some(UserStatus::Banned) { "filter-button active" } else { "filter-button" },
-                        r#type: "button",
+                    FilterButton {
+                        label: "Bannis".to_string(),
+                        active: status_filter() == Some(UserStatus::Banned),
                         onclick: move |_| { current_page.set(0); status_filter.set(Some(UserStatus::Banned)); },
-                        "Bannis"
                     }
                 }
             }
 
             SuspenseBoundary {
-                fallback: |_| rsx! { p { class: "abnormal-state-message", "Patience..." } },
+                fallback: |_| rsx! {
+                    Feedback { message: Some(FeedbackMessage::loading("Patience...")) }
+                },
                 UserList {
                     search_query,
                     status_filter,
@@ -231,7 +219,7 @@ fn UserList(
                 }
             }
             if user_page.items.is_empty() {
-                p { class: "abnormal-state-message", "Aucun utilisateur trouvé" }
+                Feedback { message: Some(FeedbackMessage::info("Aucun utilisateur trouvé")) }
             }
             if user_page.total > MODERATION_USER_PAGE_SIZE {
                 PageSwitcher {
@@ -241,10 +229,10 @@ fn UserList(
             }
         },
         Some(Err(error)) => rsx! {
-            p { class: "abnormal-state-message", role: "alert", "{error.to_string()}" }
+            Feedback { message: Some(error.into()) }
         },
         None => rsx! {
-            p { class: "abnormal-state-message", "Chargement..." }
+            Feedback { message: Some(FeedbackMessage::loading("Chargement...")) }
         },
     }
 }
@@ -259,19 +247,31 @@ fn UserRow(user: ModerationUserSummary) -> Element {
             div { class: "moderation-user-main",
                 div { class: "moderation-user-name-line",
                     span { class: "moderation-username", "{user.username}" }
-                    span { class: role_class(user.role), "{user.role.label_fr()}" }
-                    span { class: status_class(user.status), "{user.status.label_fr()}" }
+                    RoleBadge { role: user.role }
+                    StatusBadge { status: user.status }
                     if user.is_env_admin {
-                        span { class: "badge env-admin", "Admin .env" }
+                        EnvAdminBadge {}
                     }
                 }
                 span { class: "moderation-email", "{user.email}" }
                 span { class: "moderation-meta", "Membre depuis le {member_since}" }
             }
             div { class: "moderation-user-stats",
-                span { class: "moderation-stat", span { "Elo" } strong { "{user.elo}" } }
-                span { class: "moderation-stat", span { "Parties" } strong { "{user.games_played}" } }
-                span { class: "moderation-stat", span { "Victoires" } strong { "{user.games_won}" } }
+                StatTile {
+                    label: "Elo".to_string(),
+                    value: user.elo.to_string(),
+                    variant: StatVariant::Stacked,
+                }
+                StatTile {
+                    label: "Parties".to_string(),
+                    value: user.games_played.to_string(),
+                    variant: StatVariant::Stacked,
+                }
+                StatTile {
+                    label: "Victoires".to_string(),
+                    value: user.games_won.to_string(),
+                    variant: StatVariant::Stacked,
+                }
             }
         }
     }
@@ -315,10 +315,10 @@ fn RecentAudit(refresh: ReadSignal<u64>) -> Element {
             }
         },
         Some(Err(error)) if error.requires_login() => rsx! {
-            p { class: "abnormal-state-message", "Redirection vers la connexion..." }
+            Feedback { message: Some(FeedbackMessage::loading("Redirection vers la connexion...")) }
         },
         Some(Err(error)) => rsx! {
-            p { class: "abnormal-state-message", role: "alert", "{error.to_string()}" }
+            Feedback { message: Some(error.into()) }
         },
         None => rsx! {},
     }
@@ -356,10 +356,10 @@ fn UserInspector(user_id: String) -> Element {
                     div { class: "moderation-identity",
                         h1 { "{detail.user.username}" }
                         div { class: "moderation-badges",
-                            span { class: role_class(detail.user.role), "{detail.user.role.label_fr()}" }
-                            span { class: status_class(detail.user.status), "{detail.user.status.label_fr()}" }
+                            RoleBadge { role: detail.user.role }
+                            StatusBadge { status: detail.user.status }
                             if detail.user.is_env_admin {
-                                span { class: "badge env-admin", "Admin .env" }
+                                EnvAdminBadge {}
                             }
                         }
                         p { class: "moderation-email", "{detail.user.email}" }
@@ -371,12 +371,36 @@ fn UserInspector(user_id: String) -> Element {
                         }
                     }
                     div { class: "moderation-detail-stats",
-                        span { class: "moderation-stat", span { "Elo" } strong { "{detail.user.elo}" } }
-                        span { class: "moderation-stat", span { "Record" } strong { "{detail.user.best_elo}" } }
-                        span { class: "moderation-stat", span { "Parties" } strong { "{detail.user.games_played}" } }
-                        span { class: "moderation-stat", span { "Victoires" } strong { "{detail.user.games_won}" } }
-                        span { class: "moderation-stat", span { "Défaites" } strong { "{detail.user.games_lost}" } }
-                        span { class: "moderation-stat", span { "Ratio" } strong { "{detail.user.win_ratio:.1}%" } }
+                        StatTile {
+                            label: "Elo".to_string(),
+                            value: detail.user.elo.to_string(),
+                            variant: StatVariant::Stacked,
+                        }
+                        StatTile {
+                            label: "Record".to_string(),
+                            value: detail.user.best_elo.to_string(),
+                            variant: StatVariant::Stacked,
+                        }
+                        StatTile {
+                            label: "Parties".to_string(),
+                            value: detail.user.games_played.to_string(),
+                            variant: StatVariant::Stacked,
+                        }
+                        StatTile {
+                            label: "Victoires".to_string(),
+                            value: detail.user.games_won.to_string(),
+                            variant: StatVariant::Stacked,
+                        }
+                        StatTile {
+                            label: "Défaites".to_string(),
+                            value: detail.user.games_lost.to_string(),
+                            variant: StatVariant::Stacked,
+                        }
+                        StatTile {
+                            label: "Ratio".to_string(),
+                            value: format!("{:.1}%", detail.user.win_ratio),
+                            variant: StatVariant::Stacked,
+                        }
                     }
                 }
 
@@ -413,7 +437,7 @@ fn UserInspector(user_id: String) -> Element {
                         Link { class: "important-button", to: Route::ModerationGames {}, "Toutes les parties" }
                     }
                     if detail.games.is_empty() {
-                        p { class: "abnormal-state-message", "Aucune partie" }
+                        Feedback { message: Some(FeedbackMessage::info("Aucune partie")) }
                     } else {
                         div { class: "moderation-game-list",
                             for game in detail.games.iter() {
@@ -430,11 +454,11 @@ fn UserInspector(user_id: String) -> Element {
         Some(Err(error)) => rsx! {
             div { class: "moderation-container route-container",
                 Link { class: "back-link", to: Route::Moderation {}, "← Retour" }
-                p { class: "abnormal-state-message", role: "alert", "{error.to_string()}" }
+                Feedback { message: Some(error.into()) }
             }
         },
         None => rsx! {
-            p { class: "abnormal-state-message", "Chargement de l'inspecteur..." }
+            Feedback { message: Some(FeedbackMessage::loading("Chargement de l'inspecteur...")) }
         },
     }
 }
@@ -453,7 +477,7 @@ async fn apply_sanction_request(
     reason_value: String,
     duration_hours: Option<u64>,
     mut loading: Signal<bool>,
-    mut feedback: Signal<Option<(bool, String)>>,
+    mut feedback: Signal<Option<FeedbackMessage>>,
     mut refresh: Signal<u64>,
     mut reason_signal: Signal<String>,
     nav: Navigator,
@@ -471,15 +495,14 @@ async fn apply_sanction_request(
     match moderation::moderation_apply_sanction(user_id, sanction).await {
         Ok(()) => {
             reason_signal.set(String::new());
-            feedback.set(Some((
-                true,
-                "Sanction appliquée. Les sessions ont été fermées.".to_string(),
+            feedback.set(Some(FeedbackMessage::success(
+                "Sanction appliquée. Les sessions ont été fermées.",
             )));
             refresh += 1;
         }
         Err(error) => {
             redirect_if_login_required(nav, &error);
-            feedback.set(Some((false, error.to_string())));
+            feedback.set(Some(error.into()));
         }
     }
     loading.set(false);
@@ -491,7 +514,9 @@ fn SanctionPanel(user: ModerationUserSummary, refresh: Signal<u64>) -> Element {
     let mut reason = use_signal(String::new);
     let mut duration = use_signal(|| "24".to_string());
     let mut loading = use_signal(|| false);
-    let mut feedback = use_signal(|| Option::<(bool, String)>::None);
+    let suspend_confirm = use_signal(|| false);
+    let ban_confirm = use_signal(|| false);
+    let mut feedback = use_signal(|| Option::<FeedbackMessage>::None);
     let user_id = user.id.clone();
 
     let submit_suspend = {
@@ -551,12 +576,12 @@ fn SanctionPanel(user: ModerationUserSummary, refresh: Signal<u64>) -> Element {
             spawn(async move {
                 match moderation::moderation_lift_sanction(user_id).await {
                     Ok(()) => {
-                        feedback.set(Some((true, "Sanction levée.".to_string())));
+                        feedback.set(Some(FeedbackMessage::success("Sanction levée.")));
                         refresh += 1;
                     }
                     Err(error) => {
                         redirect_if_login_required(nav, &error);
-                        feedback.set(Some((false, error.to_string())));
+                        feedback.set(Some(error.into()));
                     }
                 }
                 loading.set(false);
@@ -568,7 +593,7 @@ fn SanctionPanel(user: ModerationUserSummary, refresh: Signal<u64>) -> Element {
         section { class: "moderation-panel",
             h2 { "Sanction" }
             div { class: "sanction-state",
-                span { class: status_class(user.status), "{user.status.label_fr()}" }
+                StatusBadge { status: user.status }
                 if let Some(until) = user.suspended_until {
                     span { class: "moderation-meta",
                         "Jusqu'au {utils::format_date_and_hour(until)}"
@@ -588,36 +613,41 @@ fn SanctionPanel(user: ModerationUserSummary, refresh: Signal<u64>) -> Element {
                 oninput: move |evt| reason.set(evt.value()),
             }
 
-            label { class: "moderation-label", r#for: "sanction-duration", "Durée de suspension" }
-            select {
-                id: "sanction-duration",
-                class: "moderation-select",
-                value: "{duration}",
-                onchange: move |evt| duration.set(evt.value()),
-                option { value: "", "Indéterminée" }
-                option { value: "1", "1 heure" }
-                option { value: "24", "24 heures" }
-                option { value: "168", "7 jours" }
-                option { value: "720", "30 jours" }
-                option { value: "8760", "1 an" }
+            if !ban_confirm() {
+                label { class: "moderation-label", r#for: "sanction-duration", "Durée de suspension" }
+                select {
+                    id: "sanction-duration",
+                    class: "moderation-select",
+                    value: "{duration}",
+                    onchange: move |evt| duration.set(evt.value()),
+                    option { value: "", "Indéterminée" }
+                    option { value: "1", "1 heure" }
+                    option { value: "24", "24 heures" }
+                    option { value: "168", "7 jours" }
+                    option { value: "720", "30 jours" }
+                    option { value: "8760", "1 an" }
+                }
             }
 
             Feedback { message: feedback() }
 
             div { class: "moderation-button-row",
-                button {
-                    class: "important-button warning-button",
-                    r#type: "button",
+                ConfirmAction {
+                    armed: suspend_confirm,
+                    label: "Suspendre".to_string(),
+                    confirm_label: "Confirmer la suspension".to_string(),
+                    class: "important-button warning-button".to_string(),
+                    confirm_class: "important-button danger-button".to_string(),
                     disabled: loading(),
-                    onclick: submit_suspend,
-                    "Suspendre"
+                    on_confirm: submit_suspend,
                 }
-                button {
-                    class: "important-button danger-button",
-                    r#type: "button",
+                ConfirmAction {
+                    armed: ban_confirm,
+                    label: "Bannir".to_string(),
+                    confirm_label: "Confirmer le bannissement".to_string(),
+                    class: "important-button danger-button".to_string(),
                     disabled: loading(),
-                    onclick: submit_ban,
-                    "Bannir"
+                    on_confirm: submit_ban,
                 }
                 if !user.status.is_active() {
                     button {
@@ -633,53 +663,74 @@ fn SanctionPanel(user: ModerationUserSummary, refresh: Signal<u64>) -> Element {
     }
 }
 
+async fn update_role_request(
+    user_id: String,
+    new_role: UserRole,
+    mut loading: Signal<bool>,
+    mut feedback: Signal<Option<FeedbackMessage>>,
+    mut refresh: Signal<u64>,
+    nav: Navigator,
+) {
+    match moderation::moderation_set_role(user_id, new_role).await {
+        Ok(()) => {
+            feedback.set(Some(FeedbackMessage::success("Rôle mis à jour.")));
+            refresh += 1;
+        }
+        Err(error) => {
+            redirect_if_login_required(nav, &error);
+            feedback.set(Some(error.into()));
+        }
+    }
+    loading.set(false);
+}
+
 #[component]
 fn RolePanel(user: ModerationUserSummary, refresh: Signal<u64>) -> Element {
     let nav = use_navigator();
     let mut loading = use_signal(|| false);
-    let mut confirm = use_signal(|| false);
-    let mut feedback = use_signal(|| Option::<(bool, String)>::None);
+    let demote_confirm = use_signal(|| false);
+    let mut feedback = use_signal(|| Option::<FeedbackMessage>::None);
     let is_admin_role = user.role.is_admin();
     let can_change = !user.is_env_admin;
     let user_id = user.id.clone();
 
-    let toggle = move |_| {
-        if is_admin_role && !confirm() {
-            confirm.set(true);
-            return;
-        }
-
+    let promote = {
         let user_id = user_id.clone();
-        let new_role = if is_admin_role {
-            UserRole::User
-        } else {
-            UserRole::Admin
-        };
-        loading.set(true);
-        feedback.set(None);
-        spawn(async move {
-            match moderation::moderation_set_role(user_id, new_role).await {
-                Ok(()) => {
-                    feedback.set(Some((true, "Rôle mis à jour.".to_string())));
-                    confirm.set(false);
-                    refresh += 1;
-                }
-                Err(error) => {
-                    redirect_if_login_required(nav, &error);
-                    feedback.set(Some((false, error.to_string())));
-                }
+        move |_| {
+            if *loading.peek() {
+                return;
             }
-            loading.set(false);
-        });
+            loading.set(true);
+            feedback.set(None);
+            let user_id = user_id.clone();
+            spawn(async move {
+                update_role_request(user_id, UserRole::Admin, loading, feedback, refresh, nav)
+                    .await;
+            });
+        }
+    };
+    let demote = {
+        let user_id = user_id.clone();
+        move |_| {
+            if *loading.peek() {
+                return;
+            }
+            loading.set(true);
+            feedback.set(None);
+            let user_id = user_id.clone();
+            spawn(async move {
+                update_role_request(user_id, UserRole::User, loading, feedback, refresh, nav).await;
+            });
+        }
     };
 
     rsx! {
         section { class: "moderation-panel",
             h2 { "Rôle" }
             div { class: "sanction-state",
-                span { class: role_class(user.role), "{user.role.label_fr()}" }
+                RoleBadge { role: user.role }
                 if user.is_env_admin {
-                    span { class: "badge env-admin", "ADMIN_EMAILS" }
+                    EnvAdminBadge {}
                 }
             }
             if user.is_env_admin {
@@ -696,16 +747,24 @@ fn RolePanel(user: ModerationUserSummary, refresh: Signal<u64>) -> Element {
                 }
             }
             Feedback { message: feedback() }
-            button {
-                class: if is_admin_role { "important-button danger-button" } else { "important-button" },
-                r#type: "button",
-                disabled: loading() || !can_change,
-                onclick: toggle,
-                { if is_admin_role {
-                    if confirm() { "Confirmer la rétrogradation" } else { "Rétrograder en utilisateur" }
-                } else {
+            if is_admin_role {
+                ConfirmAction {
+                    armed: demote_confirm,
+                    label: "Rétrograder en utilisateur".to_string(),
+                    confirm_label: "Confirmer la rétrogradation".to_string(),
+                    class: "important-button danger-button".to_string(),
+                    confirm_class: "important-button danger-button".to_string(),
+                    disabled: loading() || !can_change,
+                    on_confirm: demote,
+                }
+            } else {
+                button {
+                    class: "important-button",
+                    r#type: "button",
+                    disabled: loading() || !can_change,
+                    onclick: promote,
                     "Promouvoir administrateur"
-                } }
+                }
             }
         }
     }
@@ -719,7 +778,7 @@ fn StatsEditor(user: ModerationUserSummary, refresh: Signal<u64>) -> Element {
     let mut games_played = use_signal(|| user.games_played);
     let mut games_won = use_signal(|| user.games_won);
     let mut loading = use_signal(|| false);
-    let mut feedback = use_signal(|| Option::<(bool, String)>::None);
+    let mut feedback = use_signal(|| Option::<FeedbackMessage>::None);
     let user_id = user.id.clone();
 
     let derived_lost = (games_played() - games_won()).max(0);
@@ -731,28 +790,26 @@ fn StatsEditor(user: ModerationUserSummary, refresh: Signal<u64>) -> Element {
 
     let save = move |_| {
         if elo() < 0 {
-            feedback.set(Some((false, "L'Elo ne peut pas être négatif.".to_string())));
+            feedback.set(Some(FeedbackMessage::error(
+                "L'Elo ne peut pas être négatif.",
+            )));
             return;
         }
         if games_played() < 0 {
-            feedback.set(Some((
-                false,
-                "Le nombre de parties ne peut pas être négatif.".to_string(),
+            feedback.set(Some(FeedbackMessage::error(
+                "Le nombre de parties ne peut pas être négatif.",
             )));
             return;
         }
         if games_won() < 0 || games_won() > games_played() {
-            feedback.set(Some((
-                false,
-                "Les victoires doivent être comprises entre 0 et le nombre de parties jouées."
-                    .to_string(),
+            feedback.set(Some(FeedbackMessage::error(
+                "Les victoires doivent être comprises entre 0 et le nombre de parties jouées.",
             )));
             return;
         }
         if best_elo() < elo() {
-            feedback.set(Some((
-                false,
-                "Le record d'Elo doit être supérieur ou égal à l'Elo actuel.".to_string(),
+            feedback.set(Some(FeedbackMessage::error(
+                "Le record d'Elo doit être supérieur ou égal à l'Elo actuel.",
             )));
             return;
         }
@@ -769,12 +826,12 @@ fn StatsEditor(user: ModerationUserSummary, refresh: Signal<u64>) -> Element {
         spawn(async move {
             match moderation::moderation_update_stats(user_id, update).await {
                 Ok(()) => {
-                    feedback.set(Some((true, "Statistiques enregistrées.".to_string())));
+                    feedback.set(Some(FeedbackMessage::success("Statistiques enregistrées.")));
                     refresh += 1;
                 }
                 Err(error) => {
                     redirect_if_login_required(nav, &error);
-                    feedback.set(Some((false, error.to_string())));
+                    feedback.set(Some(error.into()));
                 }
             }
             loading.set(false);
@@ -846,7 +903,7 @@ fn UsernameEditor(user: ModerationUserSummary, refresh: Signal<u64>) -> Element 
     let nav = use_navigator();
     let mut value = use_signal(|| user.username.clone());
     let mut loading = use_signal(|| false);
-    let mut feedback = use_signal(|| Option::<(bool, String)>::None);
+    let mut feedback = use_signal(|| Option::<FeedbackMessage>::None);
     let user_id = user.id.clone();
     let sanitized = sanitize_username(&value());
     let show_preview = !sanitized.is_empty() && sanitized != value();
@@ -860,7 +917,9 @@ fn UsernameEditor(user: ModerationUserSummary, refresh: Signal<u64>) -> Element 
         let user_id = user_id.clone();
         let new_username = value();
         if new_username.trim().is_empty() {
-            feedback.set(Some((false, "Le nom d'utilisateur est vide.".to_string())));
+            feedback.set(Some(FeedbackMessage::error(
+                "Le nom d'utilisateur est vide.",
+            )));
             return;
         }
         loading.set(true);
@@ -869,12 +928,14 @@ fn UsernameEditor(user: ModerationUserSummary, refresh: Signal<u64>) -> Element 
             match moderation::moderation_change_username(user_id, new_username).await {
                 Ok(applied) => {
                     value.set(applied);
-                    feedback.set(Some((true, "Nom d'utilisateur mis à jour.".to_string())));
+                    feedback.set(Some(FeedbackMessage::success(
+                        "Nom d'utilisateur mis à jour.",
+                    )));
                     refresh += 1;
                 }
                 Err(error) => {
                     redirect_if_login_required(nav, &error);
-                    feedback.set(Some((false, error.to_string())));
+                    feedback.set(Some(error.into()));
                 }
             }
             loading.set(false);
@@ -1036,9 +1097,9 @@ fn PasswordResetPanel(
     refresh: Signal<u64>,
 ) -> Element {
     let nav = use_navigator();
-    let mut confirm = use_signal(|| false);
+    let confirm_reset = use_signal(|| false);
     let mut loading = use_signal(|| false);
-    let mut feedback = use_signal(|| Option::<(bool, String)>::None);
+    let mut feedback = use_signal(|| Option::<FeedbackMessage>::None);
     let mut issued_password = use_signal(|| Option::<String>::None);
     let mut copied = use_signal(|| false);
     let mut copy_failed = use_signal(|| false);
@@ -1060,11 +1121,6 @@ fn PasswordResetPanel(
     });
 
     let reset = move |_| {
-        if !confirm() {
-            confirm.set(true);
-            return;
-        }
-
         let user_id = user_id.clone();
         loading.set(true);
         feedback.set(None);
@@ -1077,11 +1133,10 @@ fn PasswordResetPanel(
                 }
                 Err(error) => {
                     redirect_if_login_required(nav, &error);
-                    feedback.set(Some((false, error.to_string())));
+                    feedback.set(Some(error.into()));
                 }
             }
             loading.set(false);
-            confirm.set(false);
         });
     };
 
@@ -1106,9 +1161,8 @@ fn PasswordResetPanel(
         if is_self {
             nav.push(Route::Login);
         } else {
-            feedback.set(Some((
-                true,
-                "Mot de passe temporaire généré. Communiquez-le à l'utilisateur par un canal sûr : il devra le changer à sa prochaine connexion.".to_string(),
+            feedback.set(Some(FeedbackMessage::success(
+                "Mot de passe temporaire généré. Communiquez-le à l'utilisateur par un canal sûr : il devra le changer à sa prochaine connexion.",
             )));
             refresh += 1;
         }
@@ -1146,16 +1200,14 @@ fn PasswordResetPanel(
                 }
             }
             Feedback { message: feedback() }
-            button {
-                class: if confirm() {
-                    "important-button danger-button"
-                } else {
-                    "important-button warning-button"
-                },
-                r#type: "button",
+            ConfirmAction {
+                armed: confirm_reset,
+                label: "Réinitialiser le mot de passe".to_string(),
+                confirm_label: "Confirmer la réinitialisation".to_string(),
+                class: "important-button warning-button".to_string(),
+                confirm_class: "important-button danger-button".to_string(),
                 disabled: loading(),
-                onclick: reset,
-                { if confirm() { "Confirmer la réinitialisation" } else { "Réinitialiser le mot de passe" } }
+                on_confirm: reset,
             }
 
             if let Some(password) = issued_password() {
@@ -1187,8 +1239,10 @@ fn PasswordResetPanel(
                             }
                         }
                         if copy_failed() {
-                            p { class: "form-error", role: "alert",
-                                "La copie automatique a échoué. Sélectionnez le mot de passe et copiez-le manuellement."
+                            Feedback {
+                                message: Some(FeedbackMessage::error(
+                                    "La copie automatique a échoué. Sélectionnez le mot de passe et copiez-le manuellement.",
+                                )),
                             }
                         }
                         if is_self {
@@ -1214,18 +1268,11 @@ fn PasswordResetPanel(
 }
 
 #[component]
-fn Feedback(message: Option<(bool, String)>) -> Element {
-    match message {
-        Some((true, text)) => rsx! { p { class: "moderation-success", role: "status", "{text}" } },
-        Some((false, text)) => rsx! { p { class: "form-error", role: "alert", "{text}" } },
-        None => rsx! {},
-    }
-}
-
-#[component]
 fn ActivityTimeline(entries: Vec<ActivityEntry>) -> Element {
     if entries.is_empty() {
-        return rsx! { p { class: "abnormal-state-message", "Aucune activité enregistrée" } };
+        return rsx! {
+            Feedback { message: Some(FeedbackMessage::info("Aucune activité enregistrée")) }
+        };
     }
 
     rsx! {
@@ -1247,9 +1294,9 @@ fn ActivityTimeline(entries: Vec<ActivityEntry>) -> Element {
 #[component]
 fn GameAdminCard(game: ModerationGameSummary, refresh: Signal<u64>) -> Element {
     let nav = use_navigator();
-    let mut confirm_delete = use_signal(|| false);
+    let confirm_delete = use_signal(|| false);
     let mut loading = use_signal(|| false);
-    let mut feedback = use_signal(|| Option::<(bool, String)>::None);
+    let mut feedback = use_signal(|| Option::<FeedbackMessage>::None);
     let game_id = game.id.clone();
     let winners: Vec<&ModerationGamePlayer> =
         game.players.iter().filter(|player| player.won).collect();
@@ -1257,29 +1304,23 @@ fn GameAdminCard(game: ModerationGameSummary, refresh: Signal<u64>) -> Element {
         game.players.iter().filter(|player| !player.won).collect();
 
     let delete = move |_| {
-        if !confirm_delete() {
-            confirm_delete.set(true);
-            return;
-        }
         let game_id = game_id.clone();
         loading.set(true);
         feedback.set(None);
         spawn(async move {
             match moderation::moderation_delete_game(game_id).await {
                 Ok(()) => {
-                    feedback.set(Some((
-                        true,
-                        "Partie supprimée et effets annulés.".to_string(),
+                    feedback.set(Some(FeedbackMessage::success(
+                        "Partie supprimée et effets annulés.",
                     )));
                     refresh += 1;
                 }
                 Err(error) => {
                     redirect_if_login_required(nav, &error);
-                    feedback.set(Some((false, error.to_string())));
+                    feedback.set(Some(error.into()));
                 }
             }
             loading.set(false);
-            confirm_delete.set(false);
         });
     };
 
@@ -1299,16 +1340,14 @@ fn GameAdminCard(game: ModerationGameSummary, refresh: Signal<u64>) -> Element {
                         to: Route::ModerationGame { game_id: game.id.clone() },
                         "Modifier"
                     }
-                    button {
-                        class: if confirm_delete() {
-                            "important-button danger-button"
-                        } else {
-                            "important-button warning-button"
-                        },
-                        r#type: "button",
+                    ConfirmAction {
+                        armed: confirm_delete,
+                        label: "Supprimer".to_string(),
+                        confirm_label: "Confirmer".to_string(),
+                        class: "important-button warning-button".to_string(),
+                        confirm_class: "important-button danger-button".to_string(),
                         disabled: loading(),
-                        onclick: delete,
-                        { if confirm_delete() { "Confirmer" } else { "Supprimer" } }
+                        on_confirm: delete,
                     }
                 }
             }
@@ -1399,7 +1438,9 @@ fn GamesDashboard() -> Element {
             }
 
             SuspenseBoundary {
-                fallback: |_| rsx! { p { class: "abnormal-state-message", "Patience..." } },
+                fallback: |_| rsx! {
+                    Feedback { message: Some(FeedbackMessage::loading("Patience...")) }
+                },
                 GameList {
                     search_query,
                     current_page,
@@ -1440,7 +1481,7 @@ fn GameList(
                 }
             }
             if game_page.items.is_empty() {
-                p { class: "abnormal-state-message", "Aucune partie trouvée" }
+                Feedback { message: Some(FeedbackMessage::info("Aucune partie trouvée")) }
             }
             if game_page.total > MODERATION_GAME_PAGE_SIZE {
                 PageSwitcher {
@@ -1450,10 +1491,10 @@ fn GameList(
             }
         },
         Some(Err(error)) => rsx! {
-            p { class: "abnormal-state-message", role: "alert", "{error.to_string()}" }
+            Feedback { message: Some(error.into()) }
         },
         None => rsx! {
-            p { class: "abnormal-state-message", "Chargement..." }
+            Feedback { message: Some(FeedbackMessage::loading("Chargement...")) }
         },
     }
 }
@@ -1488,11 +1529,11 @@ fn GameEditor(game_id: String) -> Element {
         Some(Err(error)) => rsx! {
             div { class: "moderation-container route-container",
                 Link { class: "back-link", to: Route::ModerationGames {}, "← Retour aux parties" }
-                p { class: "abnormal-state-message", role: "alert", "{error.to_string()}" }
+                Feedback { message: Some(error.into()) }
             }
         },
         None => rsx! {
-            p { class: "abnormal-state-message", "Chargement de la partie..." }
+            Feedback { message: Some(FeedbackMessage::loading("Chargement de la partie...")) }
         },
     }
 }
@@ -1522,8 +1563,8 @@ fn GameEditorForm(game: ModerationGameSummary) -> Element {
     let winning_team = use_signal(move || winning_initial.clone());
     let losing_team = use_signal(move || losing_initial.clone());
     let mut loading = use_signal(|| false);
-    let mut confirm_delete = use_signal(|| false);
-    let mut feedback = use_signal(|| Option::<(bool, String)>::None);
+    let confirm_delete = use_signal(|| false);
+    let mut feedback = use_signal(|| Option::<FeedbackMessage>::None);
     let game_id = game.id.clone();
 
     let save = {
@@ -1532,30 +1573,26 @@ fn GameEditorForm(game: ModerationGameSummary) -> Element {
             let won = won_score();
             let lost = lost_score();
             if won > 13 || lost > 13 {
-                feedback.set(Some((false, "Le score maximum est de 13.".to_string())));
+                feedback.set(Some(FeedbackMessage::error("Le score maximum est de 13.")));
                 return;
             }
             if won <= lost {
-                feedback.set(Some((
-                    false,
-                    "Le score gagnant doit être strictement supérieur au score perdant."
-                        .to_string(),
+                feedback.set(Some(FeedbackMessage::error(
+                    "Le score gagnant doit être strictement supérieur au score perdant.",
                 )));
                 return;
             }
             if won < 3 {
-                feedback.set(Some((
-                    false,
-                    "Le score gagnant doit être au moins 3.".to_string(),
+                feedback.set(Some(FeedbackMessage::error(
+                    "Le score gagnant doit être au moins 3.",
                 )));
                 return;
             }
             let winning = winning_team();
             let losing = losing_team();
             if winning.is_empty() || losing.is_empty() {
-                feedback.set(Some((
-                    false,
-                    "Les deux équipes doivent contenir au moins un joueur.".to_string(),
+                feedback.set(Some(FeedbackMessage::error(
+                    "Les deux équipes doivent contenir au moins un joueur.",
                 )));
                 return;
             }
@@ -1576,7 +1613,7 @@ fn GameEditorForm(game: ModerationGameSummary) -> Element {
                     }
                     Err(error) => {
                         redirect_if_login_required(nav, &error);
-                        feedback.set(Some((false, error.to_string())));
+                        feedback.set(Some(error.into()));
                     }
                 }
                 loading.set(false);
@@ -1587,10 +1624,6 @@ fn GameEditorForm(game: ModerationGameSummary) -> Element {
     let delete = {
         let game_id = game_id.clone();
         move |_| {
-            if !confirm_delete() {
-                confirm_delete.set(true);
-                return;
-            }
             let game_id = game_id.clone();
             loading.set(true);
             feedback.set(None);
@@ -1601,7 +1634,7 @@ fn GameEditorForm(game: ModerationGameSummary) -> Element {
                     }
                     Err(error) => {
                         redirect_if_login_required(nav, &error);
-                        feedback.set(Some((false, error.to_string())));
+                        feedback.set(Some(error.into()));
                     }
                 }
                 loading.set(false);
@@ -1650,12 +1683,14 @@ fn GameEditorForm(game: ModerationGameSummary) -> Element {
                     onclick: save,
                     "Enregistrer la partie"
                 }
-                button {
-                    class: if confirm_delete() { "important-button danger-button" } else { "important-button warning-button" },
-                    r#type: "button",
+                ConfirmAction {
+                    armed: confirm_delete,
+                    label: "Supprimer la partie".to_string(),
+                    confirm_label: "Confirmer la suppression".to_string(),
+                    class: "important-button warning-button".to_string(),
+                    confirm_class: "important-button danger-button".to_string(),
                     disabled: loading(),
-                    onclick: delete,
-                    { if confirm_delete() { "Confirmer la suppression" } else { "Supprimer la partie" } }
+                    on_confirm: delete,
                 }
             }
         }

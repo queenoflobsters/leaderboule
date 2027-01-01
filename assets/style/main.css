@@ -392,6 +392,13 @@ input:focus {
   border-top: 1px solid var(--color-border);
 }
 
+.account-route .sidebar-feedback {
+  margin: var(--space-2) var(--space-3);
+  padding: var(--space-2);
+  font-size: var(--text-sm);
+  text-align: left;
+}
+
 .link-entry {
   display: flex;
   align-items: center;
@@ -502,31 +509,105 @@ input:focus {
   font-weight: 700;
 }
 
-.stat-container {
-  display: inline-flex;
+/* --- Statistiques partagées --------------------------------------------- */
+
+.stat-tile {
+  display: flex;
   align-items: center;
   gap: var(--space-1);
+  font-variant-numeric: tabular-nums;
 }
 
-.stat-container .icon {
+.stat-tile-label {
+  margin-right: var(--space-1);
+  color: var(--color-text-soft);
+  font-weight: 500;
+}
+
+.stat-tile-value,
+.stat-tile-icon {
+  color: var(--stat-accent, inherit);
+}
+
+.stat-tile-icon {
+  display: inline-flex;
+  align-items: center;
+}
+
+.stat-accent-elo {
+  --stat-accent: var(--color-green);
+}
+
+.stat-accent-rank,
+.stat-accent-win-ratio {
+  --stat-accent: var(--color-text);
+}
+
+.stat-accent-rank-muted {
+  --stat-accent: var(--color-text-muted);
+}
+
+.stat-accent-games-played {
+  --stat-accent: var(--color-blue);
+}
+
+.stat-accent-games-won {
+  --stat-accent: var(--color-gold);
+}
+
+.stat-accent-games-lost {
+  --stat-accent: var(--color-red);
+}
+
+.stat-accent-games-lost-accent {
+  --stat-accent: var(--color-accent);
+}
+
+.stat-accent-win-ratio-muted {
+  --stat-accent: var(--color-text-muted);
+}
+
+.stat-tile-compact {
+  font-size: inherit;
+  font-weight: inherit;
+}
+
+.stat-tile-compact .stat-tile-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.stat-tile-compact .stat-tile-icon .icon {
   width: 1.15rem;
   height: 1.15rem;
 }
 
-.games-won {
-  color: var(--color-gold);
+.stat-tile-stacked {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0.1rem;
+  color: var(--color-text-soft);
+  font-size: var(--text-xs);
+  text-align: right;
 }
 
-.games-lost {
-  color: var(--color-red);
+.stat-tile-stacked .stat-tile-label {
+  margin-right: 0;
+  color: inherit;
+  font-weight: inherit;
 }
 
-.games-played {
-  color: var(--color-blue);
-}
-
-.ratio {
-  color: var(--color-text-muted);
+.stat-tile-stacked .stat-tile-value {
+  color: var(--stat-accent, var(--color-text));
+  font-size: var(--text-md);
+  font-weight: 700;
 }
 
 .player-rank {
@@ -812,63 +893,26 @@ input:focus {
   gap: var(--space-3) var(--space-4);
 }
 
-.stats-container .primary-stat {
+.stat-tile-primary {
   grid-column: 1 / -1;
-}
-
-.primary-stat {
-  display: flex;
   flex-basis: 100%;
   flex-wrap: wrap;
-  align-items: center;
   gap: var(--space-2);
   font-size: var(--text-2xl);
   font-weight: 700;
 }
 
-.primary-stat .stat-title {
-  color: var(--color-text-soft);
+.stat-tile-primary .stat-tile-label {
   font-size: var(--text-sm);
-  font-weight: 500;
   letter-spacing: 0.06em;
   text-transform: uppercase;
 }
 
-.secondary-stat {
-  display: flex;
+.stat-tile-secondary {
   flex: 1 1 8rem;
-  align-items: center;
-  gap: var(--space-1);
   color: var(--color-text-muted);
   font-size: var(--text-md);
   font-weight: 700;
-}
-
-.stat-title {
-  margin-right: var(--space-1);
-  color: var(--color-text-soft);
-  font-weight: 500;
-}
-
-.stat-elo {
-  color: var(--color-green);
-}
-
-.stat-rank,
-.stat-win-ratio {
-  color: var(--color-text);
-}
-
-.stat-games-played {
-  color: var(--color-blue);
-}
-
-.stat-games-won {
-  color: var(--color-gold);
-}
-
-.stat-games-lost {
-  color: var(--color-accent);
 }
 
 /* --- Sélecteur de thème (compte) ---------------------------------------- */
@@ -1001,6 +1045,13 @@ input:focus {
   background-color: var(--color-primary-hover);
 }
 
+.confirm-action {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
 /* Les liens stylés comme des boutons n'héritent pas des styles de `button`. */
 a.important-button {
   display: inline-flex;
@@ -1024,10 +1075,14 @@ a.important-button:active {
   transform: translateY(1px);
 }
 
-/* Message d'erreur propre au formulaire, indépendant du libellé du bouton. */
-.form-error {
-  padding: var(--space-2) var(--space-3);
+/* --- Retours et messages ------------------------------------------------ */
+
+.feedback {
   overflow-wrap: anywhere;
+}
+
+.feedback-error {
+  padding: var(--space-2) var(--space-3);
   border: 1px solid color-mix(in srgb, var(--color-accent) 35%, transparent);
   border-radius: var(--radius-sm);
   background-color: color-mix(in srgb, var(--color-accent) 10%, transparent);
@@ -1036,15 +1091,24 @@ a.important-button:active {
   text-align: left;
 }
 
-.form-success {
+.feedback-success {
   padding: var(--space-2) var(--space-3);
-  overflow-wrap: anywhere;
   border: 1px solid color-mix(in srgb, var(--color-green) 35%, transparent);
   border-radius: var(--radius-sm);
   background-color: color-mix(in srgb, var(--color-green) 10%, transparent);
   color: var(--color-green);
   font-size: var(--text-sm);
   text-align: left;
+}
+
+.feedback-info,
+.feedback-loading {
+  display: flex;
+  justify-content: center;
+  padding: var(--space-6) var(--space-4);
+  color: var(--color-text-muted);
+  font-size: var(--text-md);
+  text-align: center;
 }
 
 /* --- Connexion ---------------------------------------------------------- */
@@ -1598,21 +1662,6 @@ a.important-button:active {
   width: 100%;
 }
 
-.moderation-stat {
-  display: flex;
-  flex-direction: column;
-  gap: 0.1rem;
-  font-size: var(--text-xs);
-  color: var(--color-text-soft);
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-}
-
-.moderation-stat strong {
-  color: var(--color-text);
-  font-size: var(--text-md);
-}
-
 .badge {
   display: inline-flex;
   align-items: center;
@@ -1757,15 +1806,6 @@ a.important-button:active {
 .moderation-hint,
 .moderation-derived {
   color: var(--color-text-soft);
-  font-size: var(--text-sm);
-}
-
-.moderation-success {
-  padding: var(--space-2) var(--space-3);
-  border: 1px solid color-mix(in srgb, var(--color-green) 35%, transparent);
-  border-radius: var(--radius-sm);
-  background-color: color-mix(in srgb, var(--color-green) 10%, transparent);
-  color: var(--color-green);
   font-size: var(--text-sm);
 }
 
@@ -2038,7 +2078,7 @@ a.important-button:active {
     text-align: left;
   }
 
-  .moderation-stat {
+  .stat-tile-stacked {
     text-align: left;
   }
 
@@ -2065,12 +2105,6 @@ a.important-button:active {
   padding: var(--space-6) var(--space-4);
   color: var(--color-text-muted);
   font-size: var(--text-md);
-  text-align: center;
-}
-
-.error-message {
-  color: var(--color-accent);
-  font-size: var(--text-sm);
   text-align: center;
 }
 

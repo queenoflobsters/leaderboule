@@ -2,7 +2,10 @@ use dioxus::{core::Task, prelude::*};
 
 use crate::{
     api::db::global::LeaderboardSortMethod,
-    client::components::icons::{IconReload, IconSort},
+    client::components::{
+        action_button::ActionButton,
+        icons::{IconReload, IconSort},
+    },
 };
 
 #[component]
@@ -56,37 +59,37 @@ pub fn SearchBanner(
 
             { if show_sort_menu() { rsx ! {
                 div { class: "sort-menu",
-                    button { class: "sort-menu-item",
-                        r#type: "button",
+                    ActionButton {
+                        class: "sort-menu-item".to_string(),
+                        label: "Elo".to_string(),
                         onclick: move |_| {
                             on_sort_change.call(LeaderboardSortMethod::Elo);
                             show_sort_menu.set(false);
                         },
-                        "Elo"
                     }
-                    button { class: "sort-menu-item",
-                        r#type: "button",
+                    ActionButton {
+                        class: "sort-menu-item".to_string(),
+                        label: "Parties jouées".to_string(),
                         onclick: move |_| {
                             on_sort_change.call(LeaderboardSortMethod::GamesPlayed);
                             show_sort_menu.set(false);
                         },
-                        "Parties jouées"
                     }
-                    button { class: "sort-menu-item",
-                        r#type: "button",
+                    ActionButton {
+                        class: "sort-menu-item".to_string(),
+                        label: "Parties gagnées".to_string(),
                         onclick: move |_| {
                             on_sort_change.call(LeaderboardSortMethod::GamesWon);
                             show_sort_menu.set(false);
                         },
-                        "Parties gagnées"
                     }
-                    button { class: "sort-menu-item",
-                        r#type: "button",
+                    ActionButton {
+                        class: "sort-menu-item".to_string(),
+                        label: "Ratio de victoires".to_string(),
                         onclick: move |_| {
                             on_sort_change.call(LeaderboardSortMethod::WinRatio);
                             show_sort_menu.set(false);
                         },
-                        "Ratio de victoires"
                     }
                 }
             }} else { rsx! {} }}

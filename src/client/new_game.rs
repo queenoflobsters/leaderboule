@@ -1,6 +1,12 @@
 use crate::{
     api::db::{self, global::GameSendItem},
-    client::{components::team_entry::TeamEntry, route::Route},
+    client::{
+        components::{
+            feedback::{Feedback, FeedbackMessage},
+            team_entry::TeamEntry,
+        },
+        route::Route,
+    },
 };
 use dioxus::prelude::*;
 
@@ -66,7 +72,7 @@ pub fn NewGame() -> Element {
                 }
             }
             if !error_msg().is_empty() {
-                p { class: "error-message", "{error_msg()}" }
+                Feedback { message: Some(FeedbackMessage::error(error_msg())) }
             }
             button {
                 class: "validate-button",
