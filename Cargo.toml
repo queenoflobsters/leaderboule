@@ -16,6 +16,9 @@ web-sys = { version = "0.3.108", features = [
     "MediaQueryList",
     "Document",
     "Element",
+    "HtmlElement",
+    "Node",
+    "NodeList",
     "Storage",
     "EventTarget",
 ]}

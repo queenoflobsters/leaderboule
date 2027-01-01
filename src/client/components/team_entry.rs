@@ -217,10 +217,10 @@ fn PlayerSearchBox(
         },
         Some(Ok(players)) => rsx! {
             for item in players {
-                UserSearchCard {
+                UserSearchResult {
                     key: "{item.username}",
                     item: item.clone(),
-                    on_click: move |_| on_pick.call(item.clone()),
+                    on_pick,
                 }
             }
         },
@@ -234,13 +234,24 @@ fn PlayerSearchBox(
 }
 
 #[component]
-fn UserSearchCard(item: UserSearchItem, on_click: EventHandler<MouseEvent>) -> Element {
+fn UserSearchResult(item: UserSearchItem, on_pick: EventHandler<UserSearchItem>) -> Element {
     rsx! {
-        div {
+        button {
             class: "user-search-card",
-            onclick: move |evt| on_click.call(evt),
-            div { class: "user-search-card-username", "{item.username}" }
-            div { class: "user-search-card-elo cool-glow", "{item.elo}" }
+            r#type: "button",
+            onclick: move |_| on_pick.call(item.clone()),
+            span { class: "user-search-card-username", "{item.username}" }
+            span { class: "user-search-card-elo cool-glow", "{item.elo}" }
+        }
+    }
+}
+
+#[component]
+fn UserSearchCard(item: UserSearchItem) -> Element {
+    rsx! {
+        div { class: "user-search-card",
+            span { class: "user-search-card-username", "{item.username}" }
+            span { class: "user-search-card-elo cool-glow", "{item.elo}" }
         }
     }
 }
@@ -260,10 +271,7 @@ fn SelectedPlayersBox(members: Signal<Vec<UserSearchItem>>) -> Element {
                 let username = item.username.clone();
                 rsx! {
                     div { class: "selected-player", key: "{username}",
-                        UserSearchCard {
-                            item: item.clone(),
-                            on_click: move |_| (),
-                        }
+                        UserSearchCard { item: item.clone() }
                         button {
                             class: "selected-player-remove-button",
                             r#type: "button",

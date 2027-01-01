@@ -20,9 +20,19 @@
         if (saved === "light" || saved === "dark" || saved === "system") mode = saved;
       } catch (_) {}
       document.documentElement.setAttribute("data-theme", mode);
-      var dark = mode === "dark" || (mode === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
-      document.querySelector('meta[name="theme-color"]').setAttribute("content", dark ? "#1a1a1c" : "#fff6e7");
-      document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]').setAttribute("content", dark ? "black-translucent" : "default");
+      var media = window.matchMedia("(prefers-color-scheme: dark)");
+      function sync() {
+        var current = document.documentElement.getAttribute("data-theme") || "system";
+        var dark = current === "dark" || (current === "system" && media.matches);
+        document.querySelector('meta[name="theme-color"]').setAttribute("content", dark ? "#1a1a1c" : "#fff6e7");
+        document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]').setAttribute("content", dark ? "black-translucent" : "default");
+      }
+      sync();
+      if (typeof media.addEventListener === "function") {
+        media.addEventListener("change", sync);
+      } else if (typeof media.addListener === "function") {
+        media.addListener(sync);
+      }
     })();
   </script>
   <link rel="stylesheet" href="style.css">

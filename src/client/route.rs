@@ -90,9 +90,22 @@ pub fn app() -> Element {
     // (pour éviter tout mismatch d'hydratation), puis recharge `localStorage`
     // côté navigateur dans `use_effect`.
     let theme = use_context_provider(|| Signal::new(ThemeMode::default()));
+    let theme_listener = use_hook(theme::ThemeListener::new);
+    let listener_for_init = theme_listener.clone();
 
+    // Effet unique : chargement du choix stocké + installation du listener système.
+    // `init_theme` ne lit pas le signal de thème, donc cet effet ne se réexécute pas.
     use_effect(move || {
-        theme::init_theme(theme);
+        theme::init_theme(theme, &listener_for_init);
+    });
+
+    // Effet réactif dédié à l'application du thème courant au DOM.
+    use_effect(move || {
+        theme::apply_theme(theme());
+    });
+
+    use_drop(move || {
+        theme_listener.clear();
     });
 
     rsx! {

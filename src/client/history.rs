@@ -20,6 +20,7 @@ pub fn History() -> Element {
 
     rsx! {
         div { class: "history-container route-container",
+            h1 { "Historique" }
 
             SuspenseBoundary {
                 fallback: |_| rsx! { p { class: "abnormal-state-message", "Patience..." } },

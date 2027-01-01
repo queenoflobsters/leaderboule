@@ -121,27 +121,37 @@ pub fn Login() -> Element {
                     form {
                         class: "login-form",
                         onsubmit: on_complete_password_change,
-                        input { class: "login-input",
-                            r#type: "password",
-                            placeholder: "Nouveau mot de passe",
-                            autocomplete: "new-password",
-                            value: "{new_password}",
-                            oninput: move |e| {
-                                error_msg.set(None);
-                                new_password.set(e.value());
-                            },
-                            required: true,
+                        label { class: "login-field", r#for: "login-new-password",
+                            span { "Nouveau mot de passe" }
+                            input {
+                                id: "login-new-password",
+                                class: "login-input",
+                                r#type: "password",
+                                placeholder: "Nouveau mot de passe",
+                                autocomplete: "new-password",
+                                value: "{new_password}",
+                                oninput: move |e| {
+                                    error_msg.set(None);
+                                    new_password.set(e.value());
+                                },
+                                required: true,
+                            }
                         }
-                        input { class: "login-input",
-                            r#type: "password",
-                            placeholder: "Confirmer le nouveau mot de passe",
-                            autocomplete: "new-password",
-                            value: "{confirm_password}",
-                            oninput: move |e| {
-                                error_msg.set(None);
-                                confirm_password.set(e.value());
-                            },
-                            required: true,
+                        label { class: "login-field", r#for: "login-confirm-password",
+                            span { "Confirmer le nouveau mot de passe" }
+                            input {
+                                id: "login-confirm-password",
+                                class: "login-input",
+                                r#type: "password",
+                                placeholder: "Confirmer le nouveau mot de passe",
+                                autocomplete: "new-password",
+                                value: "{confirm_password}",
+                                oninput: move |e| {
+                                    error_msg.set(None);
+                                    confirm_password.set(e.value());
+                                },
+                                required: true,
+                            }
                         }
                         button { class: "login-button",
                             type: "submit",
@@ -174,21 +184,31 @@ pub fn Login() -> Element {
                     form {
                         class: "login-form",
                         onsubmit: on_submit,
-                        input { class: "login-input",
-                            r#type: "email",
-                            placeholder: "petanque@petanque.fr",
-                            autocomplete: "email",
-                            value: "{email}",
-                            oninput: move |e| email.set(e.value()),
-                            required: true,
+                        label { class: "login-field", r#for: "login-email",
+                            span { "Adresse e-mail" }
+                            input {
+                                id: "login-email",
+                                class: "login-input",
+                                r#type: "email",
+                                placeholder: "petanque@petanque.fr",
+                                autocomplete: "email",
+                                value: "{email}",
+                                oninput: move |e| email.set(e.value()),
+                                required: true,
+                            }
                         }
-                        input { class: "login-input",
-                            r#type: "password",
-                            placeholder: "Mot de passe",
-                            autocomplete: "current-password",
-                            value: "{password}",
-                            oninput: move |e| password.set(e.value()),
-                            required: true,
+                        label { class: "login-field", r#for: "login-password",
+                            span { "Mot de passe" }
+                            input {
+                                id: "login-password",
+                                class: "login-input",
+                                r#type: "password",
+                                placeholder: "Mot de passe",
+                                autocomplete: "current-password",
+                                value: "{password}",
+                                oninput: move |e| password.set(e.value()),
+                                required: true,
+                            }
                         }
                         button { class: "login-button",
                             type: "submit",

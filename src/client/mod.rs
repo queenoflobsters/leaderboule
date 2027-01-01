@@ -12,6 +12,9 @@ pub mod route;
 /// Thème clair / sombre / système
 pub mod theme;
 
+/// Contexte partagé des informations d'accès utilisateur
+pub mod access;
+
 /// Composant de la page du compte
 pub mod account;
 

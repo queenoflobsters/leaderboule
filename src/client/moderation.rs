@@ -49,8 +49,10 @@ fn AdminOnly(children: Element) -> Element {
 
     match access() {
         Some(Ok(info)) if info.is_admin => rsx! { {children} },
-        Some(Ok(_)) => rsx! { PageNotFound { segments: vec![] } },
-        Some(Err(error)) if error.is_forbidden() => rsx! { PageNotFound { segments: vec![] } },
+        Some(Ok(_)) => rsx! { PageNotFound { segments: vec![], animated: false } },
+        Some(Err(error)) if error.is_forbidden() => rsx! {
+            PageNotFound { segments: vec![], animated: false }
+        },
         Some(Err(error)) if error.requires_login() => rsx! {
             p { class: "abnormal-state-message", "Redirection vers la connexion..." }
         },
@@ -423,7 +425,7 @@ fn UserInspector(user_id: String) -> Element {
             }
         },
         Some(Err(error)) if error.is_forbidden() => rsx! {
-            PageNotFound { segments: vec![] }
+            PageNotFound { segments: vec![], animated: false }
         },
         Some(Err(error)) => rsx! {
             div { class: "moderation-container route-container",
@@ -577,16 +579,18 @@ fn SanctionPanel(user: ModerationUserSummary, refresh: Signal<u64>) -> Element {
                 p { class: "sanction-reason", "Motif : {reason_text}" }
             }
 
-            label { class: "moderation-label", "Motif" }
+            label { class: "moderation-label", r#for: "sanction-reason", "Motif" }
             textarea {
+                id: "sanction-reason",
                 class: "moderation-textarea",
                 placeholder: "Expliquez la raison de la sanction...",
                 value: "{reason}",
                 oninput: move |evt| reason.set(evt.value()),
             }
 
-            label { class: "moderation-label", "Durée de suspension" }
+            label { class: "moderation-label", r#for: "sanction-duration", "Durée de suspension" }
             select {
+                id: "sanction-duration",
                 class: "moderation-select",
                 value: "{duration}",
                 onchange: move |evt| duration.set(evt.value()),
@@ -1479,7 +1483,7 @@ fn GameEditor(game_id: String) -> Element {
             GameEditorForm { key: "{game.id}", game }
         },
         Some(Err(error)) if error.is_forbidden() => rsx! {
-            PageNotFound { segments: vec![] }
+            PageNotFound { segments: vec![], animated: false }
         },
         Some(Err(error)) => rsx! {
             div { class: "moderation-container route-container",

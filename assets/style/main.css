@@ -348,7 +348,7 @@ input:focus {
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
-  width: 100%;
+  width: min(var(--sidebar-width), 82vw);
   padding:
     var(--space-3)
     var(--space-3)
@@ -357,6 +357,13 @@ input:focus {
   border-right: 1px solid var(--color-border);
   background-color: var(--color-bg);
   animation: sidebar-in var(--transition-base) both;
+}
+
+.sidebar-backdrop {
+  position: fixed;
+  inset: var(--header-height) 0 0;
+  z-index: calc(var(--z-sidebar) - 1);
+  background-color: light-dark(rgb(46 21 12 / 35%), rgb(0 0 0 / 55%));
 }
 
 @keyframes sidebar-in {
@@ -414,6 +421,13 @@ input:focus {
 .link-entry .icon {
   width: 1.35rem;
   height: 1.35rem;
+}
+
+.sidebar-close {
+  justify-content: flex-start;
+  border: 0;
+  background-color: transparent;
+  text-align: left;
 }
 
 /* 5. Composants ---------------------------------------------------------- */
@@ -965,7 +979,7 @@ input:focus {
   background-color: var(--color-surface);
 }
 
-.important-container > span {
+.important-container > .important-label {
   color: var(--color-text-muted);
   font-size: var(--text-sm);
 }
@@ -1018,6 +1032,17 @@ a.important-button:active {
   border-radius: var(--radius-sm);
   background-color: color-mix(in srgb, var(--color-accent) 10%, transparent);
   color: var(--color-accent);
+  font-size: var(--text-sm);
+  text-align: left;
+}
+
+.form-success {
+  padding: var(--space-2) var(--space-3);
+  overflow-wrap: anywhere;
+  border: 1px solid color-mix(in srgb, var(--color-green) 35%, transparent);
+  border-radius: var(--radius-sm);
+  background-color: color-mix(in srgb, var(--color-green) 10%, transparent);
+  color: var(--color-green);
   font-size: var(--text-sm);
   text-align: left;
 }
@@ -1085,6 +1110,17 @@ a.important-button:active {
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
+}
+
+.login-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.login-field > span {
+  color: var(--color-text-muted);
+  font-size: var(--text-sm);
 }
 
 .login-button {
@@ -1289,12 +1325,22 @@ a.important-button:active {
 
 .player-selector-search-box .user-search-card {
   padding: var(--space-2) var(--space-1);
+  border: 0;
   border-radius: var(--radius-xs);
+  background-color: transparent;
+  color: var(--color-text);
+  font-weight: inherit;
+  text-align: left;
   cursor: pointer;
 }
 
 .player-selector-search-box .user-search-card:hover {
   background-color: var(--color-surface);
+}
+
+.player-selector-search-box .user-search-card:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: -2px;
 }
 
 .player-selector-search-box .user-search-card + .user-search-card {
@@ -1376,15 +1422,23 @@ a.important-button:active {
   text-shadow: 0 0 1rem var(--color-glow);
 }
 
+.not-found-code.animated {
+  animation: not-found-float 2.4s ease-in-out infinite;
+}
+
+@keyframes not-found-float {
+  0%,
+  100% {
+    transform: translateY(0) rotate(0deg);
+  }
+  50% {
+    transform: translateY(-0.35rem) rotate(-1deg);
+  }
+}
+
 .not-found-message {
   color: var(--color-text-muted);
   font-size: var(--text-md);
-}
-
-.not-found-filler {
-  overflow-wrap: anywhere;
-  color: var(--color-text-soft);
-  font-variant-numeric: tabular-nums;
 }
 
 /* --- Modération --------------------------------------------------------- */
@@ -2028,6 +2082,10 @@ a.important-button:active {
     padding: var(--space-2) var(--space-3) var(--space-5);
   }
 
+  .sidebar-backdrop {
+    display: none;
+  }
+
   .links-container {
     overflow: hidden;
     border: 1px solid var(--color-border);
@@ -2096,5 +2154,9 @@ a.important-button:active {
     animation-iteration-count: 1 !important;
     scroll-behavior: auto !important;
     transition-duration: 0.01ms !important;
+  }
+
+  .not-found-code.animated {
+    animation: none;
   }
 }

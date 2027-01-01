@@ -20,6 +20,7 @@ pub fn Leaderboard() -> Element {
 
     rsx! {
         div { class: "leaderboard-container route-container",
+            h1 { "Classement" }
 
             SearchBanner {
                 current_sort_method: sort_method(),
