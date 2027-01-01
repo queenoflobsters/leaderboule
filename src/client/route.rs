@@ -5,7 +5,8 @@ use crate::client::{
     login::Login,
     logout::Logout,
     moderation::{
-        Moderation, ModerationGamePage as ModerationGame, ModerationGames, ModerationUser,
+        Moderation, ModerationGamePage as ModerationGame, ModerationGames, ModerationHistory,
+        ModerationLayout, ModerationUser, ModerationUsers,
     },
     navbar::Navbar,
     new_game::NewGame,
@@ -16,7 +17,7 @@ use dioxus::prelude::*;
 
 const MAIN_CSS: Asset = asset!("/assets/style/main.css");
 
-#[derive(Routable, Clone, PartialEq)]
+#[derive(Routable, Clone, Debug, PartialEq)]
 pub enum Route {
     #[route("/login")]
     Login,
@@ -34,8 +35,13 @@ pub enum Route {
     NewGame,
     #[route("/history")]
     History, // TODO make page not found
+    #[layout(ModerationLayout)]
     #[route("/moderation")]
     Moderation,
+    #[route("/moderation/users")]
+    ModerationUsers,
+    #[route("/moderation/history")]
+    ModerationHistory,
     #[route("/moderation/users/:user_id")]
     ModerationUser { user_id: String },
     #[route("/moderation/games")]
@@ -55,6 +61,8 @@ impl Route {
             Route::NewGame => "Nouvelle Partie",
             Route::History => "Historique",
             Route::Moderation => "Modération",
+            Route::ModerationUsers => "Liste des utilisateurs",
+            Route::ModerationHistory => "Historique de modération",
             Route::ModerationUser { .. } => "Inspecteur utilisateur",
             Route::ModerationGames => "Parties",
             Route::ModerationGame { .. } => "Édition de partie",
@@ -78,10 +86,67 @@ impl Route {
         matches!(
             self,
             Route::Moderation
+                | Route::ModerationUsers
+                | Route::ModerationHistory
                 | Route::ModerationUser { .. }
                 | Route::ModerationGames
                 | Route::ModerationGame { .. }
         )
+    }
+}
+
+#[cfg(all(test, feature = "server"))]
+mod tests {
+    use super::Route;
+    use std::str::FromStr;
+
+    #[test]
+    fn moderation_routes_parse_roundtrip_and_are_admin_only() {
+        let static_routes = [
+            ("/moderation", Route::Moderation, "Modération"),
+            (
+                "/moderation/users",
+                Route::ModerationUsers,
+                "Liste des utilisateurs",
+            ),
+            (
+                "/moderation/history",
+                Route::ModerationHistory,
+                "Historique de modération",
+            ),
+            ("/moderation/games", Route::ModerationGames, "Parties"),
+        ];
+        for (path, expected, title) in static_routes {
+            let route = Route::from_str(path).expect("route de modération valide");
+            assert_eq!(route, expected);
+            assert_eq!(route.to_string(), path);
+            assert_eq!(route.title(), title);
+            assert!(route.is_admin_only());
+        }
+
+        let user = Route::from_str("/moderation/users/abc").expect("route inspecteur valide");
+        assert_eq!(
+            user,
+            Route::ModerationUser {
+                user_id: "abc".to_string()
+            }
+        );
+        assert_eq!(user.to_string(), "/moderation/users/abc");
+        assert!(user.is_admin_only());
+
+        let game = Route::from_str("/moderation/games/def").expect("route édition valide");
+        assert_eq!(
+            game,
+            Route::ModerationGame {
+                game_id: "def".to_string()
+            }
+        );
+        assert_eq!(game.to_string(), "/moderation/games/def");
+        assert!(game.is_admin_only());
+
+        assert!(!Route::Leaderboard.is_admin_only());
+        assert!(!Route::History.is_admin_only());
+        assert!(!Route::ModerationUsers.is_public());
     }
 }
 

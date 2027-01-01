@@ -1,8 +1,9 @@
 //! Interface d'administration et de modération.
 //!
-//! Toutes les pages sont protégées côté client par `AdminOnly` et côté
-//! serveur par `access::require_admin`. Le middleware HTTP ajoute une
-//! troisième barrière pour les appels directs aux server functions.
+//! Toutes les pages sont protégées côté client par le layout partagé
+//! `ModerationLayout` (garde `AdminOnly`) et côté serveur par
+//! `access::require_admin`. Le middleware HTTP ajoute une troisième barrière
+//! pour les appels directs aux server functions et les navigations de page.
 
 use dioxus::{prelude::*, router::Navigator};
 
@@ -78,18 +79,65 @@ fn AdminOnly(children: Element) -> Element {
     }
 }
 
+/// Layout partagé des routes de modération : la garde admin est montée une
+/// seule fois pour toutes les pages enfants.
+#[component]
+pub fn ModerationLayout() -> Element {
+    rsx! {
+        AdminOnly {
+            Outlet::<Route> {}
+        }
+    }
+}
+
 fn short_id(id: &str) -> String {
     id.chars().take(8).collect()
 }
 
-/// Page principale : liste et recherche des utilisateurs.
+/// Hub de modération : trois destinations sans requête de données.
 #[component]
 pub fn Moderation() -> Element {
-    rsx! { AdminOnly { ModerationDashboard {} } }
+    rsx! {
+        div { class: "moderation-container route-container",
+            PageHeader {
+                title: "Modération".to_string(),
+                subtitle: Some(
+                    "Choisissez une destination : éditer les parties, gérer les utilisateurs ou consulter l'historique."
+                        .to_string(),
+                ),
+                icon: Some(rsx! { IconShield {} }),
+            }
+
+            nav { class: "moderation-hub", aria_label: "Destinations de modération",
+                Link { class: "moderation-hub-card", to: Route::ModerationGames {},
+                    span { class: "moderation-hub-card-title", "Éditeur de parties" }
+                    span { class: "moderation-hub-card-description",
+                        "Recherchez une partie par joueur ou identifiant, puis corrigez-la."
+                    }
+                    span { class: "moderation-hub-card-action", "Voir les parties →" }
+                }
+                Link { class: "moderation-hub-card", to: Route::ModerationUsers {},
+                    span { class: "moderation-hub-card-title", "Liste des utilisateurs" }
+                    span { class: "moderation-hub-card-description",
+                        "Inspectez les comptes, corrigez les statistiques et gérez les rôles et sanctions."
+                    }
+                    span { class: "moderation-hub-card-action", "Voir les utilisateurs →" }
+                }
+                Link { class: "moderation-hub-card", to: Route::ModerationHistory {},
+                    span { class: "moderation-hub-card-title", "Historique" }
+                    span { class: "moderation-hub-card-description",
+                        "Consultez les dernières actions de modération."
+                    }
+                    span { class: "moderation-hub-card-action", "Voir l'historique →" }
+                }
+            }
+        }
+    }
 }
 
+/// Page utilisateurs : liste, recherche et filtres.
 #[component]
-fn ModerationDashboard() -> Element {
+pub fn ModerationUsers() -> Element {
     // La valeur affichée dans l'input est immédiate ; la requête serveur,
     // elle, est déclenchée après le debounce. Cela évite de faire suspendre
     // tout le tableau de bord (et donc de perdre le champ de recherche).
@@ -102,15 +150,14 @@ fn ModerationDashboard() -> Element {
 
     rsx! {
         div { class: "moderation-container route-container",
+            Link { class: "back-link", to: Route::Moderation {}, "← Retour à la modération" }
             PageHeader {
-                title: "Modération".to_string(),
+                title: "Liste des utilisateurs".to_string(),
                 subtitle: Some(
-                    "Inspectez les comptes, corrigez les statistiques et gérez les parties."
+                    "Inspectez les comptes, corrigez les statistiques et gérez les rôles et sanctions."
                         .to_string(),
                 ),
-                icon: Some(rsx! { IconShield {} }),
                 actions: Some(rsx! {
-                    Link { class: "important-button", to: Route::ModerationGames {}, "Voir les parties" }
                     RefreshButton { onclick: move |_| refresh += 1 }
                 }),
             }
@@ -160,9 +207,30 @@ fn ModerationDashboard() -> Element {
                     on_page_change: move |value| current_page.set(value),
                 }
             }
+        }
+    }
+}
+
+/// Historique des actions de modération.
+#[component]
+pub fn ModerationHistory() -> Element {
+    let mut refresh = use_signal(|| 0u64);
+
+    rsx! {
+        div { class: "moderation-container route-container",
+            Link { class: "back-link", to: Route::Moderation {}, "← Retour à la modération" }
+            PageHeader {
+                title: "Historique de modération".to_string(),
+                subtitle: Some("Consultez les dernières actions de modération.".to_string()),
+                actions: Some(rsx! {
+                    RefreshButton { onclick: move |_| refresh += 1 }
+                }),
+            }
 
             SuspenseBoundary {
-                fallback: |_| rsx! {},
+                fallback: |_| rsx! {
+                    Feedback { message: Some(FeedbackMessage::loading("Patience...")) }
+                },
                 RecentAudit { refresh }
             }
         }
@@ -272,23 +340,26 @@ fn RecentAudit(refresh: ReadSignal<u64>) -> Element {
     });
 
     match audit_resource() {
-        Some(Ok(page)) if page.items.is_empty() => rsx! {},
         Some(Ok(page)) => rsx! {
-            section { class: "moderation-panel moderation-audit-panel",
-                h2 { "Dernières actions de modération" }
-                div { class: "moderation-timeline compact",
-                    for entry in page.items.iter() {
-                        div { class: "timeline-entry", key: "{entry.id}",
-                            span { class: "timeline-dot moderation" }
-                            div { class: "timeline-content",
-                                span { class: "timeline-label", "{entry.action}" }
-                                span { class: "timeline-detail",
-                                    { match &entry.target_username {
-                                        Some(target) => format!("{} → {} · {}", entry.actor_username, target, entry.details),
-                                        None => format!("{} · {}", entry.actor_username, entry.details),
-                                    } }
+            p { class: "moderation-count", "{page.total} action(s)" }
+            if page.items.is_empty() {
+                Feedback { message: Some(FeedbackMessage::info("Aucune action de modération")) }
+            } else {
+                section { class: "moderation-panel",
+                    div { class: "moderation-timeline",
+                        for entry in page.items.iter() {
+                            div { class: "timeline-entry", key: "{entry.id}",
+                                span { class: "timeline-dot moderation" }
+                                div { class: "timeline-content",
+                                    span { class: "timeline-label", "{entry.action}" }
+                                    span { class: "timeline-detail",
+                                        { match &entry.target_username {
+                                            Some(target) => format!("{} → {} · {}", entry.actor_username, target, entry.details),
+                                            None => format!("{} · {}", entry.actor_username, entry.details),
+                                        } }
+                                    }
+                                    span { class: "timeline-date", "{utils::format_date_and_hour(entry.created_at)}" }
                                 }
-                                span { class: "timeline-date", "{utils::format_date_and_hour(entry.created_at)}" }
                             }
                         }
                     }
@@ -301,14 +372,16 @@ fn RecentAudit(refresh: ReadSignal<u64>) -> Element {
         Some(Err(error)) => rsx! {
             Feedback { message: Some(error.into()) }
         },
-        None => rsx! {},
+        None => rsx! {
+            Feedback { message: Some(FeedbackMessage::loading("Chargement...")) }
+        },
     }
 }
 
 /// Inspecteur détaillé d'un utilisateur.
 #[component]
 pub fn ModerationUser(user_id: String) -> Element {
-    rsx! { AdminOnly { UserInspector { user_id } } }
+    rsx! { UserInspector { user_id } }
 }
 
 #[component]
@@ -331,7 +404,7 @@ fn UserInspector(user_id: String) -> Element {
     match detail_resource() {
         Some(Ok(detail)) => rsx! {
             div { class: "moderation-container moderation-detail route-container",
-                Link { class: "back-link", to: Route::Moderation {}, "← Retour à la modération" }
+                Link { class: "back-link", to: Route::ModerationUsers {}, "← Retour aux utilisateurs" }
 
                 header { class: "moderation-detail-header",
                     div { class: "moderation-identity",
@@ -434,7 +507,7 @@ fn UserInspector(user_id: String) -> Element {
         },
         Some(Err(error)) => rsx! {
             div { class: "moderation-container route-container",
-                Link { class: "back-link", to: Route::Moderation {}, "← Retour" }
+                Link { class: "back-link", to: Route::ModerationUsers {}, "← Retour aux utilisateurs" }
                 Feedback { message: Some(error.into()) }
             }
         },
@@ -1359,7 +1432,7 @@ fn GameAdminCard(game: ModerationGameSummary, refresh: Signal<u64>) -> Element {
 /// Liste globale des parties.
 #[component]
 pub fn ModerationGames() -> Element {
-    rsx! { AdminOnly { GamesDashboard {} } }
+    rsx! { GamesDashboard {} }
 }
 
 #[component]
@@ -1458,7 +1531,7 @@ fn GameList(
 /// Éditeur d'une partie.
 #[component]
 pub fn ModerationGamePage(game_id: String) -> Element {
-    rsx! { AdminOnly { GameEditor { game_id } } }
+    rsx! { GameEditor { game_id } }
 }
 
 #[component]
