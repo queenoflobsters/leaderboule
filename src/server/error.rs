@@ -163,8 +163,6 @@ fn describe_reqwest_error(error: &reqwest::Error) -> String {
         "délai dépassé"
     } else if error.is_connect() {
         "connexion impossible"
-    } else if error.is_dns() {
-        "résolution DNS impossible"
     } else if error.is_redirect() {
         "redirection impossible"
     } else if error.is_body() {

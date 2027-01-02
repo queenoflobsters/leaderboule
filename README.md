@@ -30,9 +30,12 @@ PUBLIC_ORIGIN="https://leaderboule.example.com"
 
 Un modèle complet est disponible dans `.env.example`.
 
-Le schéma est géré par des migrations SQL versionnées dans `migrations/`,
-embarquées dans le binaire par `src/server/migrations.rs` et exécutées au
-démarrage avant toute requête (D1/D2). Elles sont suivies dans la table
+Le schéma est géré par des migrations SQL versionnées dans `migrations/`
+(le bootstrap runtime `src/init.sql` est supprimé), embarquées dans le binaire
+par `src/server/migrations.rs` et exécutées au démarrage avant toute requête
+(D1/D2). Toute évolution ultérieure du schéma est une migration additive en
+avant (`0003+`), jamais une modification d'une migration déjà appliquée ni une
+réinitialisation de la base. Elles sont suivies dans la table
 `schema_migrations (version, name, checksum, applied_at)` avec empreintes
 SHA-256, sous un verrou consultatif PostgreSQL de session (`pg_advisory_lock`)
 pour empêcher deux instances de migrer en même temps. Chaque migration est
@@ -51,9 +54,10 @@ et toute divergence (ou version inconnue/trou dans la séquence) bloque le déma
   `0001_baseline` comme appliquée **sans rejouer son DDL** et sans jamais réinitialiser
   la base. Les migrations en attente (`0002`, …) sont ensuite appliquées normalement.
 - **`0002_integrity_and_indexes.sql` (D6 et index) :** vérifie d'abord qu'il
-  n'existe aucune collision de `lower(btrim(email))` (sinon exception et rollback
-  complet de `0002` sans fusion ni suppression de compte, à corriger manuellement
-  puis redémarrer), normalise les emails existants en minuscules sans espaces de
+  n'existe aucune collision de `lower(btrim(email))` (les données historiques
+  sont confirmées sans doublon de casse ; sinon exception et rollback complet
+  de `0002` sans fusion ni suppression de compte, à corriger manuellement puis
+  redémarrer), normalise les emails existants en minuscules sans espaces de
   bord en conservant les identifiants et relations, crée l'index unique
   `users_email_lower_unique_idx` sur `(lower(email))` (en conservant
   `users_email_unique`) ainsi que les index d'ordre `users(member_since DESC, username ASC)`
@@ -68,7 +72,10 @@ et toute divergence (ou version inconnue/trou dans la séquence) bloque le déma
 
 `DATABASE_URL` est obligatoire : si elle manque, si PostgreSQL est injoignable ou
 si une vérification/migration échoue, le serveur s'arrête avec un code de sortie
-non nul et un message clair avant de servir la moindre requête. Le pool applicatif
+non nul et un message clair avant de servir la moindre requête. Il n'y a ni
+initialisation paresseuse à la première requête ni boucle de retry interne : la
+politique de redémarrage du conteneur et le healthcheck PostgreSQL de Compose
+assurent la reprise. Le pool applicatif
 se configure via `DB_MAX_CONNECTIONS` (10), `DB_MIN_CONNECTIONS` (1),
 `DB_CONNECT_TIMEOUT_SECS` (10), `DB_ACQUIRE_TIMEOUT_SECS` (10),
 `DB_IDLE_TIMEOUT_SECS` (300), `DB_MAX_LIFETIME_SECS` (1800) et
@@ -102,12 +109,17 @@ redémarrage.
 ### Sécurité et exploitation
 
 - **Pas de limitation de débit intégrée (D7) :** l'application n'ajoute ni
-  limiteur par IP/compte, ni verrouillage après échecs, ni limitation Traefik
-  dans ce dépôt. La connexion, le changement de mot de passe et les appels
-  Helloasso pour les emails inconnus restent donc non limités côté
-  application : c'est un risque résiduel accepté pour ce déploiement à instance
-  unique derrière Traefik. En cas d'abus concret, ajoutez une limitation de
-  débit en amont (Traefik/edge) sans modifier le schéma ni le contrat
+  limiteur par IP/compte, ni verrouillage après échecs, ni blocage/backoff, ni
+  limitation Traefik dans ce dépôt, et n'expose aucune configuration de
+  limitation. La connexion, le changement de mot de passe, la réinitialisation
+  administrateur et la rotation forcée du premier mot de passe, le changement
+  de nom d'utilisateur et les appels Helloasso pour les emails inconnus restent
+  donc non limités côté application : c'est un risque résiduel accepté pour ce
+  déploiement à instance unique derrière Traefik. Contrôles compensatoires :
+  Argon2 dans `spawn_blocking`, longueur maximale du mot de passe avant hachage,
+  mot de passe temporaire à forte entropie à usage unique (D4), override admin
+  (D5) et emails canoniques (D6). En cas d'abus concret, ajoutez une limitation
+  de débit en amont (Traefik/edge) sans modifier le schéma ni le contrat
   applicatif.
 - **Topologie à instance unique :** un seul conteneur derrière Traefik qui
   termine TLS ; aucun état partagé (limiteur, sessions collantes, coordination
@@ -181,10 +193,12 @@ CI/CD protégées attendues : `DEPLOY_HOST`, `DEPLOY_USER`,
 `DEPLOY_SSH_PRIVATE_KEY`, `DEPLOY_SSH_KNOWN_HOSTS` (empreinte d'hôte
 épinglée, vérifiée avec `StrictHostKeyChecking=yes`) (et éventuellement
 `DEPLOY_DIR`, défaut `/opt/leaderboule`). L'hôte fournit `HOST`, `POSTGRES_USER`,
-`POSTGRES_PASSWORD`, `POSTGRES_DB`, `POSTGRES_HOST` ; le job CI `deploy` injecte
-`IMAGE_TAG="$CI_COMMIT_SHORT_SHA"` dans la commande distante. `TZ` vaut
-`Europe/Paris`. Les tags SHA publiés ne doivent jamais être écrasés ni supprimés
-afin de garder les rollbacks déterministes.
+`POSTGRES_PASSWORD`, `POSTGRES_DB`, `POSTGRES_HOST` (ainsi qu'éventuellement
+`ADMIN_EMAILS`, `HELLOASSO_*` et `DB_*`) ; `compose-infra.yaml` en dérive
+`PUBLIC_ORIGIN=https://${HOST}` et fixe `TZ=Europe/Paris`. Le job CI `deploy`
+injecte `IMAGE_TAG="$CI_COMMIT_SHORT_SHA"` dans la commande distante. Les tags
+SHA publiés ne doivent jamais être écrasés ni supprimés afin de garder les
+rollbacks déterministes.
 
 Le conteneur de production tourne en lecture seule (`read_only: true`),
 `cap_drop: ALL`, `no-new-privileges:true`, avec limites CPU/mémoire et un
