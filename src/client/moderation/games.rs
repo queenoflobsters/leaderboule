@@ -6,7 +6,7 @@ use crate::{
         components::{
             confirm_action::ConfirmAction,
             feedback::{Feedback, FeedbackMessage},
-            game_card::{GameCard, GameCardPlayer, GameCardVariant},
+            game_card::{GameCard, GameCardPlayer},
             page_header::PageHeader,
             page_switcher::{should_show_switcher, PageSwitcher},
             refresh_button::RefreshButton,
@@ -105,7 +105,6 @@ pub(super) fn GameAdminCard(game: ModerationGameSummary, refresh: Signal<u64>) -
             header_id: Some(header_id),
             actions: Some(actions),
             footer,
-            variant: GameCardVariant::Moderation,
         }
     }
 }
@@ -125,7 +124,7 @@ fn GamesDashboard() -> Element {
     let search_query = search.query();
 
     rsx! {
-        div { class: "moderation-container route-container",
+        div { class: "moderation-container moderation-games route-container",
             Link { class: "back-link", to: Route::Moderation {}, "← Retour à la modération" }
             PageHeader {
                 title: "Parties".to_string(),

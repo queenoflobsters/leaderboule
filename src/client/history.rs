@@ -5,7 +5,7 @@ use crate::{
     client::{
         components::{
             feedback::{Feedback, FeedbackMessage},
-            game_card::{GameCard, GameCardPlayer, GameCardVariant},
+            game_card::{GameCard, GameCardPlayer},
             page_switcher::PageSwitcher,
         },
         route::Route,
@@ -76,7 +76,6 @@ fn GameList(current_page: ReadSignal<u64>, on_page_change: EventHandler<u64>) ->
                             winning_players,
                             losing_players,
                             own_elo_change: Some(game.elo_change),
-                            variant: GameCardVariant::History,
                         }
                     }
                 }}
