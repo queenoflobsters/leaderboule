@@ -842,6 +842,18 @@ input:focus {
   --content-width: 32rem;
 }
 
+.history-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.history-sort-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
 .game-card {
   overflow: hidden;
   border: 1px solid var(--color-border);

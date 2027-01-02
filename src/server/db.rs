@@ -359,7 +359,7 @@ mod tests {
 
     use crate::{
         api::{
-            db::global::GameSendItem,
+            db::{current_user::GameHistorySortMethod, global::GameSendItem},
             error::AppError,
             types::{UserRole, UserStatus},
         },
@@ -849,29 +849,203 @@ mod tests {
             .expect("insertion participation impossible");
         }
 
-        let history = super::get_game_history_with_conn(&database.connection, user_id, 0)
-            .await
-            .expect("historique impossible");
+        let history = super::get_game_history_with_conn(
+            &database.connection,
+            user_id,
+            String::new(),
+            GameHistorySortMethod::MostRecent,
+            0,
+        )
+        .await
+        .expect("historique impossible");
         assert_eq!(history.page, 0);
         assert_eq!(history.total, 2);
         assert_eq!(history.items.len(), 2);
         assert_eq!(history.items[0].lost_score, 2);
         assert_eq!(history.items[1].lost_score, 8);
 
-        let out_of_range = super::get_game_history_with_conn(&database.connection, user_id, 99)
-            .await
-            .expect("historique hors bornes impossible");
+        let out_of_range = super::get_game_history_with_conn(
+            &database.connection,
+            user_id,
+            String::new(),
+            GameHistorySortMethod::MostRecent,
+            99,
+        )
+        .await
+        .expect("historique hors bornes impossible");
         assert!(out_of_range.items.is_empty());
         assert_eq!(out_of_range.total, 2);
         assert_eq!(out_of_range.page, 99);
 
         let empty_user_id = seed_user(&database, "history-empty", 400).await;
-        let empty_history =
-            super::get_game_history_with_conn(&database.connection, empty_user_id, 0)
-                .await
-                .expect("historique vide impossible");
+        let empty_history = super::get_game_history_with_conn(
+            &database.connection,
+            empty_user_id,
+            String::new(),
+            GameHistorySortMethod::MostRecent,
+            0,
+        )
+        .await
+        .expect("historique vide impossible");
         assert!(empty_history.items.is_empty());
         assert_eq!(empty_history.total, 0);
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn game_history_searches_players_and_sorts() {
+        let Some(database) = TestDatabase::create_migrated().await else {
+            return;
+        };
+        let owner = seed_user(&database, "history-owner", 400).await;
+        let alice = seed_user(&database, "history-alice", 400).await;
+        let bob = seed_user(&database, "history-bob", 400).await;
+
+        let games = [
+            (Uuid::from_u128(1), 100, alice, 5),
+            (Uuid::from_u128(2), 200, bob, 20),
+            (Uuid::from_u128(3), 300, alice, -10),
+        ];
+        for (game_id, played_at, opponent, elo_change) in games {
+            game::ActiveModel {
+                id: Set(game_id),
+                won_score: Set(13),
+                lost_score: Set(8),
+                recorded_by: Set(owner),
+                played_at: Set(played_at),
+            }
+            .insert(&database.connection)
+            .await
+            .expect("insertion partie impossible");
+            for (user_id, change) in [(owner, elo_change), (opponent, -elo_change)] {
+                game_player::ActiveModel {
+                    game_id: Set(game_id),
+                    user_id: Set(user_id),
+                    elo_change: Set(change),
+                    won: Set(change > 0),
+                }
+                .insert(&database.connection)
+                .await
+                .expect("insertion participation impossible");
+            }
+        }
+
+        let recent = super::get_game_history_with_conn(
+            &database.connection,
+            owner,
+            String::new(),
+            GameHistorySortMethod::MostRecent,
+            0,
+        )
+        .await
+        .expect("historique trié impossible");
+        assert_eq!(
+            recent
+                .items
+                .iter()
+                .map(|game| game.elo_change)
+                .collect::<Vec<_>>(),
+            vec![-10, 20, 5]
+        );
+
+        let ancient = super::get_game_history_with_conn(
+            &database.connection,
+            owner,
+            String::new(),
+            GameHistorySortMethod::MostAncient,
+            0,
+        )
+        .await
+        .expect("historique trié impossible");
+        assert_eq!(
+            ancient
+                .items
+                .iter()
+                .map(|game| game.elo_change)
+                .collect::<Vec<_>>(),
+            vec![5, 20, -10]
+        );
+
+        let most_gained = super::get_game_history_with_conn(
+            &database.connection,
+            owner,
+            String::new(),
+            GameHistorySortMethod::MostEloGained,
+            0,
+        )
+        .await
+        .expect("historique trié impossible");
+        assert_eq!(
+            most_gained
+                .items
+                .iter()
+                .map(|game| game.elo_change)
+                .collect::<Vec<_>>(),
+            vec![20, 5, -10]
+        );
+
+        let least_gained = super::get_game_history_with_conn(
+            &database.connection,
+            owner,
+            String::new(),
+            GameHistorySortMethod::LeastEloGained,
+            0,
+        )
+        .await
+        .expect("historique trié impossible");
+        assert_eq!(
+            least_gained
+                .items
+                .iter()
+                .map(|game| game.elo_change)
+                .collect::<Vec<_>>(),
+            vec![-10, 5, 20]
+        );
+
+        let by_alice = super::get_game_history_with_conn(
+            &database.connection,
+            owner,
+            " alice ".to_string(),
+            GameHistorySortMethod::MostAncient,
+            0,
+        )
+        .await
+        .expect("historique filtré impossible");
+        assert_eq!(by_alice.total, 2);
+        assert_eq!(
+            by_alice
+                .items
+                .iter()
+                .map(|game| game.elo_change)
+                .collect::<Vec<_>>(),
+            vec![5, -10]
+        );
+
+        let by_bob = super::get_game_history_with_conn(
+            &database.connection,
+            owner,
+            "bob".to_string(),
+            GameHistorySortMethod::MostRecent,
+            0,
+        )
+        .await
+        .expect("historique filtré impossible");
+        assert_eq!(by_bob.total, 1);
+        assert_eq!(by_bob.items[0].elo_change, 20);
+
+        let out_of_range = super::get_game_history_with_conn(
+            &database.connection,
+            owner,
+            "alice".to_string(),
+            GameHistorySortMethod::MostRecent,
+            99,
+        )
+        .await
+        .expect("historique filtré hors bornes impossible");
+        assert!(out_of_range.items.is_empty());
+        assert_eq!(out_of_range.total, 2);
+        assert_eq!(out_of_range.page, 99);
 
         database.cleanup().await;
     }

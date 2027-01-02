@@ -13,15 +13,15 @@ use uuid::Uuid;
 use crate::{
     api::{
         db::{
-            current_user::{GameSearchItem, GAME_HISTORY_PAGE_SIZE},
+            current_user::{GameHistorySortMethod, GameSearchItem, GAME_HISTORY_PAGE_SIZE},
             global::{GameSendItem, PlayerGameLog},
         },
         error::AppError,
         pagination::Page,
-        validation::{self, validate_page, validate_username},
+        validation::{self, validate_page, validate_search_query, validate_username},
     },
     server::{
-        db::{db_err, get},
+        db::{db_err, escape_like, get},
         elo::{self, UserWithElo},
         entities::{game, game_player, user},
         utils,
@@ -286,10 +286,12 @@ pub(crate) fn split_teams(
 /// Récupère l'historique des parties d'un utilisateur.
 pub async fn get_game_history(
     user_id: Uuid,
+    search_query: String,
+    sort_method: GameHistorySortMethod,
     current_page: u64,
 ) -> Result<Page<GameSearchItem>, AppError> {
     let db = get().await?;
-    get_game_history_with_conn(db, user_id, current_page).await
+    get_game_history_with_conn(db, user_id, search_query, sort_method, current_page).await
 }
 
 /// Récupère l'historique visible des parties d'un joueur à partir de son nom d'utilisateur.
@@ -325,20 +327,37 @@ pub(crate) async fn get_public_game_history_with_conn(
         return Ok(Page::new(Vec::new(), current_page, 0));
     }
 
-    get_game_history_with_conn(conn, user.id, current_page).await
+    get_game_history_with_conn(
+        conn,
+        user.id,
+        String::new(),
+        GameHistorySortMethod::MostRecent,
+        current_page,
+    )
+    .await
 }
 
 /// Variante explicite de `get_game_history` sur une connexion fournie.
 pub(crate) async fn get_game_history_with_conn(
     conn: &impl ConnectionTrait,
     user_id: Uuid,
+    search_query: String,
+    sort_method: GameHistorySortMethod,
     current_page: u64,
 ) -> Result<Page<GameSearchItem>, AppError> {
+    let search_query = search_query.trim();
+    validate_search_query(search_query)?;
     validate_page(current_page)?;
     let offset = current_page.saturating_mul(GAME_HISTORY_PAGE_SIZE) as i64;
+    let pattern = format!("%{}%", escape_like(search_query));
 
-    let games = GameHistoryRow::find_by_statement(Statement::from_sql_and_values(
-        DbBackend::Postgres,
+    let sort_clause = match sort_method {
+        GameHistorySortMethod::MostRecent => "g.played_at DESC, g.id DESC",
+        GameHistorySortMethod::MostAncient => "g.played_at ASC, g.id ASC",
+        GameHistorySortMethod::MostEloGained => "gp.elo_change DESC, g.played_at DESC, g.id DESC",
+        GameHistorySortMethod::LeastEloGained => "gp.elo_change ASC, g.played_at DESC, g.id DESC",
+    };
+    let sql = format!(
         r#"
         SELECT
             g.id,
@@ -350,11 +369,27 @@ pub(crate) async fn get_game_history_with_conn(
         FROM games g
         JOIN game_players gp ON gp.game_id = g.id
         WHERE gp.user_id = $1
-        ORDER BY g.played_at DESC, g.id DESC
-        LIMIT $2 OFFSET $3
-        "#,
+            AND (
+                $2 = ''
+                OR EXISTS (
+                    SELECT 1
+                    FROM game_players fgp
+                    JOIN users fu ON fu.id = fgp.user_id
+                    WHERE fgp.game_id = g.id AND fu.username ILIKE $3
+                )
+            )
+        ORDER BY {sort_clause}
+        LIMIT $4 OFFSET $5
+        "#
+    );
+
+    let games = GameHistoryRow::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        sql,
         [
             user_id.into(),
+            search_query.to_string().into(),
+            pattern.clone().into(),
             (GAME_HISTORY_PAGE_SIZE as i64).into(),
             offset.into(),
         ],
@@ -373,10 +408,24 @@ pub(crate) async fn get_game_history_with_conn(
                 DbBackend::Postgres,
                 r#"
                 SELECT COUNT(*) AS total
-                FROM game_players
-                WHERE user_id = $1
+                FROM games g
+                JOIN game_players gp ON gp.game_id = g.id
+                WHERE gp.user_id = $1
+                    AND (
+                        $2 = ''
+                        OR EXISTS (
+                            SELECT 1
+                            FROM game_players fgp
+                            JOIN users fu ON fu.id = fgp.user_id
+                            WHERE fgp.game_id = g.id AND fu.username ILIKE $3
+                        )
+                    )
                 "#,
-                [user_id.into()],
+                [
+                    user_id.into(),
+                    search_query.to_string().into(),
+                    pattern.into(),
+                ],
             ))
             .await
             .map_err(db_err)?;

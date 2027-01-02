@@ -96,12 +96,33 @@ pub mod current_user {
         pub played_at: u64,
     }
 
+    /// Méthodes de tri de l'historique des parties.
+    #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum GameHistorySortMethod {
+        MostRecent,
+        MostAncient,
+        MostEloGained,
+        LeastEloGained,
+    }
+
     /// Récupère les parties de l'utilisateur depuis la databse
     #[server]
-    pub async fn get_game_history(current_page: u64) -> Result<Page<GameSearchItem>, AppError> {
+    pub async fn get_game_history(
+        search_query: String,
+        sort_method: GameHistorySortMethod,
+        current_page: u64,
+    ) -> Result<Page<GameSearchItem>, AppError> {
+        use crate::api::validation::validate_search_query;
         use crate::server::{auth, db};
         let session_record = auth::session::require_from_extension()?;
-        db::get_game_history(session_record.user_id, current_page).await
+        validate_search_query(&search_query)?;
+        db::get_game_history(
+            session_record.user_id,
+            search_query,
+            sort_method,
+            current_page,
+        )
+        .await
     }
 }
 
