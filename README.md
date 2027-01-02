@@ -343,6 +343,10 @@ inconnue / trou dans la séquence) bloque le démarrage.
   `users.show_game_history BOOLEAN NOT NULL DEFAULT TRUE`. Par défaut, les
   autres joueurs peuvent consulter l'historique du joueur ; il peut le masquer
   depuis `/account` (le joueur continue de voir ses propres parties).
+- **`0004_activity_logs_visibility_kind.sql` (journal d'activité)** : étend la
+  contrainte `activity_logs_kind_valid` pour autoriser le type
+  `game_history_visibility_changed` émis lors du changement de visibilité de
+  l'historique.
 
 ### Règles opérateur
 

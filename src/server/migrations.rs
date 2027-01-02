@@ -51,6 +51,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         name: "0003_game_history_visibility.sql",
         sql: include_str!("../../migrations/0003_game_history_visibility.sql"),
     },
+    Migration {
+        version: "0004",
+        name: "0004_activity_logs_visibility_kind.sql",
+        sql: include_str!("../../migrations/0004_activity_logs_visibility_kind.sql"),
+    },
 ];
 
 /// Erreur de migration, sûre à journaliser et à remonter au démarrage (sans URL, mot de passe, SQL brut ni PII).
@@ -660,6 +665,7 @@ struct ExpectedConstraint {
     name: &'static str,
     kind: &'static str,
     definition: &'static str,
+    alternate_definition: Option<&'static str>,
 }
 
 impl ExpectedConstraint {
@@ -668,7 +674,13 @@ impl ExpectedConstraint {
             name,
             kind,
             definition,
+            alternate_definition: None,
         }
+    }
+
+    const fn with_alternate_definition(mut self, definition: &'static str) -> Self {
+        self.alternate_definition = Some(definition);
+        self
     }
 }
 
@@ -810,6 +822,9 @@ const BASELINE_CONSTRAINTS: &[(&str, &[ExpectedConstraint])] = &[
                 "activity_logs_kind_valid",
                 "c",
                 "CHECK ((kind = ANY (ARRAY['login'::text, 'logout'::text, 'game_recorded'::text, 'username_changed'::text, 'password_changed'::text, 'sanction'::text])))",
+            )
+            .with_alternate_definition(
+                "CHECK ((kind = ANY (ARRAY['login'::text, 'logout'::text, 'game_recorded'::text, 'username_changed'::text, 'password_changed'::text, 'game_history_visibility_changed'::text, 'sanction'::text])))",
             ),
         ],
     ),
@@ -1034,8 +1049,12 @@ async fn verify_baseline_schema(conn: &impl ConnectionTrait) -> Result<(), Migra
             let definition = found
                 .try_get::<String>("", "definition")
                 .map_err(|error| MigrationError::baseline(describe_db_failure(&error)))?;
-            if kind != expected.kind || normalize_sql_whitespace(&definition) != expected.definition
-            {
+            let normalized = normalize_sql_whitespace(&definition);
+            let matches_definition = normalized == expected.definition
+                || expected
+                    .alternate_definition
+                    .is_some_and(|alternate| normalized == alternate);
+            if kind != expected.kind || !matches_definition {
                 return Err(MigrationError::baseline(format!(
                     "contrainte {table}.{} non conforme à la baseline",
                     expected.name
@@ -1371,6 +1390,10 @@ mod tests {
         assert_eq!(rows[2].1, "0003_game_history_visibility.sql");
         assert_eq!(rows[2].2, sha256_hex(MIGRATIONS[2].sql));
         assert!(rows[2].3 > 0);
+        assert_eq!(rows[3].0, "0004");
+        assert_eq!(rows[3].1, "0004_activity_logs_visibility_kind.sql");
+        assert_eq!(rows[3].2, sha256_hex(MIGRATIONS[3].sql));
+        assert!(rows[3].3 > 0);
 
         verify_baseline_schema(&database.connection)
             .await
@@ -1608,7 +1631,7 @@ mod tests {
         let rows = migration_rows(&database.connection).await;
         assert_eq!(
             rows.iter().map(|row| row.0.as_str()).collect::<Vec<_>>(),
-            vec!["0001", "0002", "0003"]
+            vec!["0001", "0002", "0003", "0004"]
         );
 
         let model = user::Entity::find_by_id(user_id)
