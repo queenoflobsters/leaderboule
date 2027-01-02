@@ -96,6 +96,7 @@ fn summary_from_effective_roles(
         games_won: user.games_won,
         games_lost: user.games_lost() as i64,
         win_ratio: user.win_ratio(),
+        rank: None,
         member_since: user.member_since.max(0) as u64,
         suspended_until: user.suspended_until.map(|until| until.max(0) as u64),
         status_reason: user.status_reason.clone(),

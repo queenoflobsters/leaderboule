@@ -31,6 +31,7 @@ pub struct ModerationUserSummary {
     pub games_won: i64,
     pub games_lost: i64,
     pub win_ratio: f32,
+    pub rank: Option<u64>,
     pub member_since: u64,
     pub suspended_until: Option<u64>,
     pub status_reason: Option<String>,

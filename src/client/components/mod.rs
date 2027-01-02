@@ -42,5 +42,8 @@ pub mod team_entry;
 /// Badges de rôle, de statut et d'administrateur d'environnement
 pub mod user_badges;
 
+/// Carte utilisateur partagée entre le classement et la modération
+pub mod user_card;
+
 /// Icônes SVG en ligne teintées par `currentColor`
 pub mod icons;

@@ -1,11 +1,12 @@
 use crate::{
-    api::db::global::{self, LeaderboardSortMethod, LeaderboardUserCard, LEADERBOARD_PAGE_SIZE},
+    api::db::global::{self, LeaderboardSortMethod, LEADERBOARD_PAGE_SIZE},
     client::{
         components::{
             feedback::{Feedback, FeedbackMessage},
             page_switcher::PageSwitcher,
             search_banner::SearchBanner,
             stat_tile::{StatAccent, StatIcon, StatTile, StatVariant},
+            user_card::UserCard,
         },
         route::Route,
     },
@@ -84,10 +85,64 @@ fn UserCardsList(
                     Feedback { message: Some(FeedbackMessage::info("Aucun joueur trouvé")) }
                 } else {
                     for (i, user) in items.into_iter().enumerate() {
-                        UserCard {
-                            key: "{user.username}",
-                            use_index: if do_podium { Some(i) } else { None },
-                            user,
+                        {
+                            let podium_class = if do_podium {
+                                match i {
+                                    0 => "first",
+                                    1 => "second",
+                                    2 => "third",
+                                    _ => "",
+                                }
+                            } else {
+                                ""
+                            };
+                            rsx! {
+                                UserCard {
+                                    key: "{user.username}",
+                                    class: podium_class,
+                                    username: user.username,
+                                    elo: user.elo as i64,
+                                    rank: rsx! {
+                                        StatTile {
+                                            label: "Classement".to_string(),
+                                            value: user.rank.unwrap_or(0).to_string(),
+                                            icon: Some(StatIcon::Rank),
+                                            accent: StatAccent::RankMuted,
+                                            variant: StatVariant::Compact,
+                                        }
+                                    },
+                                    stats: rsx! {
+                                        StatTile {
+                                            label: "Gagnées".to_string(),
+                                            value: user.games_won.to_string(),
+                                            icon: Some(StatIcon::GamesWon),
+                                            accent: StatAccent::GamesWon,
+                                            variant: StatVariant::Compact,
+                                        }
+                                        StatTile {
+                                            label: "Perdues".to_string(),
+                                            value: user.games_lost.to_string(),
+                                            icon: Some(StatIcon::GamesLost),
+                                            accent: StatAccent::GamesLost,
+                                            variant: StatVariant::Compact,
+                                        }
+                                        StatTile {
+                                            label: "Parties jouées".to_string(),
+                                            value: user.games_played.to_string(),
+                                            icon: Some(StatIcon::GamesPlayed),
+                                            accent: StatAccent::GamesPlayed,
+                                            variant: StatVariant::Compact,
+                                        }
+                                        StatTile {
+                                            label: "Ratio de victoires".to_string(),
+                                            value: format!("{:.1}", user.win_ratio),
+                                            icon: Some(StatIcon::WinRatio),
+                                            accent: StatAccent::WinRatioMuted,
+                                            variant: StatVariant::Compact,
+                                        }
+                                    },
+                                }
+                            }
                         }
                     }
                 }
@@ -105,61 +160,5 @@ fn UserCardsList(
         None => rsx! {
             Feedback { message: Some(FeedbackMessage::loading("Patience...")) }
         },
-    }
-}
-
-#[component]
-fn UserCard(use_index: Option<usize>, user: LeaderboardUserCard) -> Element {
-    let podium_class = match use_index {
-        Some(0) => "first",
-        Some(1) => "second",
-        Some(2) => "third",
-        _ => "",
-    };
-
-    rsx! {
-        div { class: "card {podium_class}",
-            div { class: "player-username", "{user.username}" }
-            div { class: "player-elo", "{user.elo}" }
-            div { class: "player-stats",
-                StatTile {
-                    label: "Gagnées".to_string(),
-                    value: user.games_won.to_string(),
-                    icon: Some(StatIcon::GamesWon),
-                    accent: StatAccent::GamesWon,
-                    variant: StatVariant::Compact,
-                }
-                StatTile {
-                    label: "Perdues".to_string(),
-                    value: user.games_lost.to_string(),
-                    icon: Some(StatIcon::GamesLost),
-                    accent: StatAccent::GamesLost,
-                    variant: StatVariant::Compact,
-                }
-                StatTile {
-                    label: "Parties jouées".to_string(),
-                    value: user.games_played.to_string(),
-                    icon: Some(StatIcon::GamesPlayed),
-                    accent: StatAccent::GamesPlayed,
-                    variant: StatVariant::Compact,
-                }
-                StatTile {
-                    label: "Ratio de victoires".to_string(),
-                    value: format!("{:.1}", user.win_ratio),
-                    icon: Some(StatIcon::WinRatio),
-                    accent: StatAccent::WinRatioMuted,
-                    variant: StatVariant::Compact,
-                }
-            }
-            div { class : "player-rank",
-                StatTile {
-                    label: "Classement".to_string(),
-                    value: user.rank.unwrap_or(0).to_string(),
-                    icon: Some(StatIcon::Rank),
-                    accent: StatAccent::RankMuted,
-                    variant: StatVariant::Compact,
-                }
-            }
-        }
     }
 }

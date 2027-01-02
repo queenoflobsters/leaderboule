@@ -62,23 +62,27 @@ pub async fn list_users(
     page_values.push(offset.into());
     let page_sql = format!(
         r#"
-        SELECT
-            id,
-            email,
-            username,
-            member_since,
-            elo,
-            best_elo,
-            games_played,
-            games_won,
-            role,
-            status,
-            suspended_until,
-            status_reason,
-            moderated_at,
-            moderated_by,
-            COUNT(*) OVER () AS total
-        FROM users
+        WITH ranked_users AS (
+            SELECT
+                id,
+                email,
+                username,
+                member_since,
+                elo,
+                best_elo,
+                games_played,
+                games_won,
+                role,
+                status,
+                suspended_until,
+                status_reason,
+                moderated_at,
+                moderated_by,
+                RANK() OVER (ORDER BY elo DESC) AS rank
+            FROM users
+        )
+        SELECT *, COUNT(*) OVER () AS total
+        FROM ranked_users
         WHERE ($1 = '' OR username ILIKE $2 OR email ILIKE $2){status_filter}
         ORDER BY member_since DESC, username ASC
         LIMIT ${limit_param} OFFSET ${offset_param}
@@ -131,7 +135,14 @@ pub async fn list_users(
         }
     };
 
-    let items = rows.into_iter().map(|row| summary(&row.user)).collect();
+    let items = rows
+        .into_iter()
+        .map(|row| {
+            let mut item = summary(&row.user);
+            item.rank = Some(row.rank.max(1) as u64);
+            item
+        })
+        .collect();
     Ok(Page::new(items, page, total))
 }
 
@@ -546,6 +557,7 @@ async fn reset_password_in_tx(
 struct UserListRow {
     #[sea_orm(nested)]
     user: user::Model,
+    rank: i64,
     total: i64,
 }
 

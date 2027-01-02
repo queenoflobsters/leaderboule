@@ -14,8 +14,9 @@ use crate::{
             page_switcher::{should_show_switcher, PageSwitcher},
             refresh_button::RefreshButton,
             search_input::SearchInput,
-            stat_tile::{StatTile, StatVariant},
+            stat_tile::{StatAccent, StatIcon, StatTile, StatVariant},
             user_badges::{EnvAdminBadge, RoleBadge, StatusBadge},
+            user_card::UserCard,
         },
         hooks::use_debounced_search,
         page_not_found::PageNotFound,
@@ -44,7 +45,7 @@ pub fn ModerationUsers() -> Element {
     let search_query = search.query();
 
     rsx! {
-        div { class: "moderation-container route-container",
+        div { class: "moderation-container moderation-users-page route-container",
             Link { class: "back-link", to: Route::Moderation {}, "← Retour à la modération" }
             PageHeader {
                 title: "Liste des utilisateurs".to_string(),
@@ -135,7 +136,86 @@ fn UserList(
                 p { class: "moderation-count", "{total} compte(s)" }
                 div { class: "moderation-user-list",
                     for user in items {
-                        UserRow { key: "{user.id}", user }
+                        {
+                            let ModerationUserSummary {
+                                id,
+                                username,
+                                email,
+                                role,
+                                status,
+                                elo,
+                                games_played,
+                                games_won,
+                                games_lost,
+                                win_ratio,
+                                rank,
+                                member_since,
+                                is_env_admin,
+                                ..
+                            } = user;
+                            let member_since = utils::format_date(member_since);
+                            rsx! {
+                                Link {
+                                    key: "{id}",
+                                    class: "user-card-link",
+                                    to: Route::ModerationUser { user_id: id.clone() },
+                                    UserCard {
+                                        username,
+                                        elo,
+                                        badges: rsx! {
+                                            RoleBadge { role }
+                                            StatusBadge { status }
+                                            if is_env_admin {
+                                                EnvAdminBadge {}
+                                            }
+                                        },
+                                        meta: rsx! {
+                                            span { "{email}" }
+                                            span { "Membre depuis le {member_since}" }
+                                        },
+                                        stats: rsx! {
+                                            StatTile {
+                                                label: "Gagnées".to_string(),
+                                                value: games_won.to_string(),
+                                                icon: Some(StatIcon::GamesWon),
+                                                accent: StatAccent::GamesWon,
+                                                variant: StatVariant::Compact,
+                                            }
+                                            StatTile {
+                                                label: "Perdues".to_string(),
+                                                value: games_lost.to_string(),
+                                                icon: Some(StatIcon::GamesLost),
+                                                accent: StatAccent::GamesLost,
+                                                variant: StatVariant::Compact,
+                                            }
+                                            StatTile {
+                                                label: "Parties jouées".to_string(),
+                                                value: games_played.to_string(),
+                                                icon: Some(StatIcon::GamesPlayed),
+                                                accent: StatAccent::GamesPlayed,
+                                                variant: StatVariant::Compact,
+                                            }
+                                            StatTile {
+                                                label: "Ratio de victoires".to_string(),
+                                                value: format!("{:.1}", win_ratio),
+                                                icon: Some(StatIcon::WinRatio),
+                                                accent: StatAccent::WinRatioMuted,
+                                                variant: StatVariant::Compact,
+                                            }
+                                        },
+                                        rank: rsx! {
+                                            StatTile {
+                                                label: "Classement".to_string(),
+                                                value: rank.unwrap_or(0).to_string(),
+                                                icon: Some(StatIcon::Rank),
+                                                accent: StatAccent::RankMuted,
+                                                variant: StatVariant::Compact,
+                                            }
+                                        },
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 if is_empty {
@@ -157,46 +237,6 @@ fn UserList(
         None => rsx! {
             Feedback { message: Some(FeedbackMessage::loading("Chargement...")) }
         },
-    }
-}
-
-#[component]
-fn UserRow(user: ModerationUserSummary) -> Element {
-    let member_since = utils::format_date(user.member_since);
-    rsx! {
-        Link {
-            class: "moderation-user-row",
-            to: Route::ModerationUser { user_id: user.id.clone() },
-            div { class: "moderation-user-main",
-                div { class: "moderation-user-name-line",
-                    span { class: "moderation-username", "{user.username}" }
-                    RoleBadge { role: user.role }
-                    StatusBadge { status: user.status }
-                    if user.is_env_admin {
-                        EnvAdminBadge {}
-                    }
-                }
-                span { class: "moderation-email", "{user.email}" }
-                span { class: "moderation-meta", "Membre depuis le {member_since}" }
-            }
-            div { class: "moderation-user-stats",
-                StatTile {
-                    label: "Elo".to_string(),
-                    value: user.elo.to_string(),
-                    variant: StatVariant::Stacked,
-                }
-                StatTile {
-                    label: "Parties".to_string(),
-                    value: user.games_played.to_string(),
-                    variant: StatVariant::Stacked,
-                }
-                StatTile {
-                    label: "Victoires".to_string(),
-                    value: user.games_won.to_string(),
-                    variant: StatVariant::Stacked,
-                }
-            }
-        }
     }
 }
 

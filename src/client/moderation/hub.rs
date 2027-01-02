@@ -9,7 +9,7 @@ use crate::client::{
 #[component]
 pub fn Moderation() -> Element {
     rsx! {
-        div { class: "moderation-container route-container",
+        div { class: "moderation-container moderation-hub-page route-container",
             PageHeader {
                 title: "Modération".to_string(),
                 subtitle: Some(
