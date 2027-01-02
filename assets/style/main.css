@@ -718,8 +718,8 @@ input:focus {
 
 .search-input-clear {
   flex: none;
+  align-self: stretch;
   width: var(--control-size);
-  height: var(--control-size);
   padding: 0;
 }
 
