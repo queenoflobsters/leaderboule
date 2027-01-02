@@ -2076,11 +2076,6 @@ a.important-button:active {
   color: var(--color-gold);
   font-size: var(--text-sm);
 }
-
-.link-entry.admin-link {
-  color: var(--color-accent);
-}
-
 @media (min-width: 60rem) {
   .moderation-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));

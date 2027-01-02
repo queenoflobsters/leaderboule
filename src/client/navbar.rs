@@ -296,7 +296,6 @@ pub fn Navbar() -> Element {
                         }
                         { if is_admin { rsx! {
                             NavLink {
-                                class: "link-entry admin-link".to_string(),
                                 to: Route::Moderation {},
                                 icon: rsx! { IconShield {} },
                                 label: Route::Moderation.title().to_string(),
