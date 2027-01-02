@@ -78,6 +78,7 @@ pub async fn list_users(
                 status_reason,
                 moderated_at,
                 moderated_by,
+                show_game_history,
                 RANK() OVER (ORDER BY elo DESC) AS rank
             FROM users
         )
@@ -366,6 +367,82 @@ async fn update_stats_in_tx(
     .await?;
 
     Ok(())
+}
+
+/// Active ou masque l'historique des parties d'un joueur pour les autres joueurs.
+pub async fn set_game_history_visibility(
+    actor: &user::Model,
+    user_id: String,
+    visible: bool,
+) -> Result<(), AppError> {
+    let db = db::get().await?;
+    set_game_history_visibility_with_db(db, actor, user_id, visible).await
+}
+
+/// Variante explicite de `set_game_history_visibility` sur une connexion fournie.
+pub(crate) async fn set_game_history_visibility_with_db(
+    db: &DatabaseConnection,
+    actor: &user::Model,
+    user_id: String,
+    visible: bool,
+) -> Result<(), AppError> {
+    let Ok(user_id) = Uuid::parse_str(&user_id) else {
+        return Err(invalid_user_id());
+    };
+
+    let transaction = db.begin().await.map_err(db::db_err)?;
+    let outcome = set_game_history_visibility_in_tx(&transaction, actor, user_id, visible).await;
+    finish_transaction(
+        "moderation::set_game_history_visibility",
+        transaction,
+        outcome,
+    )
+    .await
+}
+
+async fn set_game_history_visibility_in_tx(
+    transaction: &DatabaseTransaction,
+    actor: &user::Model,
+    user_id: Uuid,
+    visible: bool,
+) -> Result<(), AppError> {
+    let Some(target) = user::Entity::find_by_id(user_id)
+        .lock(LockType::NoKeyUpdate)
+        .one(transaction)
+        .await
+        .map_err(db::db_err)?
+    else {
+        return Err(not_found("Utilisateur introuvable"));
+    };
+
+    if target.show_game_history == visible {
+        return Ok(());
+    }
+
+    user::ActiveModel {
+        id: Set(user_id),
+        show_game_history: Set(visible),
+        ..Default::default()
+    }
+    .update(transaction)
+    .await
+    .map_err(db::db_err)?;
+
+    let details = if visible {
+        "Parties visibles pour les autres joueurs"
+    } else {
+        "Parties masquées pour les autres joueurs"
+    };
+    audit::record_audit(
+        transaction,
+        actor,
+        "set_game_history_visibility",
+        Some(user_id),
+        Some(target.username),
+        None,
+        details.to_string(),
+    )
+    .await
 }
 
 /// Force le nom d'utilisateur, sans demander son mot de passe à la cible.

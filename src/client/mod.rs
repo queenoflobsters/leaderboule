@@ -21,6 +21,9 @@ pub mod access;
 /// Composant de la page du compte
 pub mod account;
 
+/// Page publique d'un joueur
+pub mod user;
+
 /// Composant du classement
 pub mod leaderboard;
 

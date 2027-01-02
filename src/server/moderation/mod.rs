@@ -26,9 +26,15 @@ pub use queries::recent_audit;
 pub use sanctions::{apply_sanction, lift_sanction, set_role};
 #[cfg(test)]
 pub(crate) use sanctions::{apply_sanction_with_db, set_role_with_db};
-pub use users::{change_username, get_user_detail, list_users, reset_password, update_stats};
+pub use users::{
+    change_username, get_user_detail, list_users, reset_password, set_game_history_visibility,
+    update_stats,
+};
 #[cfg(test)]
-pub(crate) use users::{change_username_with_db, reset_password_with_db, update_stats_with_db};
+pub(crate) use users::{
+    change_username_with_db, reset_password_with_db, set_game_history_visibility_with_db,
+    update_stats_with_db,
+};
 
 const TIMELINE_LIMIT: usize = 80;
 
@@ -101,6 +107,7 @@ fn summary_from_effective_roles(
         suspended_until: user.suspended_until.map(|until| until.max(0) as u64),
         status_reason: user.status_reason.clone(),
         is_env_admin,
+        show_game_history: user.show_game_history,
     }
 }
 
@@ -111,6 +118,7 @@ fn activity_label(kind: &str) -> &'static str {
         "game_recorded" => "Partie enregistrée",
         "username_changed" => "Nom modifié",
         "password_changed" => "Mot de passe modifié",
+        "game_history_visibility_changed" => "Visibilité de l'historique modifiée",
         "sanction" => "Sanction",
         _ => "Activité",
     }
@@ -127,6 +135,7 @@ fn audit_label(action: &str) -> &'static str {
         "lift_sanction" => "Sanction levée",
         "update_game" => "Partie modifiée",
         "delete_game" => "Partie supprimée",
+        "set_game_history_visibility" => "Visibilité des parties modifiée",
         _ => "Action de modération",
     }
 }
@@ -189,7 +198,8 @@ mod tests {
     use super::{
         apply_sanction_with_db, change_username_with_db, delete_game_with_db,
         generate_temporary_password, list_games_with_conn, reset_password_with_db,
-        set_role_with_db, summary_with_env_admins, update_game_with_db, update_stats_with_db,
+        set_game_history_visibility_with_db, set_role_with_db, summary_with_env_admins,
+        update_game_with_db, update_stats_with_db,
     };
     use crate::server::auth::UserAuthTry;
 
@@ -273,6 +283,7 @@ mod tests {
             status_reason: None,
             moderated_at: None,
             moderated_by: None,
+            show_game_history: true,
         }
     }
 
@@ -340,6 +351,14 @@ mod tests {
         assert_eq!(first.len(), 64);
         assert!(first.chars().all(|character| character.is_ascii_hexdigit()));
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn visibility_activity_kind_has_a_french_label() {
+        assert_eq!(
+            super::activity_label("game_history_visibility_changed"),
+            "Visibilité de l'historique modifiée"
+        );
     }
 
     #[tokio::test]
@@ -1291,6 +1310,84 @@ mod tests {
             .expect("recherche vide impossible");
         assert!(empty.items.is_empty());
         assert_eq!(empty.total, 0);
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn moderation_game_history_visibility_updates_flag_and_audits_changes() {
+        let Some(database) = setup_database().await else {
+            return;
+        };
+        let actor = load_actor(&database, "visibility-actor").await;
+        let target_id = seed_user(&database, "visibility-target", None, UserRole::User).await;
+
+        let invalid = set_game_history_visibility_with_db(
+            &database.connection,
+            &actor,
+            "invalid-id".to_string(),
+            false,
+        )
+        .await;
+        assert!(matches!(invalid, Err(AppError::Validation { .. })));
+
+        let missing = set_game_history_visibility_with_db(
+            &database.connection,
+            &actor,
+            Uuid::now_v7().to_string(),
+            false,
+        )
+        .await;
+        assert!(matches!(missing, Err(AppError::NotFound { .. })));
+
+        set_game_history_visibility_with_db(
+            &database.connection,
+            &actor,
+            target_id.to_string(),
+            false,
+        )
+        .await
+        .expect("masquage par modération impossible");
+        // Rejouer la même valeur est un no-op sans audit dupliqué.
+        set_game_history_visibility_with_db(
+            &database.connection,
+            &actor,
+            target_id.to_string(),
+            false,
+        )
+        .await
+        .expect("second masquage idempotent impossible");
+
+        let target = user::Entity::find_by_id(target_id)
+            .one(&database.connection)
+            .await
+            .expect("lecture cible impossible")
+            .expect("cible présente");
+        assert!(!target.show_game_history);
+        assert!(!super::summary_from_effective_roles(&target, false, false).show_game_history);
+
+        let audit_count = audit_log::Entity::find()
+            .filter(audit_log::Column::TargetUserId.eq(target_id))
+            .filter(audit_log::Column::Action.eq("set_game_history_visibility"))
+            .count(&database.connection)
+            .await
+            .expect("comptage audit impossible");
+        assert_eq!(audit_count, 1);
+
+        set_game_history_visibility_with_db(
+            &database.connection,
+            &actor,
+            target_id.to_string(),
+            true,
+        )
+        .await
+        .expect("réaffichage par modération impossible");
+        let target = user::Entity::find_by_id(target_id)
+            .one(&database.connection)
+            .await
+            .expect("relecture cible impossible")
+            .expect("cible toujours présente");
+        assert!(target.show_game_history);
 
         database.cleanup().await;
     }

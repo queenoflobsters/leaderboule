@@ -49,7 +49,7 @@ pub fn test_database_url() -> Option<String> {
 /// Chaque test module crée ainsi son propre schéma et sa connexion ; il ne
 /// touche jamais la `OnceCell` globale `DB`. `create()` fournit un schéma vide
 /// (utile pour simuler un schéma historique avant migration) et `create_migrated()`
-/// provisionne le schéma via le runner D1 de production (`0001` puis `0002`).
+/// provisionne le schéma via le runner D1 de production (`0001` puis `0002+`).
 pub struct TestDatabase {
     pub connection: DatabaseConnection,
     base_url: String,

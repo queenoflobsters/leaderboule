@@ -240,6 +240,84 @@ fn UserList(
     }
 }
 
+#[component]
+fn GameVisibilityPanel(user: ModerationUserSummary, mut refresh: Signal<u64>) -> Element {
+    let nav = use_navigator();
+    let mut loading = use_signal(|| false);
+    let mut feedback = use_signal(|| Option::<FeedbackMessage>::None);
+    let mut visible = use_signal(|| user.show_game_history);
+    let user_id = user.id.clone();
+
+    use_effect(use_reactive(
+        (&user.show_game_history,),
+        move |(show_game_history,)| {
+            if !*loading.peek() {
+                visible.set(show_game_history);
+            }
+        },
+    ));
+
+    rsx! {
+        section { class: "moderation-panel", aria_labelledby: "game-visibility-title",
+            h2 { id: "game-visibility-title", "Visibilité des parties" }
+            p { class: "moderation-hint",
+                if visible() {
+                    "Les autres joueurs peuvent voir l'historique des parties de ce joueur."
+                } else {
+                    "L'historique de ce joueur est masqué pour les autres joueurs ; il voit toujours ses propres parties."
+                }
+            }
+            Feedback { message: feedback() }
+            if loading() {
+                span { class: "sr-only", role: "status", aria_live: "polite", "Enregistrement..." }
+            }
+            button {
+                class: "important-button",
+                r#type: "button",
+                role: "switch",
+                aria_labelledby: "game-visibility-title",
+                aria_checked: visible(),
+                aria_busy: loading(),
+                disabled: loading(),
+                onclick: move |_| {
+                    if *loading.peek() {
+                        return;
+                    }
+                    loading.set(true);
+                    feedback.set(None);
+                    let user_id = user_id.clone();
+                    let next = !visible();
+                    spawn(async move {
+                        match moderation::moderation_set_game_history_visibility(user_id, next)
+                            .await
+                        {
+                            Ok(()) => {
+                                visible.set(next);
+                                feedback.set(Some(FeedbackMessage::success(
+                                    "Visibilité des parties mise à jour.",
+                                )));
+                                refresh += 1;
+                            }
+                            Err(error) => {
+                                redirect_if_login_required(nav, &error);
+                                feedback.set(Some(error.into()));
+                            }
+                        }
+                        loading.set(false);
+                    });
+                },
+                if loading() {
+                    "Enregistrement..."
+                } else if visible() {
+                    "Masquer les parties"
+                } else {
+                    "Rendre les parties visibles"
+                }
+            }
+        }
+    }
+}
+
 /// Inspecteur détaillé d'un utilisateur.
 #[component]
 pub fn ModerationUser(user_id: String) -> Element {
@@ -356,6 +434,11 @@ fn UserInspector(user_id: String) -> Element {
                             has_password,
                             must_change_password,
                             is_self,
+                            refresh,
+                        }
+                        GameVisibilityPanel {
+                            key: "game-visibility-{user.id}",
+                            user: user.clone(),
                             refresh,
                         }
                     }

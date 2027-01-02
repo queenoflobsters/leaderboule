@@ -24,6 +24,9 @@ pub mod page_header;
 /// Pour tourner les pages
 pub mod page_switcher;
 
+/// En-tête et statistiques de profil partagés
+pub mod profile;
+
 /// Bouton d'icône pour rafraîchir une liste
 pub mod refresh_button;
 

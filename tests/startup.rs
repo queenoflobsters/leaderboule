@@ -451,8 +451,8 @@ async fn startup_initializes_database_and_serves() {
         .collect::<Vec<_>>();
     assert_eq!(
         versions,
-        vec!["0001".to_string(), "0002".to_string()],
-        "une base neuve applique 0001 puis 0002 avant de servir"
+        vec!["0001".to_string(), "0002".to_string(), "0003".to_string()],
+        "une base neuve applique 0001, 0002 puis 0003 avant de servir"
     );
     let _ = db.close().await;
 

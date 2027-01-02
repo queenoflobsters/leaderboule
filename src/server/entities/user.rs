@@ -22,6 +22,7 @@ pub struct Model {
     pub status_reason: Option<String>,
     pub moderated_at: Option<i64>,
     pub moderated_by: Option<Uuid>,
+    pub show_game_history: bool,
 }
 
 impl Model {

@@ -27,9 +27,10 @@ pub mod current_user {
         pub best_elo: u64, // maintenu par un trigger PostgreSQL
         pub games_played: u64,
         pub games_won: u64,
-        pub games_lost: u64,   // colonne générée par PostgreSQL
-        pub win_ratio: f32,    // colonne générée par PostgreSQL
-        pub rank: Option<u64>, // calculé à la volée
+        pub games_lost: u64,         // colonne générée par PostgreSQL
+        pub win_ratio: f32,          // colonne générée par PostgreSQL
+        pub rank: Option<u64>,       // calculé à la volée
+        pub show_game_history: bool, // visibilité de l'historique pour les autres joueurs
     }
 
     /// Informations d'accès utilisées par la navigation et les gardes de route.
@@ -75,6 +76,14 @@ pub mod current_user {
         db::profile_for_user(user).await
     }
 
+    /// Active ou masque la visibilité des parties de l'utilisateur pour les autres joueurs.
+    #[server]
+    pub async fn set_game_history_visibility(visible: bool) -> Result<(), AppError> {
+        use crate::server::{auth, db};
+        let session_record = auth::session::require_from_extension()?;
+        db::set_game_history_visibility(session_record.user_id, visible).await
+    }
+
     /// Structure décrivant une partie,
     /// Pour être afficher sur l'historique
     #[derive(Serialize, Deserialize, Clone, PartialEq)]
@@ -118,6 +127,41 @@ pub mod global {
         pub games_lost: u64,
         pub win_ratio: f32,
         pub rank: Option<u64>,
+    }
+
+    /// Profil public d'un joueur, sans données privées comme son adresse e-mail.
+    #[derive(Serialize, Deserialize, Clone, Default, PartialEq)]
+    pub struct PublicUserProfile {
+        pub username: String,
+        pub member_since: u64,
+        pub elo: u64,
+        pub best_elo: u64,
+        pub games_played: u64,
+        pub games_won: u64,
+        pub games_lost: u64,
+        pub win_ratio: f32,
+        pub rank: Option<u64>,
+        /// Vrai si l'appelant peut consulter l'historique de ce joueur.
+        pub games_visible: bool,
+    }
+
+    /// Récupère le profil public d'un joueur à partir de son nom d'utilisateur.
+    #[server]
+    pub async fn get_public_profile(username: String) -> Result<PublicUserProfile, AppError> {
+        use crate::server::{auth, db};
+        let session_record = auth::session::require_from_extension()?;
+        db::get_public_profile(session_record.user_id, &username).await
+    }
+
+    /// Récupère l'historique des parties d'un joueur à partir de son nom d'utilisateur.
+    #[server]
+    pub async fn get_public_game_history(
+        username: String,
+        current_page: u64,
+    ) -> Result<Page<super::current_user::GameSearchItem>, AppError> {
+        use crate::server::{auth, db};
+        let session_record = auth::session::require_from_extension()?;
+        db::get_public_game_history(session_record.user_id, &username, current_page).await
     }
 
     /// Différentes méthodes de trier les utilisateurs dans la database
@@ -216,5 +260,37 @@ pub mod global {
         )
         .await;
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "server"))]
+mod tests {
+    use super::{
+        current_user::set_game_history_visibility,
+        global::{get_public_game_history, get_public_profile},
+    };
+    use crate::api::error::AppError;
+
+    fn assert_unauthenticated<T>(result: Result<T, AppError>, endpoint: &str) {
+        assert!(
+            matches!(result, Err(AppError::Unauthenticated)),
+            "l'endpoint {endpoint} doit refuser un appelant non authentifié"
+        );
+    }
+
+    #[tokio::test]
+    async fn public_profile_endpoints_reject_unauthenticated_callers() {
+        assert_unauthenticated(
+            set_game_history_visibility(false).await,
+            "set_game_history_visibility",
+        );
+        assert_unauthenticated(
+            get_public_profile("alice".to_string()).await,
+            "get_public_profile",
+        );
+        assert_unauthenticated(
+            get_public_game_history("alice".to_string(), 0).await,
+            "get_public_game_history",
+        );
     }
 }

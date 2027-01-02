@@ -46,6 +46,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         name: "0002_integrity_and_indexes.sql",
         sql: include_str!("../../migrations/0002_integrity_and_indexes.sql"),
     },
+    Migration {
+        version: "0003",
+        name: "0003_game_history_visibility.sql",
+        sql: include_str!("../../migrations/0003_game_history_visibility.sql"),
+    },
 ];
 
 /// Erreur de migration, sûre à journaliser et à remonter au démarrage (sans URL, mot de passe, SQL brut ni PII).
@@ -1150,7 +1155,7 @@ mod tests {
 
     use sea_orm::{
         ColumnTrait, ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbBackend,
-        DbErr, EntityTrait, QueryFilter, SqlErr, Statement, TransactionTrait,
+        DbErr, EntityTrait, QueryFilter, QuerySelect, SqlErr, Statement, TransactionTrait,
     };
     use uuid::Uuid;
 
@@ -1340,7 +1345,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fresh_database_applies_0001_and_0002_and_is_idempotent() {
+    async fn fresh_database_applies_migrations_and_is_idempotent() {
         let Some(database) = TestDatabase::create().await else {
             return;
         };
@@ -1353,7 +1358,7 @@ mod tests {
             .expect("migrations initiales");
 
         let rows = migration_rows(&database.connection).await;
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), MIGRATIONS.len());
         assert_eq!(rows[0].0, "0001");
         assert_eq!(rows[0].1, "0001_baseline.sql");
         assert_eq!(rows[0].2, sha256_hex(MIGRATIONS[0].sql));
@@ -1362,6 +1367,10 @@ mod tests {
         assert_eq!(rows[1].1, "0002_integrity_and_indexes.sql");
         assert_eq!(rows[1].2, sha256_hex(MIGRATIONS[1].sql));
         assert!(rows[1].3 > 0);
+        assert_eq!(rows[2].0, "0003");
+        assert_eq!(rows[2].1, "0003_game_history_visibility.sql");
+        assert_eq!(rows[2].2, sha256_hex(MIGRATIONS[2].sql));
+        assert!(rows[2].3 > 0);
 
         verify_baseline_schema(&database.connection)
             .await
@@ -1412,6 +1421,7 @@ mod tests {
             .expect("lecture utilisateur impossible")
             .expect("utilisateur présent");
         assert_eq!(model.best_elo, 500);
+        assert!(model.show_game_history);
         assert_eq!(model.games_lost(), 1);
         assert!((model.win_ratio() - 75.0).abs() < 0.001);
 
@@ -1507,7 +1517,11 @@ mod tests {
             .expect("convergence D1 attendue");
 
         let rows = migration_rows(conn).await;
-        assert_eq!(rows.len(), 2, "0001 marqué puis 0002 appliqué");
+        assert_eq!(
+            rows.len(),
+            MIGRATIONS.len(),
+            "0001 marqué puis 0002+ appliqué"
+        );
         assert_eq!(rows[0].0, "0001");
         assert_eq!(rows[0].2, sha256_hex(MIGRATIONS[0].sql));
         assert_eq!(rows[1].0, "0002");
@@ -1594,7 +1608,7 @@ mod tests {
         let rows = migration_rows(&database.connection).await;
         assert_eq!(
             rows.iter().map(|row| row.0.as_str()).collect::<Vec<_>>(),
-            vec!["0001", "0002"]
+            vec!["0001", "0002", "0003"]
         );
 
         let model = user::Entity::find_by_id(user_id)
@@ -1604,6 +1618,7 @@ mod tests {
             .expect("user présent");
         assert_eq!(model.email, "post.phase2@example.org");
         assert_eq!(model.member_since, 42);
+        assert!(model.show_game_history);
 
         let flag = database
             .connection
@@ -1813,15 +1828,18 @@ mod tests {
             (first_id, "Doublon@Example.com"),
             (second_id, "doublon@example.com"),
         ] {
-            let model = user::Entity::find()
+            let email = user::Entity::find()
+                .select_only()
+                .column(user::Column::Email)
                 .filter(user::Column::Id.eq(id))
+                .into_tuple::<String>()
                 .one(conn)
                 .await
                 .expect("lecture user")
                 .expect("aucun compte supprimé");
-            stored_emails.push(model.email.clone());
+            stored_emails.push(email.clone());
             assert_eq!(
-                model.email, expected_email,
+                email, expected_email,
                 "aucune fusion ni modification partielle"
             );
         }
@@ -1843,7 +1861,7 @@ mod tests {
             .run_migrations()
             .await
             .expect("reprise de 0002 après correction");
-        assert_eq!(migration_rows(conn).await.len(), 2);
+        assert_eq!(migration_rows(conn).await.len(), MIGRATIONS.len());
         assert!(relation_present(conn, "users_email_lower_unique_idx").await);
 
         database.cleanup().await;
@@ -1936,7 +1954,10 @@ mod tests {
         );
         first.expect("premier runner concurrent");
         second.expect("second runner concurrent");
-        assert_eq!(migration_rows(&database.connection).await.len(), 2);
+        assert_eq!(
+            migration_rows(&database.connection).await.len(),
+            MIGRATIONS.len()
+        );
         verify_baseline_schema(&database.connection)
             .await
             .expect("schéma complet après course");
@@ -1978,7 +1999,7 @@ mod tests {
 
         assert_eq!(
             migration_rows(&lock_target.connection).await.len(),
-            2,
+            MIGRATIONS.len(),
             "migrations appliquées une seule fois dans le schéma cible"
         );
 

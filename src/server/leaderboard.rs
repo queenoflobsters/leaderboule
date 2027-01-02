@@ -8,11 +8,12 @@ use sea_orm::{
 use crate::{
     api::{
         db::global::{
-            LeaderboardSortMethod, LeaderboardUserCard, UserSearchItem, LEADERBOARD_PAGE_SIZE,
+            LeaderboardSortMethod, LeaderboardUserCard, PublicUserProfile, UserSearchItem,
+            LEADERBOARD_PAGE_SIZE,
         },
         error::AppError,
         pagination::Page,
-        validation::{validate_page, validate_search_query},
+        validation::{validate_page, validate_search_query, validate_username},
     },
     server::{
         db::{db_err, escape_like, get},
@@ -176,13 +177,66 @@ pub async fn search_user(search_query: &str) -> Result<Vec<UserSearchItem>, AppE
 
 /// Retourne le classement à partir de l'elo, il n'y a que besoin de l'elo.
 pub async fn get_elo_rank(elo: u64) -> Result<u64, AppError> {
+    get_elo_rank_with_conn(get().await?, elo).await
+}
+
+/// Variante explicite de `get_elo_rank` sur une connexion fournie.
+pub(crate) async fn get_elo_rank_with_conn(
+    conn: &impl ConnectionTrait,
+    elo: u64,
+) -> Result<u64, AppError> {
     let higher_count = user::Entity::find()
         .filter(user::Column::Elo.gt(elo as i64))
-        .count(get().await?)
+        .count(conn)
         .await
         .map_err(db_err)?;
 
     Ok(higher_count + 1)
+}
+
+/// Récupère le profil public d'un joueur par son nom d'utilisateur exact.
+pub async fn get_public_profile(
+    viewer_id: uuid::Uuid,
+    username: &str,
+) -> Result<PublicUserProfile, AppError> {
+    get_public_profile_with_conn(get().await?, viewer_id, username).await
+}
+
+/// Variante explicite de `get_public_profile` sur une connexion fournie.
+pub(crate) async fn get_public_profile_with_conn(
+    conn: &impl ConnectionTrait,
+    viewer_id: uuid::Uuid,
+    username: &str,
+) -> Result<PublicUserProfile, AppError> {
+    // Valide la forme sans remplacer la valeur exacte stockée en base.
+    let _ = validate_username(username)?;
+
+    let user = user::Entity::find()
+        .filter(user::Column::Username.eq(username))
+        .one(conn)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| AppError::NotFound {
+            message: "Utilisateur introuvable".to_string(),
+        })?;
+    let elo = user.elo.max(0) as u64;
+    let rank = get_elo_rank_with_conn(conn, elo).await?;
+    let games_lost = user.games_lost();
+    let win_ratio = user.win_ratio();
+    let games_visible = user.show_game_history || user.id == viewer_id;
+
+    Ok(PublicUserProfile {
+        username: user.username,
+        member_since: user.member_since.max(0) as u64,
+        elo,
+        best_elo: user.best_elo.max(0) as u64,
+        games_played: user.games_played.max(0) as u64,
+        games_won: user.games_won.max(0) as u64,
+        games_lost,
+        win_ratio,
+        rank: Some(rank),
+        games_visible,
+    })
 }
 
 #[cfg(test)]

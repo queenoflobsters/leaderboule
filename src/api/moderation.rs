@@ -36,6 +36,8 @@ pub struct ModerationUserSummary {
     pub suspended_until: Option<u64>,
     pub status_reason: Option<String>,
     pub is_env_admin: bool,
+    /// Visibilité de l'historique du joueur pour les autres joueurs.
+    pub show_game_history: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq)]
@@ -200,6 +202,17 @@ pub async fn moderation_lift_sanction(user_id: String) -> Result<(), AppError> {
     moderation::lift_sanction(&actor, user_id).await
 }
 
+/// Active ou masque la visibilité des parties d'un joueur pour les autres joueurs.
+#[server]
+pub async fn moderation_set_game_history_visibility(
+    user_id: String,
+    visible: bool,
+) -> Result<(), AppError> {
+    use crate::server::{access, moderation};
+    let actor = access::require_admin().await?;
+    moderation::set_game_history_visibility(&actor, user_id, visible).await
+}
+
 /// Liste paginée des parties.
 #[server]
 pub async fn moderation_list_games(
@@ -249,8 +262,8 @@ mod tests {
         moderation_apply_sanction, moderation_change_username, moderation_delete_game,
         moderation_get_game, moderation_get_user, moderation_lift_sanction, moderation_list_games,
         moderation_list_users, moderation_recent_audit, moderation_reset_password,
-        moderation_set_role, moderation_update_game, moderation_update_stats, GameEditInput,
-        SanctionInput, UserStatsUpdate,
+        moderation_set_game_history_visibility, moderation_set_role, moderation_update_game,
+        moderation_update_stats, GameEditInput, SanctionInput, UserStatsUpdate,
     };
     use crate::api::{
         error::AppError,
@@ -309,6 +322,10 @@ mod tests {
         assert_unauthenticated(
             moderation_set_role("user".to_string(), UserRole::User).await,
             "moderation_set_role",
+        );
+        assert_unauthenticated(
+            moderation_set_game_history_visibility("user".to_string(), false).await,
+            "moderation_set_game_history_visibility",
         );
         assert_unauthenticated(
             moderation_apply_sanction(
@@ -449,6 +466,10 @@ mod tests {
                 assert_forbidden(
                     moderation_set_role("user".to_string(), UserRole::User).await,
                     "moderation_set_role",
+                );
+                assert_forbidden(
+                    moderation_set_game_history_visibility("user".to_string(), false).await,
+                    "moderation_set_game_history_visibility",
                 );
                 assert_forbidden(
                     moderation_apply_sanction(

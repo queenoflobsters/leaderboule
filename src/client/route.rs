@@ -12,6 +12,7 @@ use crate::client::{
     new_game::NewGame,
     page_not_found::PageNotFound,
     theme::{self, ThemeMode},
+    user::UserPage,
 };
 use dioxus::prelude::*;
 
@@ -35,6 +36,8 @@ pub enum Route {
     NewGame,
     #[route("/history")]
     History, // TODO make page not found
+    #[route("/user/:username")]
+    UserPage { username: String },
     #[layout(ModerationLayout)]
     #[route("/moderation")]
     Moderation,
@@ -54,6 +57,7 @@ impl Route {
     pub fn title(&self) -> &'static str {
         match self {
             Route::Leaderboard => "Classement",
+            Route::UserPage { .. } => "Profil joueur",
             Route::Login => "Connexion",
             Route::Logout => "Déconnexion",
             Route::Account => "Mon compte",
@@ -143,6 +147,27 @@ mod tests {
         );
         assert_eq!(game.to_string(), "/moderation/games/def");
         assert!(game.is_admin_only());
+
+        let profile = Route::from_str("/user/alice").expect("route joueur valide");
+        assert_eq!(
+            profile,
+            Route::UserPage {
+                username: "alice".to_string()
+            }
+        );
+        assert_eq!(profile.to_string(), "/user/alice");
+        assert_eq!(profile.title(), "Profil joueur");
+        assert!(!profile.is_public());
+        assert!(!profile.is_admin_only());
+
+        let accented_profile = Route::UserPage {
+            username: "Élodie Martin".to_string(),
+        };
+        assert_eq!(
+            Route::from_str(&accented_profile.to_string())
+                .expect("route joueur avec espace valide"),
+            accented_profile
+        );
 
         assert!(!Route::Leaderboard.is_admin_only());
         assert!(!Route::History.is_admin_only());

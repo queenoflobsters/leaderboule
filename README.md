@@ -22,9 +22,11 @@ Application web full-stack écrite en Rust avec **Dioxus 0.7**, **SeaORM 2** et
 ## Fonctionnalités
 
 - **Classement Elo** : classement triable et recherche de joueurs.
+- **Profils publics** : page profil avec statistiques et historique des
+  parties, option pour masquer son historique aux autres joueurs.
 - **Parties** : enregistrement et historique des parties.
-- **Compte utilisateur** : statistiques, changement de nom d'utilisateur et de
-  mot de passe, déconnexion.
+- **Compte utilisateur** : statistiques, visibilité de l'historique, changement
+  de nom d'utilisateur et de mot de passe, déconnexion.
 - **Authentification** : comptes utilisateurs, mots de passe Argon2, sessions
   navigateur et intégration Helloasso.
 - **Modération et administration** :
@@ -305,7 +307,7 @@ La CI GitLab s'exécute sur les merge requests et sur la branche par défaut :
 Le schéma est géré par des **migrations SQL versionnées** dans `migrations/`,
 embarquées dans le binaire par `src/server/migrations.rs` et exécutées au
 démarrage avant toute requête (D1/D2). Toute évolution du schéma doit être une
-migration additive (`0003+`) ; ne modifiez jamais une migration déjà appliquée
+migration additive (`0004+`) ; ne modifiez jamais une migration déjà appliquée
 et ne réinitialisez pas la base.
 
 Les migrations sont suivies dans la table
@@ -319,7 +321,8 @@ inconnue / trou dans la séquence) bloque le démarrage.
 ### Comportement selon l'état de la base
 
 - **Base neuve** : `0001_baseline.sql` est appliquée transactionnellement, puis
-  les migrations suivantes (`0002_integrity_and_indexes.sql`, …).
+  les migrations suivantes (`0002_integrity_and_indexes.sql`,
+  `0003_game_history_visibility.sql`, …).
 - **Base existante peuplée sans `schema_migrations`** : en une seule
   transaction, le serveur ajoute de façon idempotente
   `user_creds.must_change_password` si absente, vérifie que le schéma baseline
@@ -336,6 +339,10 @@ inconnue / trou dans la séquence) bloque le démarrage.
   `users_email_lower_unique_idx` sur `(lower(email))` (en conservant
   `users_email_unique`) ainsi que les index d'ordre
   `users(member_since DESC, username ASC)` et `games(played_at DESC, id DESC)`.
+- **`0003_game_history_visibility.sql` (visibilité des parties)** : ajoute
+  `users.show_game_history BOOLEAN NOT NULL DEFAULT TRUE`. Par défaut, les
+  autres joueurs peuvent consulter l'historique du joueur ; il peut le masquer
+  depuis `/account` (le joueur continue de voir ses propres parties).
 
 ### Règles opérateur
 

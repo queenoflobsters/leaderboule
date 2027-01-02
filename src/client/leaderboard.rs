@@ -96,51 +96,58 @@ fn UserCardsList(
                             } else {
                                 ""
                             };
+                            let profile_route = Route::UserPage {
+                                username: user.username.clone(),
+                            };
                             rsx! {
-                                UserCard {
+                                Link {
                                     key: "{user.username}",
-                                    class: podium_class,
-                                    username: user.username,
-                                    elo: user.elo as i64,
-                                    rank: rsx! {
-                                        StatTile {
-                                            label: "Classement".to_string(),
-                                            value: user.rank.unwrap_or(0).to_string(),
-                                            icon: Some(StatIcon::Rank),
-                                            accent: StatAccent::RankMuted,
-                                            variant: StatVariant::Compact,
-                                        }
-                                    },
-                                    stats: rsx! {
-                                        StatTile {
-                                            label: "Gagnées".to_string(),
-                                            value: user.games_won.to_string(),
-                                            icon: Some(StatIcon::GamesWon),
-                                            accent: StatAccent::GamesWon,
-                                            variant: StatVariant::Compact,
-                                        }
-                                        StatTile {
-                                            label: "Perdues".to_string(),
-                                            value: user.games_lost.to_string(),
-                                            icon: Some(StatIcon::GamesLost),
-                                            accent: StatAccent::GamesLost,
-                                            variant: StatVariant::Compact,
-                                        }
-                                        StatTile {
-                                            label: "Parties jouées".to_string(),
-                                            value: user.games_played.to_string(),
-                                            icon: Some(StatIcon::GamesPlayed),
-                                            accent: StatAccent::GamesPlayed,
-                                            variant: StatVariant::Compact,
-                                        }
-                                        StatTile {
-                                            label: "Ratio de victoires".to_string(),
-                                            value: format!("{:.1}", user.win_ratio),
-                                            icon: Some(StatIcon::WinRatio),
-                                            accent: StatAccent::WinRatioMuted,
-                                            variant: StatVariant::Compact,
-                                        }
-                                    },
+                                    class: "user-card-link",
+                                    to: profile_route,
+                                    UserCard {
+                                        class: podium_class,
+                                        username: user.username,
+                                        elo: user.elo as i64,
+                                        rank: rsx! {
+                                            StatTile {
+                                                label: "Classement".to_string(),
+                                                value: user.rank.unwrap_or(0).to_string(),
+                                                icon: Some(StatIcon::Rank),
+                                                accent: StatAccent::RankMuted,
+                                                variant: StatVariant::Compact,
+                                            }
+                                        },
+                                        stats: rsx! {
+                                            StatTile {
+                                                label: "Gagnées".to_string(),
+                                                value: user.games_won.to_string(),
+                                                icon: Some(StatIcon::GamesWon),
+                                                accent: StatAccent::GamesWon,
+                                                variant: StatVariant::Compact,
+                                            }
+                                            StatTile {
+                                                label: "Perdues".to_string(),
+                                                value: user.games_lost.to_string(),
+                                                icon: Some(StatIcon::GamesLost),
+                                                accent: StatAccent::GamesLost,
+                                                variant: StatVariant::Compact,
+                                            }
+                                            StatTile {
+                                                label: "Parties jouées".to_string(),
+                                                value: user.games_played.to_string(),
+                                                icon: Some(StatIcon::GamesPlayed),
+                                                accent: StatAccent::GamesPlayed,
+                                                variant: StatVariant::Compact,
+                                            }
+                                            StatTile {
+                                                label: "Ratio de victoires".to_string(),
+                                                value: format!("{:.1}", user.win_ratio),
+                                                icon: Some(StatIcon::WinRatio),
+                                                accent: StatAccent::WinRatioMuted,
+                                                variant: StatVariant::Compact,
+                                            }
+                                        },
+                                    }
                                 }
                             }
                         }

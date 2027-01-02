@@ -18,7 +18,7 @@ use crate::{
         },
         error::AppError,
         pagination::Page,
-        validation::{self, validate_page},
+        validation::{self, validate_page, validate_username},
     },
     server::{
         db::{db_err, get},
@@ -290,6 +290,42 @@ pub async fn get_game_history(
 ) -> Result<Page<GameSearchItem>, AppError> {
     let db = get().await?;
     get_game_history_with_conn(db, user_id, current_page).await
+}
+
+/// Récupère l'historique visible des parties d'un joueur à partir de son nom d'utilisateur.
+pub async fn get_public_game_history(
+    viewer_id: Uuid,
+    username: &str,
+    current_page: u64,
+) -> Result<Page<GameSearchItem>, AppError> {
+    get_public_game_history_with_conn(get().await?, viewer_id, username, current_page).await
+}
+
+/// Variante explicite de `get_public_game_history` sur une connexion fournie.
+pub(crate) async fn get_public_game_history_with_conn(
+    conn: &impl ConnectionTrait,
+    viewer_id: Uuid,
+    username: &str,
+    current_page: u64,
+) -> Result<Page<GameSearchItem>, AppError> {
+    // Valide la forme sans remplacer la valeur exacte stockée en base.
+    let _ = validate_username(username)?;
+    validate_page(current_page)?;
+
+    let user = user::Entity::find()
+        .filter(user::Column::Username.eq(username))
+        .one(conn)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| AppError::NotFound {
+            message: "Utilisateur introuvable".to_string(),
+        })?;
+
+    if !user.show_game_history && user.id != viewer_id {
+        return Ok(Page::new(Vec::new(), current_page, 0));
+    }
+
+    get_game_history_with_conn(conn, user.id, current_page).await
 }
 
 /// Variante explicite de `get_game_history` sur une connexion fournie.

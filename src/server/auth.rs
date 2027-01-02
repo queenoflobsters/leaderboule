@@ -675,19 +675,21 @@ pub mod middleware {
     }
 
     /// Vérifie si la requête correspond à un asset public.
-    fn is_static_asset(path: &str) -> bool {
+    pub(crate) fn is_static_asset(path: &str) -> bool {
         if path.starts_with("/public")
             || path.starts_with("/_dioxus")
             || path.starts_with("/assets")
             || path.starts_with("/wasm")
+            || path.starts_with("/fonts")
         {
             return true;
         }
 
-        // Tout chemin terminé par une extension de fichier est un asset.
-        path.rsplit('/')
-            .next()
-            .is_some_and(|filename| filename.contains('.'))
+        // Un fichier à la racine (ex. /manifest.json) est un asset ; un chemin
+        // de page comme `/user/jean.dupont` ne doit jamais être ignoré par le
+        // garde d'authentification.
+        let trimmed = path.trim_start_matches('/');
+        !trimmed.contains('/') && trimmed.contains('.')
     }
 
     /// Vérifie si la requête correspond à une navigation.
@@ -1560,6 +1562,8 @@ pub mod credentials {
 
 #[cfg(test)]
 mod tests {
+    use std::str::FromStr;
+
     use dioxus::server::axum::http::{
         header::{COOKIE, HOST, ORIGIN},
         HeaderMap, HeaderValue, Method,
@@ -1573,6 +1577,7 @@ mod tests {
             error::AppError,
             types::{UserRole, UserStatus},
         },
+        client::route::Route,
         server::{
             access,
             config::{AdminEmailsConfig, DevProxyHost, OriginConfig},
@@ -1586,7 +1591,9 @@ mod tests {
     use super::{
         account::{self, generate_username},
         credentials,
-        middleware::{check_origin_host, forbidden_json, is_api_path, OriginCheckError},
+        middleware::{
+            check_origin_host, forbidden_json, is_api_path, is_static_asset, OriginCheckError,
+        },
         session, Argon2, CompletePasswordChangeError, PasswordHash, PasswordVerifier, SessionToken,
         UserAuthTry,
     };
@@ -2060,6 +2067,29 @@ mod tests {
         assert!(!is_api_path("/"));
         assert!(!is_api_path("/assets/main.css"));
         assert!(!is_api_path("/moderation"));
+    }
+
+    #[test]
+    fn static_asset_detection_keeps_dotted_profile_pages_guarded() {
+        assert!(!is_static_asset("/user/jean.dupont"));
+        assert!(!is_static_asset("/user/jean.css"));
+
+        let profile = Route::from_str("/user/jean.dupont").expect("route profil valide");
+        assert_eq!(
+            profile,
+            Route::UserPage {
+                username: "jean.dupont".to_string()
+            }
+        );
+        assert!(!profile.is_public());
+
+        assert!(is_static_asset("/assets/main.css"));
+        assert!(is_static_asset("/wasm/app.wasm"));
+        assert!(is_static_asset("/_dioxus/chunk.js"));
+        assert!(is_static_asset("/public/style.css"));
+        assert!(is_static_asset("/fonts/ubuntu-400.woff2"));
+        assert!(is_static_asset("/theme-init.js"));
+        assert!(is_static_asset("/manifest.json"));
     }
 
     #[tokio::test]

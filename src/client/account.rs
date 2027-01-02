@@ -3,17 +3,13 @@ use std::{cell::RefCell, rc::Rc};
 use dioxus::{core::Task, prelude::*};
 
 use crate::{
-    api::{
-        auth,
-        db::current_user::{self, UserProfile},
-        utils,
-    },
+    api::{auth, db::current_user},
     client::{
         access::AccessContext,
         components::{
             feedback::{Feedback, FeedbackMessage},
-            icons::{IconAccount, IconMonitor, IconMoon, IconSun},
-            stat_tile::{StatAccent, StatIcon, StatTile, StatVariant},
+            icons::{IconMonitor, IconMoon, IconSun},
+            profile::{AccountTitle, ProfileStats},
         },
         route::Route,
         theme::{self, ThemeMode},
@@ -95,8 +91,20 @@ fn AccountContent() -> Element {
             rsx! {
                 div { class: "account-container route-container",
                     AccountTitle { username: &profile.username, member_since: profile.member_since }
-                    ProfileStats { profile }
+                    ProfileStats {
+                        elo: profile.elo,
+                        best_elo: profile.best_elo,
+                        games_played: profile.games_played,
+                        games_won: profile.games_won,
+                        games_lost: profile.games_lost,
+                        win_ratio: profile.win_ratio,
+                        rank: profile.rank,
+                    }
                     ThemeSwitcher {}
+                    GameHistoryVisibilityToggle {
+                        key: "{profile.show_game_history}",
+                        initial_visible: profile.show_game_history,
+                    }
 
                     if !error_msg().is_empty() {
                         Feedback { message: Some(FeedbackMessage::error(error_msg())) }
@@ -124,18 +132,20 @@ fn AccountContent() -> Element {
                         Feedback { message: Some(FeedbackMessage::error(error_msg())) }
                     }
                     if !requires_login {
-                        button {
-                            class: "important-button",
-                            r#type: "button",
-                            disabled: retrying(),
-                            onclick: move |_| {
-                                if retrying() {
-                                    return;
-                                }
-                                retrying.set(true);
-                                refresh += 1;
-                            },
-                            if retrying() { "Chargement..." } else { "Réessayer" }
+                        if error.is_retryable() {
+                            button {
+                                class: "important-button",
+                                r#type: "button",
+                                disabled: retrying(),
+                                onclick: move |_| {
+                                    if retrying() {
+                                        return;
+                                    }
+                                    retrying.set(true);
+                                    refresh += 1;
+                                },
+                                if retrying() { "Chargement..." } else { "Réessayer" }
+                            }
                         }
                         div { class: "profile-container management-container",
                             DisconnectButton { error_msg }
@@ -150,86 +160,6 @@ fn AccountContent() -> Element {
                 Feedback { message: Some(FeedbackMessage::loading("Chargement...")) }
             }
         },
-    }
-}
-
-#[component]
-fn AccountTitle(username: String, member_since: u64) -> Element {
-    let date = utils::format_date(member_since);
-    rsx! {
-        header { class: "account-header",
-            IconAccount { class: "account-icon".to_string() }
-            h1 { class: "username-title",
-                {username}
-            }
-            p { class: "member-since-title",
-                "Membre depuis {date}"
-            }
-        }
-    }
-}
-
-#[component]
-fn ProfileStats(profile: UserProfile) -> Element {
-    rsx! {
-        div { class: "profile-container stats-container",
-            StatTile {
-                label: "Elo".to_string(),
-                value: profile.elo.to_string(),
-                variant: StatVariant::Primary,
-                accent: StatAccent::Elo,
-                glow: true,
-            }
-            StatTile {
-                label: "Record".to_string(),
-                value: profile.best_elo.to_string(),
-                variant: StatVariant::Secondary,
-                accent: StatAccent::Elo,
-                glow: true,
-            }
-            StatTile {
-                label: "Classement".to_string(),
-                value: profile.rank.unwrap_or(0).to_string(),
-                variant: StatVariant::Secondary,
-                icon: Some(StatIcon::Rank),
-                accent: StatAccent::Rank,
-                glow: true,
-            }
-        }
-        div { class: "profile-container stats-container",
-            StatTile {
-                label: "Parties jouées".to_string(),
-                value: profile.games_played.to_string(),
-                variant: StatVariant::Primary,
-                icon: Some(StatIcon::GamesPlayed),
-                accent: StatAccent::GamesPlayed,
-                glow: true,
-            }
-            StatTile {
-                label: "Gagnées".to_string(),
-                value: profile.games_won.to_string(),
-                variant: StatVariant::Secondary,
-                icon: Some(StatIcon::GamesWon),
-                accent: StatAccent::GamesWon,
-                glow: true,
-            }
-            StatTile {
-                label: "Perdues".to_string(),
-                value: profile.games_lost.to_string(),
-                variant: StatVariant::Secondary,
-                icon: Some(StatIcon::GamesLost),
-                accent: StatAccent::GamesLostAccent,
-                glow: true,
-            }
-            StatTile {
-                label: "Ratio".to_string(),
-                value: format!("{:.1}", profile.win_ratio),
-                variant: StatVariant::Secondary,
-                icon: Some(StatIcon::WinRatio),
-                accent: StatAccent::WinRatio,
-                glow: true,
-            }
-        }
     }
 }
 
@@ -262,6 +192,81 @@ fn ThemeSwitcher() -> Element {
                         span { "{mode.label()}" }
                     }
                 }
+            }
+        }
+    }
+}
+
+#[component]
+fn GameHistoryVisibilityToggle(initial_visible: bool) -> Element {
+    let nav = use_navigator();
+    let mut visible = use_signal(|| initial_visible);
+    let mut loading = use_signal(|| false);
+    let mut toggle_error = use_signal(|| Option::<String>::None);
+    let mut toggle_success = use_signal(|| Option::<String>::None);
+
+    rsx! {
+        section { class: "profile-container theme-settings-container", aria_labelledby: "game-history-visibility-title",
+            div { class: "theme-settings-header",
+                h2 { class: "theme-settings-title", id: "game-history-visibility-title",
+                    "Visibilité de l'historique"
+                }
+                p { class: "theme-settings-description",
+                    "Choisissez si les autres joueurs peuvent voir les parties que vous avez jouées. Vos statistiques restent visibles."
+                }
+            }
+            if loading() {
+                span { class: "sr-only", role: "status", aria_live: "polite", "Enregistrement..." }
+            }
+            button {
+                class: "important-button",
+                r#type: "button",
+                role: "switch",
+                aria_labelledby: "game-history-visibility-title",
+                aria_checked: visible(),
+                aria_busy: loading(),
+                disabled: loading(),
+                onclick: move |_| {
+                    if *loading.peek() {
+                        return;
+                    }
+                    let next = !visible();
+                    loading.set(true);
+                    toggle_error.set(None);
+                    toggle_success.set(None);
+                    spawn(async move {
+                        match current_user::set_game_history_visibility(next).await {
+                            Ok(()) => {
+                                visible.set(next);
+                                loading.set(false);
+                                toggle_success.set(Some(
+                                    "Visibilité de l'historique enregistrée.".to_string(),
+                                ));
+                            }
+                            Err(error) => {
+                                loading.set(false);
+                                if error.requires_login() {
+                                    nav.replace(Route::Login);
+                                } else {
+                                    toggle_error.set(Some(error.to_string()));
+                                }
+                            }
+                        }
+                    });
+                },
+                if loading() {
+                    "Enregistrement..."
+                } else if visible() {
+                    "Parties visibles par les autres joueurs"
+                } else {
+                    "Parties masquées pour les autres joueurs"
+                }
+            }
+            if let Some(message) = toggle_success() {
+                Feedback { message: Some(FeedbackMessage::success(message)) }
+            }
+            if let Some(message) = toggle_error() {
+                Feedback { message: Some(FeedbackMessage::error(message)) }
             }
         }
     }

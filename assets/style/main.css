@@ -622,6 +622,18 @@ input:focus {
   --stat-accent: var(--color-text-muted);
 }
 
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 .stat-tile-compact {
   font-size: inherit;
   font-weight: inherit;
@@ -969,6 +981,10 @@ input:focus {
   --content-width: 27rem;
 }
 
+.user-profile-container {
+  --content-width: 32rem;
+}
+
 .account-header {
   display: flex;
   flex-direction: column;
@@ -996,6 +1012,12 @@ input:focus {
 .member-since-title {
   color: var(--color-text-soft);
   font-size: var(--text-sm);
+}
+
+.user-history-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
 }
 
 .profile-container {

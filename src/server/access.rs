@@ -254,6 +254,7 @@ mod tests {
             status_reason: None,
             moderated_at: None,
             moderated_by: None,
+            show_game_history: true,
         }
     }
 

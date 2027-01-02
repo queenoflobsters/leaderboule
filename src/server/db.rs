@@ -10,14 +10,16 @@ use uuid::Uuid;
 
 use crate::{
     api::{db::current_user::UserProfile, error::AppError, validation::normalize_email},
-    server::{config, entities::user, migrations},
+    server::{audit, config, entities::user, migrations},
 };
 
-pub use crate::server::games::{get_game_history, register_game};
+pub use crate::server::games::{get_game_history, get_public_game_history, register_game};
 #[cfg(test)]
 pub(crate) use crate::server::games::{get_game_history_with_conn, register_game_with_db};
 pub(crate) use crate::server::games::{map_usernames_with_conn, split_teams};
-pub use crate::server::leaderboard::{get_elo_rank, get_leaderboard_cards, search_user};
+pub use crate::server::leaderboard::{
+    get_elo_rank, get_leaderboard_cards, get_public_profile, search_user,
+};
 
 /// Erreur d'initialisation de la base de données, sûre à journaliser.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -261,7 +263,70 @@ pub async fn profile_for_user(user: user::Model) -> Result<UserProfile, AppError
         games_lost,
         win_ratio,
         rank: Some(rank),
+        show_game_history: user.show_game_history,
     })
+}
+
+/// Modifie la visibilité de l'historique des parties d'un utilisateur.
+pub async fn set_game_history_visibility(user_id: Uuid, visible: bool) -> Result<(), AppError> {
+    set_game_history_visibility_with_db(get().await?, user_id, visible).await
+}
+
+/// Variante explicite de `set_game_history_visibility` sur une connexion fournie.
+pub(crate) async fn set_game_history_visibility_with_db(
+    conn: &impl ConnectionTrait,
+    user_id: Uuid,
+    visible: bool,
+) -> Result<(), AppError> {
+    if set_game_history_visibility_with_conn(conn, user_id, visible).await? {
+        audit::log_activity_best_effort_with_conn(
+            conn,
+            user_id,
+            "game_history_visibility_changed",
+            if visible {
+                "Historique des parties rendu visible".to_string()
+            } else {
+                "Historique des parties masqué".to_string()
+            },
+        )
+        .await;
+    }
+    Ok(())
+}
+
+/// Applique la visibilité et indique si la valeur a effectivement changé.
+pub(crate) async fn set_game_history_visibility_with_conn(
+    conn: &impl ConnectionTrait,
+    user_id: Uuid,
+    visible: bool,
+) -> Result<bool, AppError> {
+    let result = user::Entity::update_many()
+        .set(user::ActiveModel {
+            show_game_history: sea_orm::Set(visible),
+            ..Default::default()
+        })
+        .filter(user::Column::Id.eq(user_id))
+        .filter(user::Column::ShowGameHistory.ne(visible))
+        .exec(conn)
+        .await
+        .map_err(db_err)?;
+
+    if result.rows_affected > 0 {
+        return Ok(true);
+    }
+
+    let exists = user::Entity::find_by_id(user_id)
+        .one(conn)
+        .await
+        .map_err(db_err)?
+        .is_some();
+    if exists {
+        Ok(false)
+    } else {
+        Err(AppError::NotFound {
+            message: "Utilisateur introuvable".to_string(),
+        })
+    }
 }
 
 /// Récupère le profil complet d'un utilisateur pour la page Mon Compte.
@@ -287,7 +352,8 @@ mod tests {
     use std::{collections::HashMap, time::Duration};
 
     use sea_orm::{
-        ActiveModelTrait, EntityTrait, PaginatorTrait, QuerySelect, Set, TransactionTrait,
+        ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QuerySelect, Set,
+        TransactionTrait,
     };
     use uuid::Uuid;
 
@@ -299,7 +365,7 @@ mod tests {
         },
         server::{
             elo,
-            entities::{game, game_player, session as session_entity, user},
+            entities::{activity_log, game, game_player, session as session_entity, user},
             test_support::TestDatabase,
         },
     };
@@ -428,6 +494,46 @@ mod tests {
         assert_eq!(escape_like("\\"), "\\\\");
         assert_eq!(escape_like("a%b_c\\d"), "a\\%b\\_c\\\\d");
         assert_eq!(escape_like("\\%_"), "\\\\\\%\\_");
+    }
+
+    #[tokio::test]
+    async fn self_service_visibility_logs_activity_only_on_change() {
+        let Some(database) = TestDatabase::create_migrated().await else {
+            return;
+        };
+        let user_id = seed_user(&database, "visibility-self", 400).await;
+
+        let count_visibility_logs = || async {
+            activity_log::Entity::find()
+                .filter(activity_log::Column::UserId.eq(user_id))
+                .filter(activity_log::Column::Kind.eq("game_history_visibility_changed"))
+                .count(&database.connection)
+                .await
+                .expect("comptage du journal d'activité impossible")
+        };
+
+        super::set_game_history_visibility_with_db(&database.connection, user_id, false)
+            .await
+            .expect("masquage impossible");
+        assert_eq!(count_visibility_logs().await, 1);
+
+        // Rejouer la même valeur ne journalise aucune activité supplémentaire.
+        super::set_game_history_visibility_with_db(&database.connection, user_id, false)
+            .await
+            .expect("no-op de visibilité impossible");
+        assert_eq!(count_visibility_logs().await, 1);
+
+        super::set_game_history_visibility_with_db(&database.connection, user_id, true)
+            .await
+            .expect("réaffichage impossible");
+        assert_eq!(count_visibility_logs().await, 2);
+
+        let missing =
+            super::set_game_history_visibility_with_db(&database.connection, Uuid::now_v7(), true)
+                .await;
+        assert!(matches!(missing, Err(AppError::NotFound { .. })));
+
+        database.cleanup().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -766,6 +872,130 @@ mod tests {
                 .expect("historique vide impossible");
         assert!(empty_history.items.is_empty());
         assert_eq!(empty_history.total, 0);
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn public_profile_and_history_are_scoped_to_requested_username() {
+        let Some(database) = TestDatabase::create_migrated().await else {
+            return;
+        };
+        let alice = seed_user(&database, "public-alice", 500).await;
+        let bob = seed_user(&database, "public-bob", 400).await;
+        let carol = seed_user(&database, "public-carol", 300).await;
+
+        let first_game_id = Uuid::now_v7();
+        let second_game_id = Uuid::now_v7();
+        for (game_id, won, lost, played_at, recorded_by) in [
+            (first_game_id, 13, 7, 100, alice),
+            (second_game_id, 13, 5, 200, bob),
+        ] {
+            game::ActiveModel {
+                id: Set(game_id),
+                won_score: Set(won),
+                lost_score: Set(lost),
+                recorded_by: Set(recorded_by),
+                played_at: Set(played_at),
+            }
+            .insert(&database.connection)
+            .await
+            .expect("insertion partie impossible");
+        }
+        for (game_id, user_id, elo_change, won) in [
+            (first_game_id, alice, 20, true),
+            (first_game_id, bob, -20, false),
+            (second_game_id, bob, 15, true),
+            (second_game_id, carol, -15, false),
+        ] {
+            game_player::ActiveModel {
+                game_id: Set(game_id),
+                user_id: Set(user_id),
+                elo_change: Set(elo_change),
+                won: Set(won),
+            }
+            .insert(&database.connection)
+            .await
+            .expect("insertion participation impossible");
+        }
+
+        let profile = crate::server::leaderboard::get_public_profile_with_conn(
+            &database.connection,
+            alice,
+            "public-bob",
+        )
+        .await
+        .expect("profil public impossible");
+        assert_eq!(profile.username, "public-bob");
+        assert_eq!(profile.elo, 400);
+        assert_eq!(profile.rank, Some(2));
+        assert!(profile.games_visible);
+
+        let missing_profile = crate::server::leaderboard::get_public_profile_with_conn(
+            &database.connection,
+            alice,
+            "absent-player",
+        )
+        .await;
+        assert!(matches!(missing_profile, Err(AppError::NotFound { .. })));
+
+        let history = crate::server::games::get_public_game_history_with_conn(
+            &database.connection,
+            alice,
+            "public-bob",
+            0,
+        )
+        .await
+        .expect("historique public impossible");
+        assert_eq!(history.total, 2);
+        assert_eq!(history.items.len(), 2);
+        assert_eq!(history.items[0].elo_change, 15);
+        assert_eq!(history.items[0].lost_score, 5);
+        assert_eq!(history.items[1].elo_change, -20);
+
+        super::set_game_history_visibility_with_conn(&database.connection, bob, false)
+            .await
+            .expect("masquage de l'historique impossible");
+
+        let hidden_for_alice = crate::server::leaderboard::get_public_profile_with_conn(
+            &database.connection,
+            alice,
+            "public-bob",
+        )
+        .await
+        .expect("profil public après masquage impossible");
+        assert!(!hidden_for_alice.games_visible);
+        assert_eq!(hidden_for_alice.games_played, profile.games_played);
+
+        let hidden_history = crate::server::games::get_public_game_history_with_conn(
+            &database.connection,
+            alice,
+            "public-bob",
+            0,
+        )
+        .await
+        .expect("historique masqué impossible");
+        assert!(hidden_history.items.is_empty());
+        assert_eq!(hidden_history.total, 0);
+
+        // Le joueur voit toujours ses propres parties sur sa page utilisateur.
+        let owner_profile = crate::server::leaderboard::get_public_profile_with_conn(
+            &database.connection,
+            bob,
+            "public-bob",
+        )
+        .await
+        .expect("profil du propriétaire impossible");
+        assert!(owner_profile.games_visible);
+        let owner_history = crate::server::games::get_public_game_history_with_conn(
+            &database.connection,
+            bob,
+            "public-bob",
+            0,
+        )
+        .await
+        .expect("historique du propriétaire impossible");
+        assert_eq!(owner_history.total, 2);
 
         database.cleanup().await;
     }
